@@ -560,84 +560,117 @@ async fn streams_legacy_function_call_turn() {
     assert_eq!(done_event["item"]["call_id"].as_str(), Some(call_id));
 }
 
+fn create_file_namespace(namespace: &str) -> ToolSpec {
+    ToolSpec::Namespace {
+        name: namespace.to_string(),
+        description: format!("{namespace} tools"),
+        tools: vec![NamespaceToolSpec::Function {
+            name: "_create_file".to_string(),
+            description: "Create a file".to_string(),
+            strict: false,
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        }],
+    }
+}
+
 #[tokio::test]
-async fn flattens_namespace_tools_for_upstream_and_preserves_namespace_in_output() {
+async fn qualifies_namespace_tools_for_upstream_and_preserves_namespace_in_output() {
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![Ok(tool_call_chunk(
             "chat-1",
             "call_fn_1",
-            "calendar_search",
-            "{\"query\":\"today\"}",
+            "mcp__github___create_file",
+            "{\"path\":\"a.txt\"}",
         ))])
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
-    let request = ResponsesRequest {
-        model: "glm-5.1".to_string(),
-        instructions: String::new(),
-        input: vec![user_message("what's on my calendar?")],
-        tools: vec![ToolSpec::Namespace {
-            name: "mcp__calendar".to_string(),
-            description: "Calendar tools".to_string(),
-            tools: vec![NamespaceToolSpec::Function {
-                name: "calendar_search".to_string(),
-                description: "Search calendar events".to_string(),
-                strict: false,
-                parameters: json!({
-                    "type": "object",
-                    "properties": { "query": { "type": "string" } },
-                    "required": ["query"]
-                }),
-            }],
-        }],
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
-        reasoning: None,
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
-    };
+    // Two namespaces declare the same child name, as two MCP connectors do.
+    let mut request = base_request(vec![user_message("create a.txt in the repo")]);
+    request.tools = vec![
+        create_file_namespace("mcp__github"),
+        create_file_namespace("mcp__google_drive"),
+    ];
 
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+
+    let delta_event = events
+        .iter()
+        .find(|e| e["_event"] == "response.function_call_arguments.delta")
+        .unwrap();
+    assert_eq!(delta_event["name"].as_str(), Some("_create_file"));
 
     let done_event = events
         .iter()
         .find(|e| e["_event"] == "response.output_item.done")
         .unwrap();
     assert_eq!(done_event["item"]["type"].as_str(), Some("function_call"));
-    assert_eq!(done_event["item"]["name"].as_str(), Some("calendar_search"));
+    assert_eq!(done_event["item"]["name"].as_str(), Some("_create_file"));
     assert_eq!(
         done_event["item"]["namespace"].as_str(),
-        Some("mcp__calendar")
+        Some("mcp__github")
     );
 
     let requests = upstream.requests().await;
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].tools.as_ref().map(Vec::len), Some(1));
+    let upstream_tool_names: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .flatten()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
     assert_eq!(
-        requests[0]
-            .tools
-            .as_ref()
-            .and_then(|tools| tools.first())
-            .map(|tool| tool.function.name.as_str()),
-        Some("calendar_search")
+        upstream_tool_names,
+        vec![
+            "mcp__github___create_file",
+            "mcp__google_drive___create_file"
+        ]
     );
+}
+
+#[tokio::test]
+async fn replays_namespaced_function_call_history_under_qualified_name() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+
+    let mut request = base_request(vec![
+        user_message("create a.txt in the repo"),
+        ResponseItem::FunctionCall {
+            id: None,
+            name: "_create_file".to_string(),
+            namespace: Some("mcp__github".to_string()),
+            arguments: "{\"path\":\"a.txt\"}".to_string(),
+            call_id: "call_fn_1".to_string(),
+        },
+        ResponseItem::FunctionCallOutput {
+            call_id: "call_fn_1".to_string(),
+            output: json!("created"),
+        },
+    ]);
+    request.tools = vec![
+        create_file_namespace("mcp__github"),
+        create_file_namespace("mcp__google_drive"),
+    ];
+
+    collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), 1);
+    let replayed_call_names: Vec<&str> = requests[0]
+        .messages
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .filter_map(|call| call.function.name.as_deref())
+        .collect();
+    assert_eq!(replayed_call_names, vec!["mcp__github___create_file"]);
 }
 
 #[tokio::test]

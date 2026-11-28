@@ -2561,6 +2561,7 @@ impl Gateway {
                             let hidden = name
                                 .as_deref()
                                 .map(|n| is_hidden_tool_name(n, &tool_registry));
+                            let name = name.map(|n| client_tool_name(n, &tool_registry));
                             let decision = tool_delta_gate
                                 .on_delta(call_id, name, delta, hidden)
                                 .map_err(|_| {
@@ -3707,6 +3708,23 @@ fn is_hidden_tool_name(
         None => true,
         Some(ToolKind::ImageAnalysis) => true,
         Some(_) => false,
+    }
+}
+
+/// The name a client declared for an offered function or custom tool, given
+/// the name the upstream streamed. The two differ for namespace children, which
+/// are offered upstream under a namespace-qualified name while clients address
+/// them by the bare child name plus a separate `namespace` field. Names that
+/// resolve to no client-declared tool pass through unchanged.
+fn client_tool_name(
+    name: String,
+    registry: &crate::adapters::responses_to_chat::ToolRegistry,
+) -> String {
+    match registry.get(&name.to_ascii_lowercase()) {
+        Some(ToolKind::Function { public_name, .. } | ToolKind::Custom { public_name }) => {
+            public_name.clone()
+        }
+        _ => name,
     }
 }
 

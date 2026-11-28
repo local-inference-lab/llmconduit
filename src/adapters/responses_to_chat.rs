@@ -49,6 +49,15 @@ impl ToolRegistry {
     }
 }
 
+/// Upstream chat function name for a tool declared inside a Responses
+/// `namespace`. Chat Completions has one flat function-name space, so two
+/// namespaces that each declare the same child name (two MCP connectors with a
+/// `_create_file` tool) stay distinct only when the namespace is part of the
+/// name.
+fn namespaced_tool_name(namespace: &str, name: &str) -> String {
+    format!("{namespace}__{name}")
+}
+
 #[cfg(test)]
 impl ToolRegistry {
     pub fn from_map(by_name: HashMap<String, ToolKind>) -> Self {
@@ -206,13 +215,17 @@ pub fn lower_request_with_image_agent_and_roles(
             }
             ResponseItem::FunctionCall {
                 name,
+                namespace,
                 arguments,
                 call_id,
                 ..
             } => append_tool_call(
                 &mut messages,
                 call_id.clone(),
-                name.clone(),
+                match namespace {
+                    Some(namespace) => namespaced_tool_name(namespace, name),
+                    None => name.clone(),
+                },
                 parse_json_string(arguments)?,
                 pending_reasoning.take(),
             ),
@@ -708,6 +721,7 @@ fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
                 },
             }],
             ToolSpec::Namespace {
+                name: namespace,
                 tools: namespace_tools,
                 ..
             } => namespace_tools
@@ -721,7 +735,7 @@ fn lower_tools(specs: &[ToolSpec]) -> AppResult<Vec<ChatTool>> {
                     } => ChatTool {
                         kind: "function".to_string(),
                         function: ChatToolDefinition {
-                            name: name.clone(),
+                            name: namespaced_tool_name(namespace, name),
                             description: description.clone(),
                             parameters: Some(parameters.clone()),
                             strict: *strict,
@@ -844,7 +858,7 @@ fn build_tool_registry(specs: &[ToolSpec], image_agent_active: bool) -> AppResul
                 .iter()
                 .map(|tool| match tool {
                     NamespaceToolSpec::Function { name, .. } => (
-                        name.clone(),
+                        namespaced_tool_name(namespace, name),
                         ToolKind::Function {
                             public_name: name.clone(),
                             namespace: Some(namespace.clone()),
