@@ -143,13 +143,6 @@ pub struct Gateway {
     monitor: MonitorHub,
     raw_output: Option<RawOutput>,
     upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
-    /// Durable per-turn capture handle (see `turn_capture.rs`).
-    /// `TurnCapture::disabled()` when `turn_capture_dir` is unset -- every op
-    /// a no-op (no thread, no alloc, no fs). Unlike the monitor above, this is
-    /// NOT gated on `--with-debug-ui`: the DI root (`lib.rs`) attaches it
-    /// unconditionally via `with_turn_capture`, keyed only on
-    /// `config.turn_capture_dir`.
-    turn_capture: crate::turn_capture::TurnCapture,
     /// Throttle state for the "requested model not served → fell back to the
     /// default catalog model" WARN. Every request resolves the model TWICE (the
     /// HTTP layer to label the response, then the engine to drive the upstream
@@ -499,21 +492,6 @@ fn candidate_context_floor(plan: &crate::upstream::BackendCandidatePlan) -> Opti
         .min()
 }
 
-/// The clean-completion shape `run_turn` reports up to the terminal seam so the
-/// turn-capture artifact status can distinguish a genuine stop from a max-token
-/// truncation. A `finish_reason: length` turn completes cleanly (`Ok`) at the
-/// HTTP/serving layer, but its response was CUT SHORT, so the capture artifact
-/// must not claim `completed`; it maps to `incomplete`. Failed / cancelled turns
-/// are the `Err` arm and never reach this type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnCompletion {
-    /// The turn ended on a genuine stop (upstream `response.completed`).
-    Completed,
-    /// The turn was truncated by the upstream output-token cap (`finish_reason:
-    /// length` ⇒ `response.incomplete`).
-    Incomplete,
-}
-
 fn build_upstream_extra_body(
     defaults: serde_json::Map<String, Value>,
     request: &ResponsesRequest,
@@ -634,10 +612,6 @@ impl Gateway {
             monitor,
             raw_output,
             upstream_model_catalog: Arc::new(Mutex::new(None)),
-            // F1: disabled by default (zero overhead); the DI root attaches an
-            // enabled sink via `with_turn_capture` when `turn_capture_dir` is
-            // configured -- independent of `--with-debug-ui`.
-            turn_capture: crate::turn_capture::TurnCapture::disabled(),
             model_fallback_warned: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unknown_tool_call_counts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             tokenize_capability: Arc::new(std::sync::Mutex::new(TokenizeCapability::Unknown)),
@@ -678,23 +652,6 @@ impl Gateway {
             .lock()
             .expect("unknown tool counter lock poisoned")
             .clone()
-    }
-
-    /// Attach the F1 [`TurnCapture`](crate::turn_capture::TurnCapture) sink (built in
-    /// the DI root from `config.turn_capture_dir`). Consuming builder so it threads
-    /// through the `Gateway::new(...)` → `Arc::new` construction WITHOUT widening the
-    /// constructor signature (every test that builds a bare `Gateway` keeps the
-    /// default `disabled()` sink -- zero overhead).
-    pub fn with_turn_capture(mut self, turn_capture: crate::turn_capture::TurnCapture) -> Self {
-        self.turn_capture = turn_capture;
-        self
-    }
-
-    /// Access the F1 durable per-turn capture handle. `is_enabled()` is `false`
-    /// when `turn_capture_dir` is unset, in which case every capture op is a
-    /// no-op (no thread, no alloc, no fs). Independent of the debug UI.
-    pub fn turn_capture(&self) -> &crate::turn_capture::TurnCapture {
-        &self.turn_capture
     }
 
     pub fn config(&self) -> &Config {
@@ -876,62 +833,11 @@ impl Gateway {
         Ok(())
     }
 
-    /// Public entry point: stream a canonical Responses request. Thin wrapper that
-    /// delegates to [`stream_responses_with_api_call_id`](Self::stream_responses_with_api_call_id)
-    /// with no `api_call_id`, so existing callers (tests, non-instrumented paths)
-    /// keep this exact signature. The HTTP handlers pass the `api_call_id` from the
-    /// request extension via the `_with_api_call_id` variant so the engine can
-    /// reach the request's turn-capture state.
     pub async fn stream_responses(
         self: Arc<Self>,
         request: ResponsesRequest,
     ) -> AppResult<ReceiverStream<SseEvent>> {
-        self.stream_responses_with_api_call_id(request, None).await
-    }
-
-    pub async fn stream_responses_with_api_call_id(
-        self: Arc<Self>,
-        request: ResponsesRequest,
-        api_call_id: Option<String>,
-    ) -> AppResult<ReceiverStream<SseEvent>> {
-        // The turn-capture engine guard. `state(id)` reaches the same per-turn
-        // state the HTTP layer's `start()` registered, so the engine terminal and
-        // the served-body tee share one state. `None` when capture is disabled or
-        // no `api_call_id` was threaded (the public wrapper / non-instrumented
-        // paths). Built here, before the pre-spawn `?` paths (so a lowering/budget
-        // failure finalizes it via `finalize_pre_spawn_err`), and moved into the
-        // terminal `tokio::spawn` below. `new` claims the turn so the middleware
-        // backstop stays inert; the guard's `Drop` is the abandoned/panicked-turn
-        // fallback (`failed`).
-        let capture_guard = api_call_id.as_deref().and_then(|id| {
-            self.turn_capture()
-                .state(id)
-                .map(crate::turn_capture::CaptureGuard::new)
-        });
-        // A pre-spawn early return (replay baseline lookup, lowering/validation, or
-        // budgeting below) finalizes the capture guard `failed` with the error as
-        // its reason, rather than falling through to the guard's `Drop` fallback.
-        let finalize_pre_spawn_err = |err: AppError| -> AppError {
-            // F1c: a pre-spawn failure (bad request / lowering / budget) is always
-            // `failed`. Record it on the capture guard so the artifact carries the
-            // terminal reason; the served side is the error body the handler returns
-            // (teed by the HTTP layer), so the both-`done` barrier still resolves and
-            // writes a `status:"failed"` artifact — never a hang (AC-7). Idempotent.
-            if let Some(guard) = &capture_guard {
-                guard.finalize("failed", Some(&err.to_string()));
-            }
-            err
-        };
-
-        let (resolved_model, request_genuine) = self
-            .resolve_request_model(&request.model)
-            .await
-            .map_err(&finalize_pre_spawn_err)?;
-        // F1c: stamp the resolved/served model onto the capture outcome metadata now
-        // that resolution has settled (absent for a turn that fails before here).
-        if let Some(guard) = &capture_guard {
-            guard.set_model_served(&resolved_model);
-        }
+        let (resolved_model, request_genuine) = self.resolve_request_model(&request.model).await?;
         let mut request = self.apply_system_prompt_prefix(request, &resolved_model);
 
         // D1/E2b: minted here rather than just before the `tokio::spawn` below
@@ -969,9 +875,9 @@ impl Gateway {
                 // Reject BEFORE dispatch: a bad-request 4xx via `AppError::
                 // bad_request` (400), never `AppError::upstream` (502) — the
                 // provider is not contacted at all, so it is never cooled.
-                return Err(finalize_pre_spawn_err(AppError::bad_request(
+                return Err(AppError::bad_request(
                     "upstream model is text-only; images are not supported",
-                )));
+                ));
             }
             let degraded_images = crate::vision::degrade_residual_images(&mut request.input);
             if degraded_images > 0 {
@@ -1004,10 +910,7 @@ impl Gateway {
             }
         }
 
-        let (baseline_record, prefix_len) = self
-            .find_replay_baseline(&request)
-            .await
-            .map_err(&finalize_pre_spawn_err)?;
+        let (baseline_record, prefix_len) = self.find_replay_baseline(&request).await?;
         let mut tail_request = request.clone();
         tail_request.input = request.input[prefix_len..].to_vec();
         if self.config.brave_api_key.is_none() {
@@ -1048,8 +951,7 @@ impl Gateway {
                 .unwrap_or_default(),
             vision_session.is_some(),
             roles,
-        )
-        .map_err(&finalize_pre_spawn_err)?;
+        )?;
 
         // G3 pre-flight context budgeting (T9: candidate-set seam). Estimate
         // over the LOWERED upstream payload (`lowered.messages`/`tools`/scalars)
@@ -1097,7 +999,7 @@ impl Gateway {
         // could not be resolved) and whose egress never reads the field
         // (Chat/Responses egress convert/strip it away -- see
         // `http.rs::responses_wire_event_data`, CR1.1). We cannot skip the
-        // compute for that combination: `stream_responses_with_api_call_id` is
+        // compute for that combination: `stream_responses` is
         // the single funnel for all three egress surfaces (Anthropic/Chat/
         // Responses) and has no visibility into which one the caller
         // (`http.rs`, one layer up) will use to drain the returned stream --
@@ -1158,31 +1060,9 @@ impl Gateway {
                     estimated_input_tokens,
                     resolved_model,
                     vision_session,
-                    api_call_id,
                     tx.clone(),
                 )
                 .await;
-            // Report the engine terminal to the turn-capture guard (status and
-            // reason come from the engine seam only, never the served tee).
-            // Idempotent first-writer-wins; the both-`done` barrier assembles and
-            // evicts once the served tee's `served_done` has also fired. A
-            // `length`-truncated turn is `Ok` but its response was cut short, so
-            // its artifact status is `incomplete`. `is_cancelled()` (499, client
-            // hung up) maps to `cancelled`; any other error to `failed`.
-            if let Some(guard) = &capture_guard {
-                match &result {
-                    Ok(TurnCompletion::Incomplete) => {
-                        guard.finalize("incomplete", Some("response.incomplete"));
-                    }
-                    Ok(TurnCompletion::Completed) => {
-                        guard.finalize("completed", Some("response.completed"));
-                    }
-                    Err(err) if err.is_cancelled() => {
-                        guard.finalize("cancelled", Some("client_disconnected"));
-                    }
-                    Err(err) => guard.finalize("failed", Some(&err.to_string())),
-                }
-            }
             if let Err(err) = &result {
                 if tx.is_closed() {
                     gateway
@@ -1350,7 +1230,7 @@ impl Gateway {
         response_format: Option<Value>,
         reasoning_effort: Option<String>,
         // C3: the pre-spawn G3 estimate (`estimate_input_tokens`) for THIS turn's
-        // lowered payload, computed once by the caller (`stream_responses_with_api_call_id`).
+        // lowered payload, computed once by the caller (`stream_responses`).
         // Stamped onto `response.created` (`created_event`, below) so the Anthropic
         // streaming converter can seed a non-zero `message_start.usage.input_tokens`
         // instead of a hardcoded `0` — see that fn's doc comment for why the REAL
@@ -1362,11 +1242,8 @@ impl Gateway {
         // images against, and the signal to suppress `analyzeImage` streamed
         // deltas from the client.
         vision_session: Option<String>,
-        // The inbound `api_call_id` of the request, when it has one, used to reach
-        // the request's turn-capture state.
-        api_call_id: Option<String>,
         tx: mpsc::Sender<SseEvent>,
-    ) -> AppResult<TurnCompletion> {
+    ) -> AppResult<()> {
         // Names the provider that serves this response, for the unknown-tool
         // warn log and counter. Shared with every upstream request of the
         // response: the bare leaf or the failover layer records the name.
@@ -1698,17 +1575,6 @@ impl Gateway {
         // — either maps it (`reasoning_effort_map`) or clamps it to the backend's
         // vocabulary in `finalize_request_for_backend`.
         let normalized_stop = crate::models::chat::normalize_stop(request.stop.clone())?;
-        // F1d: the turn's durable-capture handle (Topic F), looked up ONCE by
-        // `api_call_id` from the SAME registry the `CaptureGuard` built above
-        // reads — `None` when capture is disabled or this request was never
-        // instrumented (the public non-`api_call_id` wrapper). Cloned onto every
-        // per-round `BackendChatRequest` below (a turn's tool-call loop can dispatch
-        // multiple upstream rounds; the failover/routing rebuilds clone it further
-        // — AC-11), so the leaf writes each attempt's on-wire request into the SAME
-        // turn's `upstream_request` section (last-writer-wins).
-        let capture = api_call_id
-            .as_deref()
-            .and_then(|id| self.turn_capture().state(id));
         // The profile role policy for this resolved model — the SAME config the
         // initial lowering used (`resolve_roles_config_for_resolved_model`,
         // pre-spawn). Drives the pre-send adjacency merge + repair-note shaping
@@ -1766,10 +1632,7 @@ impl Gateway {
                 Some(response_id.clone()),
                 Some(Arc::clone(&serving_provider)),
             )
-            .with_thinking_override(request.thinking)
-            // F1d: attach the turn-capture handle (see above) so the leaf's
-            // `upstream_request` write can reach this turn's artifact.
-            .with_capture(capture.clone());
+            .with_thinking_override(request.thinking);
             let stream_result = tokio::select! {
                 biased;
                 _ = tx.closed() => return Err(AppError::cancelled()),
@@ -2289,15 +2152,7 @@ impl Gateway {
             self.send_event(&tx, completed_event(resource)).await?;
         }
         self.monitor.emit(response_id, MonitorEventKind::Completed);
-        // F1c (finding #3): carry the terminal shape to the seam so the capture
-        // artifact records `incomplete` for a max-token truncation. `is_incomplete`
-        // was already derived above from the upstream `finish_reason` (the same bit
-        // that chose `response.incomplete` vs `response.completed`).
-        Ok(if is_incomplete {
-            TurnCompletion::Incomplete
-        } else {
-            TurnCompletion::Completed
-        })
+        Ok(())
     }
 
     /// Resolve `model` against the upstream catalog, returning the served model

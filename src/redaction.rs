@@ -105,15 +105,11 @@ pub fn redact_image_uris_in_value(value: &mut serde_json::Value) {
 }
 
 /// Recursively redact SENSITIVE-KEY values in a JSON value — the shared walker
-/// behind `http::redact_payload_secrets` (D1 R1 #10's "single sensitive-key
-/// authority" extended to the walk itself, not just [`is_sensitive_payload_key`]),
-/// so a NEW logged surface (e.g. the turn-capture `upstream_request` section,
-/// `upstream.rs`) reuses the SAME redaction instead of re-implementing it
-/// (AGENTS.md: don't bypass `redact_payload_secrets` when adding a new logged
-/// surface). Any object key satisfying [`is_sensitive_payload_key`] has its value
-/// replaced with the literal string `"[redacted]"`, regardless of nesting depth;
-/// every other value is walked recursively (objects/arrays) or left as-is
-/// (scalars).
+/// behind `http::redact_payload_secrets`, so every logged surface applies the
+/// same redaction. Any object key satisfying [`is_sensitive_payload_key`] has
+/// its value replaced with the literal string `"[redacted]"`, regardless of
+/// nesting depth; every other value is walked recursively (objects/arrays) or
+/// left as-is (scalars).
 pub(crate) fn redact_payload_secrets_in_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {

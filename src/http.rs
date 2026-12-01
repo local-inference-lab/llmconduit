@@ -48,8 +48,6 @@ use axum::routing::on;
 use axum::routing::post;
 use futures::SinkExt;
 use futures::StreamExt;
-use http_body::Frame;
-use http_body::SizeHint;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest;
@@ -57,10 +55,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::Read;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Poll;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -68,13 +63,6 @@ use uuid::Uuid;
 
 const API_LOG_PAYLOAD_DUMP_LIMIT_BYTES: usize = 16 * 1024;
 const API_LOG_PREVIEW_CHARS: usize = 160;
-/// Fable review (Finding 1): inbound bodies at or below this size have their
-/// turn-capture redaction done INLINE; a larger body moves the parse+redact+
-/// re-serialize onto the blocking pool so a multi-MB Claude Code (1M-context)
-/// request never stalls the tokio worker (which the synchronous path did — 100ms+
-/// plus a 3–6× transient allocation spike per concurrent request). Set to the SAME
-/// 16 KiB as the journal dump gate ([`API_LOG_PAYLOAD_DUMP_LIMIT_BYTES`]).
-const TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES: usize = API_LOG_PAYLOAD_DUMP_LIMIT_BYTES;
 const UNKNOWN_MODEL_CREATED_AT: &str = "1970-01-01T00:00:00Z";
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -118,27 +106,13 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         // on that same ceiling instead of axum's stock 2 MiB default. Both read
         // the single configured value (`max_request_body_bytes`, which the
         // middleware re-reads from the same gateway config) — there is no second,
-        // larger hidden limit. The middleware state stays `Arc<Gateway>` because
-        // `log_api_call` also starts the turn capture from it.
+        // larger hidden limit.
         .layer(middleware::from_fn_with_state(
             Arc::clone(&gateway),
             log_api_call,
         ))
         .layer(DefaultBodyLimit::max(max_request_body_bytes))
         .with_state(gateway)
-}
-
-/// Whether a request is an instrumented inference turn: the METHOD must be
-/// `POST` AND the path one of the three canonical inference entry points. The
-/// method check matters because `/v1/messages` also serves HEAD/OPTIONS probes;
-/// those (and any non-POST) must not start a turn capture. `/v1/completions` is
-/// a raw upstream passthrough that bypasses the engine (never instrumented).
-fn is_flow_capture_request(method: &axum::http::Method, path: &str) -> bool {
-    method == axum::http::Method::POST
-        && matches!(
-            path,
-            "/v1/responses" | "/v1/messages" | "/v1/chat/completions"
-        )
 }
 
 /// Inbound `Content-Encoding` decompression. codex-tui 0.145+ zstd-compresses
@@ -239,15 +213,6 @@ async fn log_api_call(
     // extractor) cannot bound memory here because this middleware buffers the
     // whole body for logging FIRST — so the cap is also enforced at the read
     // below for bodies that arrive without a (trustworthy) Content-Length.
-    //
-    // F1b turn-capture scope (review #3): these PRE-body-read rejections (the 413
-    // here, and the read-failure 413/400 just below) return BEFORE the capture
-    // gate runs and BEFORE any `api_call_id` turn/`inbound_request` section is
-    // minted — so they are intentionally NOT captured: there is no turn to attach
-    // a `served_response` to, and we do not mint one just to record a 413.
-    // Every POST-gate response (an engine error, a `Reject`, any 4xx/5xx produced
-    // AFTER the gate) IS teed, because the tee wraps the WHOLE `next.run` result
-    // below regardless of status.
     let declared_length = content_length(&headers);
     if let Some(declared) = declared_length
         && declared > max_request_body_bytes as u64
@@ -300,7 +265,7 @@ async fn log_api_call(
 
     // Inbound `Content-Encoding` decompression (codex-tui 0.145+ sends
     // `Content-Encoding: zstd` for Responses bodies). Decoded here, BEFORE the
-    // log/body-summary/flow-store/turn-capture seams, so every downstream
+    // log and body-summary seams, so every downstream
     // consumer — including the `Json<...>` extractor on the rebuilt request —
     // sees plain JSON bytes. The `Content-Encoding` header is stripped and
     // `Content-Length` is corrected so the rebuilt request is self-consistent
@@ -370,78 +335,8 @@ async fn log_api_call(
         );
     }
 
-    // Turn capture instruments POST requests on the whitelisted inference paths
-    // when `turn_capture_dir` is configured, so a HEAD/OPTIONS probe or any other
-    // path starts no capture.
-    let capture_gate =
-        is_flow_capture_request(&method, uri.path()) && gateway.turn_capture().is_enabled();
-
-    // The `api_call_id` extension the engine reads to reach the per-turn capture
-    // state.
-    if capture_gate {
-        parts
-            .extensions
-            .insert(crate::turn_capture::ApiCallId(api_call_id.clone()));
-    }
-
-    // F1b: start the per-turn artifact and write the redacted inbound-request
-    // section. `redacted_inbound_section` COPIES + redacts the body (secret keys +
-    // image URIs, the SAME path `payload_for_log` uses — AGENTS.md line 137/144),
-    // never retaining a slice of the 256 MiB buffer.
-    let turn_capture_state = if capture_gate {
-        // Finding 1: redact OFF the tokio worker for large bodies (spawn_blocking),
-        // AWAITED here before `write_inbound_request` so the section is written +
-        // closed before the finalize barrier can read it. `body_bytes.clone()` is a
-        // cheap Arc-backed `Bytes` clone; the offload copies it into an OWNED `Vec` for
-        // the blocking task (F1 — so nothing pins the 256 MiB backing) and this clone
-        // is dropped before `body_bytes` is moved into the rebuilt request below.
-        let (model_requested, inbound_section, inbound_partial) =
-            offload_redacted_inbound_section(body_bytes.clone()).await;
-        let state = gateway
-            .turn_capture()
-            .start(&api_call_id, model_requested, epoch_millis());
-        if let Some(state) = &state {
-            state.write_inbound_request(&inbound_section);
-            if inbound_partial {
-                // F3 (Fable-fix): the redaction offload could not capture the body (a
-                // spawn_blocking join failure); mark the section partial so it never
-                // reads as a complete inbound body (don't-lie-with-zeros).
-                state.mark_inbound_request_degraded();
-            }
-        }
-        state
-    } else {
-        None
-    };
-
-    // F1c: the turn-capture MIDDLEWARE backstop, held across `next.run`. If the
-    // request NEVER reaches the engine (a `Json`/extractor rejection, a
-    // `convert_request` error — so no engine `CaptureGuard` is ever built), the turn
-    // is UNCLAIMED at this guard's `Drop`, which then finalizes the engine side
-    // `failed`/`"unhandled"`. That closes the both-`done` barrier (the served tee
-    // below always fires `served_done`), so the registry entry + `.work` dir are
-    // evicted and a useful `status:"failed"` artifact is still written — no hang, no
-    // leak. A turn that reached the engine is CLAIMED synchronously (before
-    // `next.run` returns), so this backstop is inert for it.
-    let _capture_backstop = turn_capture_state
-        .as_ref()
-        .map(|state| crate::turn_capture::MiddlewareCaptureGuard::new(Arc::clone(state)));
-
     let request = Request::from_parts(parts, Body::from(body_bytes));
     let response = next.run(request).await;
-    // F1b served-body tee (spec Design #4): wrap the outbound response `Body` so
-    // every served byte — streaming SSE, non-streaming JSON, or a handler error
-    // body — is copied to the `served_response` section; its `Drop` marks
-    // `served_done(partial)` when the stream did not reach a clean end (a client
-    // disconnect drops the body mid-stream). One wrapper covers all served shapes.
-    // Review #3: this wraps the WHOLE `next.run` result unconditionally, so every
-    // POST-gate error response (an engine error, a `Reject`, any 4xx/5xx minted
-    // after the gate inserted the `ApiCallId` extension) is teed too — only the
-    // PRE-body-read 413/400 rejections above (no turn minted) are out of scope.
-    let response = match turn_capture_state {
-        Some(state) => tee_served_body(response, state),
-        None => response,
-    };
     // Per-request model-resolution audit: the handler tags the response with the
     // served model (and the requested model when it differs) via
     // `with_model_headers`; echo both here so every response record shows whether
@@ -539,97 +434,8 @@ fn payload_for_log(body: &Bytes) -> String {
 }
 
 fn redact_payload_secrets(value: &mut Value) {
-    // Single sensitive-key authority AND walker now live in `crate::redaction`
-    // (D1 R1 #10; F1d extended the shared authority from just the key-list to the
-    // walk itself, so `upstream.rs`'s turn-capture `upstream_request` section can
-    // reuse the EXACT same redaction without duplicating the tree-walk here).
-    // This name stays as the documented call-through (AGENTS.md line 137, the F1
-    // spec) — only its body changed.
+    // The sensitive-key list and the tree walk live in `crate::redaction`.
     crate::redaction::redact_payload_secrets_in_value(value);
-}
-
-/// F1b: the redacted bytes for the turn-capture `inbound_request` section, plus
-/// the requested `model` (outcome metadata). Redaction MIRRORS `payload_for_log`
-/// EXACTLY — secret keys via [`redact_payload_secrets`], image/data URIs via
-/// [`crate::redaction::redact_image_uris_in_value`] — so the on-disk artifact is a
-/// NEW logged surface that does NOT bypass `redact_payload_secrets` (AGENTS.md
-/// line 137) and never carries raw image bytes. Parses/serializes a fresh owned
-/// `Value`, so it COPIES out of `body` and never retains a slice of the 256 MiB
-/// middleware buffer (AGENTS.md line 144).
-fn redacted_inbound_section(body: &[u8]) -> (Option<String>, Vec<u8>) {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(mut value) => {
-            let model = value
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            redact_payload_secrets(&mut value);
-            crate::redaction::redact_image_uris_in_value(&mut value);
-            let bytes = serde_json::to_vec(&value)
-                .unwrap_or_else(|_| b"<failed to serialize json>".to_vec());
-            (model, bytes)
-        }
-        Err(_) => {
-            // Non-JSON body: still strip image URIs from the raw text so a
-            // `data:`/signed URL in a malformed/odd payload is not captured raw.
-            let redacted = crate::redaction::redact_image_uris(&String::from_utf8_lossy(body));
-            (None, redacted.into_bytes())
-        }
-    }
-}
-
-/// Fable review (Finding 1): produce the redacted `inbound_request` bytes, moving the
-/// CPU-bound parse+redact+re-serialize OFF the tokio worker for a LARGE body via
-/// `spawn_blocking` (mirroring `upstream::UpstreamRequestLogger`). Small bodies
-/// (`<= TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES`) stay inline — the blocking-pool hop
-/// isn't worth it. Redaction is IDENTICAL on both paths (it is the SAME
-/// [`redacted_inbound_section`]). The caller AWAITS this INLINE, before
-/// `write_inbound_request` (append + close), so the section is fully written and
-/// closed before the both-`done` finalize barrier can read it (no section race, no
-/// hang). Returns `(model_requested, redacted_bytes, partial)`; `partial` is `true`
-/// ONLY on a join failure (the body could not be captured -- the caller then marks
-/// the section degraded rather than reporting a false "complete", don't-lie-with-zeros).
-///
-/// F1 (Fable-fix): the blocking task is handed an OWNED `Vec<u8>` copy of the body,
-/// NOT the Arc-backed `Bytes` — moving a `Bytes` clone into `spawn_blocking` would PIN
-/// the whole 256 MiB inbound middleware backing allocation for the task's lifetime,
-/// and a DETACHED task (outer future cancelled) would keep it pinned (AGENTS.md line
-/// 144 — no retained slice of that buffer). The owned right-sized copy is the intended
-/// cost; the redacted output is likewise a fresh owned `Vec`.
-async fn offload_redacted_inbound_section(body: Bytes) -> (Option<String>, Vec<u8>, bool) {
-    if body.len() <= TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES {
-        let (model, bytes) = redacted_inbound_section(&body);
-        return (model, bytes, false);
-    }
-    // Copy to an OWNED, right-sized `Vec` and DROP the Arc-backed `Bytes` BEFORE the
-    // blocking hop, so nothing pins the 256 MiB backing across the task (or after, on
-    // cancellation when the task detaches).
-    let owned: Vec<u8> = body.to_vec();
-    drop(body);
-    match tokio::task::spawn_blocking(move || redacted_inbound_section(&owned)).await {
-        Ok((model, bytes)) => (model, bytes, false),
-        // `redacted_inbound_section` is panic-free (serde failures fall back to a
-        // marker), so a `JoinError` here means the runtime is shutting down. Record an
-        // honest, NON-EMPTY marker AND signal `partial` so the section still closes
-        // (never a hang) and never reads as a fabricated empty/complete body
-        // (don't-lie-with-zeros; F3).
-        Err(err) => {
-            tracing::warn!(error = %err, "turn-capture: inbound redaction task failed");
-            (
-                None,
-                b"<turn-capture: inbound redaction task failed>".to_vec(),
-                true,
-            )
-        }
-    }
-}
-
-/// Current wall-clock time as epoch milliseconds.
-fn epoch_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
 }
 
 fn summarize_json_api_body(path: &str, value: &Value) -> String {
@@ -1063,15 +869,12 @@ fn json_type(value: &Value) -> &'static str {
 
 async fn post_responses(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<ResponsesRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
     let served = gateway.resolve_request_model(&request.model).await?.0;
     let wants_stream = request.stream;
-    let stream = gateway
-        .stream_responses_with_api_call_id(request, api_call_id.map(|extension| extension.0.0))
-        .await?;
+    let stream = gateway.stream_responses(request).await?;
     let response = if wants_stream {
         stream_responses_response(stream)
     } else {
@@ -1095,9 +898,8 @@ async fn post_responses(
 /// `failed`/`incomplete`/`error` and closing the socket.
 ///
 /// The stream reuses the SAME engine path as `post_responses`
-/// (`stream_responses_with_api_call_id`), so model resolution, failover, and the
-/// tool loop are unchanged. WS turns are not instrumented by turn capture (it
-/// gates on POST), so the api_call_id passed here is `None`.
+/// (`stream_responses`), so model resolution, failover, and the tool loop are
+/// unchanged.
 async fn get_responses(
     State(gateway): State<Arc<Gateway>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -1172,10 +974,7 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     request.stream = true;
 
     // 3. Run the turn through the SAME engine path as the HTTP POST.
-    let event_stream = match gateway
-        .stream_responses_with_api_call_id(request, None)
-        .await
-    {
+    let event_stream = match gateway.stream_responses(request).await {
         Ok(s) => s,
         Err(err) => {
             let _ = send_responses_ws_error(&mut sink, "internal_error", &err.to_string()).await;
@@ -1256,11 +1055,9 @@ async fn send_responses_ws_error(
 
 async fn post_messages(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<AnthropicRequest>,
 ) -> Response {
-    let api_call_id = api_call_id.map(|extension| extension.0.0);
-    match handle_post_messages(gateway, request, api_call_id).await {
+    match handle_post_messages(gateway, request).await {
         Ok(response) => response,
         Err(err) => anthropic_error_response(err),
     }
@@ -1353,7 +1150,6 @@ async fn handle_count_tokens(
 
 async fn post_chat_completions(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
@@ -1364,12 +1160,7 @@ async fn post_chat_completions(
         .as_ref()
         .is_some_and(|options| options.include_usage);
     let responses_request = chat_completions::convert_request(request)?;
-    let stream = gateway
-        .stream_responses_with_api_call_id(
-            responses_request,
-            api_call_id.map(|extension| extension.0.0),
-        )
-        .await?;
+    let stream = gateway.stream_responses(responses_request).await?;
 
     let response = if wants_stream {
         stream_chat_completions_response(model.clone(), include_usage, stream)
@@ -1413,7 +1204,6 @@ async fn post_completions(
 async fn handle_post_messages(
     gateway: Arc<Gateway>,
     request: AnthropicRequest,
-    api_call_id: Option<String>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
     let model = gateway.resolve_request_model(&request.model).await?.0;
@@ -1423,9 +1213,7 @@ async fn handle_post_messages(
         Some(AnthropicThinking::Enabled { .. } | AnthropicThinking::Adaptive { .. })
     );
     let responses_request = anthropic_to_responses::convert_request(request)?;
-    let stream = gateway
-        .stream_responses_with_api_call_id(responses_request, api_call_id)
-        .await?;
+    let stream = gateway.stream_responses(responses_request).await?;
 
     let response = if wants_stream {
         stream_anthropic_response(model.clone(), suppress_reasoning, stream)?
@@ -1457,160 +1245,6 @@ fn with_model_headers(mut response: Response, requested: &str, served: &str) -> 
         headers.insert(HeaderName::from_static("x-llmconduit-requested"), value);
     }
     response
-}
-
-/// F1b served-response tee: an `http_body::Body` that mirrors `inner` frame for
-/// frame, COPYING each DATA frame's bytes into the turn-capture `served_response`
-/// section (never retaining the frame's backing allocation) and passing every
-/// frame through UNCHANGED — so SSE framing, keep-alive comments, and trailers are
-/// preserved byte-for-byte. Capture is BACK-PRESSURED (F1b review #1): before
-/// pulling each frame it reserves a slot in the section's BOUNDED writer channel
-/// and, when the writer is behind, returns `Poll::Pending` — throttling the served
-/// stream to disk pace rather than buffering the whole body in RAM (bounded
-/// memory, AGENTS.md). Its `Drop` reports `served_done`: `partial` unless the
-/// stream reached a clean end (a `Ready(None)` poll, or delivering its full
-/// promised length). A client disconnect drops the body mid-stream → partial.
-/// F1b review r2: if `served_sink` ever closes early (writer gone mid-stream —
-/// see the field doc), that alone permanently marks the section `partial` via
-/// `mark_served_degraded`, REGARDLESS of how `Drop`'s own clean-end check comes
-/// out — a truncated capture must never be reported complete just because the
-/// client-facing stream itself still ended cleanly.
-struct TeeBody {
-    inner: Body,
-    state: Arc<crate::turn_capture::TurnCaptureState>,
-    /// Back-pressured sink into the `served_response` section's BOUNDED writer
-    /// channel (F1b review #1). `None` once the writer is gone (a section write
-    /// error closed the channel) — capture then stops but the served stream
-    /// continues byte-for-byte (a diagnostic failure must never break the served
-    /// bytes). The transition to `None` also permanently marks the section
-    /// `partial` (F1b review r2) — see `poll_frame`.
-    served_sink: Option<crate::turn_capture::ServedSink>,
-    /// Set once `inner` yields `Poll::Ready(None)` (clean end-of-stream).
-    clean_eos: bool,
-    /// Total DATA bytes forwarded so far (for the exact-length clean check).
-    forwarded: u64,
-    /// The inner body's exact promised length at construction (a non-streaming JSON
-    /// body has `Some`; a chunked SSE stream has `None`). When `Some`, delivering
-    /// that many bytes is a clean end even if hyper stops polling the
-    /// Content-Length body before it yields `Ready(None)`.
-    exact_len: Option<u64>,
-}
-
-impl http_body::Body for TeeBody {
-    type Data = Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // `axum::body::Body` is `Unpin`, so the fields can be reached by `&mut`.
-        let this = self.get_mut();
-
-        // Bounded-memory back-pressure (F1b review #1): reserve a slot in the
-        // served-section writer channel BEFORE pulling the next frame. If the disk
-        // writer is behind, the BOUNDED channel is full → `poll_reserve` returns
-        // `Pending` and we propagate it, throttling the served stream to the
-        // writer's pace instead of piling the whole body into RAM. A closed channel
-        // (writer gone) drops the sink; we then forward WITHOUT capture — a
-        // diagnostic failure must never break or stall the served stream (AGENTS.md).
-        // F1b review r2 (don't-lie-with-zeros): that also means every byte from
-        // here on is missing the section, so mark the section degraded RIGHT NOW —
-        // sticky, so a later clean end-of-stream can never report this capture
-        // complete (`TurnCaptureState::mark_served_degraded`).
-        if let Some(sink) = this.served_sink.as_mut() {
-            match sink.poll_reserve(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(_)) => {
-                    this.served_sink = None;
-                    this.state.mark_served_degraded();
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref()
-                    && !data.is_empty()
-                {
-                    this.forwarded = this.forwarded.saturating_add(data.len() as u64);
-                    // Send the COPY into the slot reserved above; the frame passes
-                    // through to the client UNCHANGED (never a retained slice —
-                    // AGENTS.md). A failed send just means the writer went away —
-                    // mark the section degraded (F1b review r2; see above).
-                    if let Some(sink) = this.served_sink.as_mut()
-                        && sink.send(data.to_vec()).is_err()
-                    {
-                        this.served_sink = None;
-                        this.state.mark_served_degraded();
-                    }
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(None) => {
-                this.clean_eos = true;
-                Poll::Ready(None)
-            }
-            other => other,
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl Drop for TeeBody {
-    fn drop(&mut self) {
-        // Clean when we observed end-of-stream, OR forwarded the full promised
-        // length (hyper can stop polling a Content-Length body before it ever
-        // yields `Ready(None)`, so a complete non-streaming response would else be
-        // mis-flagged partial). Otherwise the served stream was cut short (client
-        // disconnect / mid-stream error) → partial. F1b review r2: this `clean`
-        // check is about the CLIENT-facing stream only — if the section itself
-        // was marked degraded mid-stream (`poll_frame`'s `mark_served_degraded`
-        // calls, section write errors), `served_done`'s `close` cannot unset that
-        // sticky mark no matter what we pass here, so a `served_sink` failure can
-        // never be reported as a complete capture just because the client still
-        // saw a clean end.
-        let clean = self.clean_eos || self.exact_len.is_some_and(|len| self.forwarded >= len);
-        self.state.served_done(!clean);
-    }
-}
-
-/// Wrap `response`'s body in a [`TeeBody`] so its served bytes are captured to the
-/// turn's `served_response` section. Status/headers are preserved; only the body
-/// is wrapped, and `size_hint`/`is_end_stream` are forwarded so a non-streaming
-/// response keeps its `Content-Length` and framing.
-fn tee_served_body(
-    response: Response,
-    state: Arc<crate::turn_capture::TurnCaptureState>,
-) -> Response {
-    let (parts, body) = response.into_parts();
-    let exact_len = http_body::Body::size_hint(&body).exact();
-    // F1c (finding #2): record that the served tee is now installed BEFORE the
-    // `MiddlewareCaptureGuard` served backstop can drop (it drops when `log_api_call`
-    // returns, AFTER this runs). With the tee installed, the tee's own `Drop` owns
-    // `served_done`; the backstop stays inert. Only a pre-tee unwind (this never
-    // runs) leaves the flag false, so the backstop fires `served_done` to resolve the
-    // barrier instead of leaking the turn.
-    state.mark_served_tee_installed();
-    // Take the back-pressured served sink BEFORE moving `state` into the tee.
-    let served_sink = state.served_sink();
-    let tee = TeeBody {
-        inner: body,
-        state,
-        served_sink,
-        clean_eos: false,
-        forwarded: 0,
-        exact_len,
-    };
-    Response::from_parts(parts, Body::new(tee))
 }
 
 fn stream_chat_completions_response(
@@ -2144,113 +1778,6 @@ mod tests {
     use super::should_proxy_response_header;
     use axum::body::Bytes;
     use axum::http::HeaderName;
-
-    /// Finding 1: the inbound redaction produces IDENTICAL redacted output on the
-    /// inline (small) and `spawn_blocking` (large) paths — a secret-bearing field and
-    /// an image `data:` URI are BOTH redacted, with no raw secret/image bytes
-    /// surviving, and the requested `model` is still extracted. The large body forces
-    /// the off-worker path (`> TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES`); the small one
-    /// stays inline. Both must round-trip to valid JSON with the same redaction.
-    #[tokio::test]
-    async fn offload_inbound_redacts_small_inline_and_large_spawn_blocking_identically() {
-        use serde_json::Value;
-        let body_with_filler = |filler: &str| {
-            Bytes::from(format!(
-                r#"{{"model":"claude-x","api_key":"sk-LEAK-INBOUND-9999","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,RAWINBOUNDIMG7777"}}}},{{"type":"text","text":"{filler}"}}]}}]}}"#
-            ))
-        };
-
-        let small = body_with_filler("hi");
-        assert!(
-            small.len() <= super::TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES,
-            "small body takes the inline path"
-        );
-        let (model_small, red_small, partial_small) =
-            super::offload_redacted_inbound_section(small.clone()).await;
-        assert!(!partial_small, "a clean inline redaction is not partial");
-
-        let large = body_with_filler(&"x".repeat(32 * 1024));
-        assert!(
-            large.len() > super::TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES,
-            "large body takes the spawn_blocking path"
-        );
-        let (model_large, red_large, partial_large) =
-            super::offload_redacted_inbound_section(large).await;
-        assert!(
-            !partial_large,
-            "a clean spawn_blocking redaction is not partial"
-        );
-
-        for (label, model, redacted) in [
-            ("small/inline", model_small, red_small),
-            ("large/spawn_blocking", model_large, red_large),
-        ] {
-            assert_eq!(
-                model.as_deref(),
-                Some("claude-x"),
-                "{label}: model extracted"
-            );
-            let text = String::from_utf8(redacted).expect("redacted section is UTF-8");
-            assert!(
-                !text.contains("sk-LEAK-INBOUND-9999"),
-                "{label}: secret value redacted"
-            );
-            assert!(
-                text.contains("[redacted]"),
-                "{label}: secret marker present"
-            );
-            assert!(
-                !text.contains("RAWINBOUNDIMG7777"),
-                "{label}: raw image bytes redacted"
-            );
-            assert!(
-                text.contains("<redacted uri>"),
-                "{label}: image URI marker present"
-            );
-            let value: Value = serde_json::from_str(&text).expect("redacted section is valid JSON");
-            assert_eq!(value["model"], "claude-x", "{label}: structure intact");
-        }
-    }
-
-    /// F1 (Fable-fix, BLOCKING): the large-body `spawn_blocking` offload must be
-    /// handed an OWNED `Vec` copy, NOT the Arc-backed `Bytes` (which would PIN the
-    /// 256 MiB inbound middleware backing for the task's lifetime — AGENTS.md line
-    /// 144). A large body forces the off-worker path; the capture completes correctly
-    /// AND the offload retains NO clone of the inbound `Bytes` backing after it returns
-    /// (the observable half of the no-pin contract): a second handle to the same shared
-    /// backing is uniquely reclaimable once the offload dropped its `Bytes` in favor of
-    /// the owned copy.
-    #[tokio::test]
-    async fn offload_large_inbound_hands_owned_copy_not_pinned_bytes() {
-        let large = Bytes::from(format!(
-            r#"{{"model":"claude-x","api_key":"sk-LEAK-PIN-1234","messages":[{{"role":"user","content":"{}"}}]}}"#,
-            "x".repeat(64 * 1024)
-        ));
-        assert!(
-            large.len() > super::TURN_CAPTURE_INLINE_REDACT_LIMIT_BYTES,
-            "body forces the spawn_blocking path"
-        );
-        // A SECOND handle to the SAME shared backing; if the offload retained a clone
-        // (old bug: moved the `Bytes` into `spawn_blocking`) this could not reclaim it.
-        let observer = large.clone();
-
-        let (model, redacted, partial) = super::offload_redacted_inbound_section(large).await;
-        assert_eq!(model.as_deref(), Some("claude-x"), "model extracted");
-        assert!(!partial, "a clean spawn_blocking redaction is not partial");
-        let text = String::from_utf8(redacted).expect("redacted section is UTF-8");
-        assert!(
-            !text.contains("sk-LEAK-PIN-1234"),
-            "secret redacted on the offloaded path"
-        );
-
-        // The offload converted the body to an OWNED `Vec` for the blocking task and
-        // dropped its `Bytes`, so nothing pins the shared backing: `observer` is now the
-        // SOLE owner and reclaims uniquely (no retained slice of the inbound buffer).
-        assert!(
-            observer.try_into_mut().is_ok(),
-            "offload retained no clone of the inbound Bytes backing"
-        );
-    }
 
     /// The full RFC 7230 §6.1 hop-by-hop set; must match the canonical list and
     /// the request-direction parity test in `upstream.rs`.

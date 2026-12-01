@@ -21,7 +21,6 @@ pub(crate) mod sse_guard;
 #[cfg(test)]
 pub(crate) mod test_alloc_probe;
 pub(crate) mod tool_delta_gate;
-pub mod turn_capture;
 pub mod upstream;
 pub mod vision;
 
@@ -109,17 +108,6 @@ pub(crate) fn build_app_generation(
         MonitorHub::new(512)
     } else {
         MonitorHub::disabled()
-    };
-    // F1 (Topic F) durable per-turn capture: opt-in, config-only gate --
-    // constructed regardless of `--with-debug-ui` (works even when the debug
-    // UI is off). `disabled()` is a zero-op sink (no thread, no
-    // alloc, no fs) when `turn_capture_dir` is unset.
-    let turn_capture = match (previous, config.turn_capture_dir.clone()) {
-        (Some(previous), dir) if previous.config().turn_capture_dir == dir => {
-            previous.turn_capture().clone()
-        }
-        (_, Some(dir)) => crate::turn_capture::TurnCapture::enabled(dir),
-        (_, None) => crate::turn_capture::TurnCapture::disabled(),
     };
     // Routing mode is engaged by explicit `upstreams` OR ad-hoc `model_routes`
     // (G7); routes alone are enough to switch the gateway into the routing
@@ -274,8 +262,7 @@ pub(crate) fn build_app_generation(
         image_cache,
         monitor,
         raw_output,
-    )
-    .with_turn_capture(turn_capture);
+    );
     let gateway = Arc::new(match previous {
         Some(previous) => gateway.with_runtime_state_from(previous),
         None => gateway,
