@@ -104,16 +104,21 @@ fn apply_effort(
     None
 }
 
-/// Write the template kwargs of the model's family into `chat_template_kwargs`
-/// and put the client's own kwargs back over them.
+/// Write the template kwargs of the model's configured `template_family` into
+/// `chat_template_kwargs` and put the client's own kwargs back over them. A
+/// forwarded request gets them only when a family is configured for the model;
+/// the model name alone adds nothing, because an upstream that serves the
+/// protocol itself owns its chat template.
 fn apply_family_kwargs(
     body: &mut JsonMap<String, Value>,
     model: &str,
     policies: &BackendFinalizationPolicies,
     client_kwargs: Option<&JsonMap<String, Value>>,
 ) {
-    let family_override = policies.resolve_family_override(model);
-    let Some(family) = detect_model_family(model, family_override.as_deref()) else {
+    let Some(configured) = policies.resolve_family_override(model) else {
+        return;
+    };
+    let Some(family) = detect_model_family(model, Some(&configured)) else {
         return;
     };
     let reasoning_effort = body
@@ -316,9 +321,13 @@ mod tests {
     }
 
     #[test]
-    fn family_kwargs_follow_the_final_model_and_client_kwargs_win() {
+    fn family_kwargs_follow_the_configured_family_and_client_kwargs_win() {
+        let families = json!({"model_profiles": {
+            "kimi-k2": {"template_family": "kimi"},
+            "deepseek-v3": {"template_family": "deepseek"}
+        }});
         let kimi = request(json!({"model": "alias", "messages": [user()]}));
-        let body = chat(&kimi, "kimi-k2", json!({}), false);
+        let body = chat(&kimi, "kimi-k2", families.clone(), false);
         assert_eq!(
             body["chat_template_kwargs"],
             json!({"thinking": true, "preserve_thinking": true})
@@ -328,18 +337,24 @@ mod tests {
             "model": "alias", "messages": [user()], "reasoning_effort": "high",
             "chat_template_kwargs": {"enable_thinking": false}
         }));
-        let body = chat(&deepseek, "deepseek-v3", json!({}), false);
+        let body = chat(&deepseek, "deepseek-v3", families, false);
         assert_eq!(
             body["chat_template_kwargs"],
             json!({"enable_thinking": false, "reasoning_effort": "high"})
         );
+    }
 
-        let plain = request(json!({"model": "alias", "messages": [user()]}));
-        assert!(
-            chat(&plain, "glm-5", json!({}), false)
-                .get("chat_template_kwargs")
-                .is_none()
-        );
+    #[test]
+    fn a_model_name_alone_adds_no_template_kwargs() {
+        for model in ["kimi-k2", "deepseek-v3", "glm-5"] {
+            let plain = request(json!({"model": "alias", "messages": [user()]}));
+            assert!(
+                chat(&plain, model, json!({}), false)
+                    .get("chat_template_kwargs")
+                    .is_none(),
+                "{model}"
+            );
+        }
     }
 
     #[test]
