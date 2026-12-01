@@ -1,18 +1,42 @@
-//! Zero-configuration discovery of Flare servers on the local network.
+//! Zero-configuration discovery of model servers on the local network.
 //!
-//! A Flare server advertises each HTTP serving endpoint as one DNS-SD instance
-//! of [`SERVICE_TYPE`]. The instance's port is the API port and its TXT record
-//! carries `v` (the version of the key set, `1`), `id` (16 lowercase hex
-//! digits, unique per server start), `model` (the id `/v1/models` reports),
-//! `api` (a comma-separated list from `chat`, `responses`, `messages`), `auth`
-//! (`1` when a bearer key is required, else `0`) and `path` (the API base path).
+//! A server advertises each HTTP listener as one DNS-SD instance of
+//! [`SERVICE_TYPE`], following the DNS-SD profile of the Internet-Draft
+//! `draft-su-ai-gateway-discovery-00`. Flare is one product that advertises
+//! this way. The port of the instance's SRV record is the listener's port, and
+//! its TXT record carries, under case-insensitive keys:
+//! - `txtvers`, required: the version of the key set, `1`;
+//! - `path`, required: the mount prefix the standard routes hang under. With
+//!   `/` the chat route is `/v1/chat/completions`; with `/ai` it is
+//!   `/ai/v1/chat/completions`;
+//! - `tls`, required: `1` for an HTTPS listener, `0` for plain HTTP;
+//! - `auth`, required: `1` when requests need a credential, else `0`;
+//! - `protocols`, optional: a comma-separated list of the wire protocols the
+//!   listener serves, of which `chat-completions`, `responses` and `messages`
+//!   are read;
+//! - `id`, optional: a short printable id of the server.
+//!
+//! An advertisement whose port is 0, or that lacks a required key or carries
+//! an invalid value for one, is ignored. No required key has a default. Every
+//! other key, `product`, `auth_type` and `role` among them, is not read, and
+//! DNS-SD subtypes are not browsed.
 //!
 //! Three layers turn advertisements into upstreams:
 //! - a [`DiscoverySource`] yields [`DiscoveryEvent`]s; [`MdnsSource`] is the
 //!   mDNS browser;
 //! - a browser task reduces the events to the set of valid servers, keyed by
-//!   `id`, and publishes that set on a watch channel after a debounce;
+//!   DNS-SD full name, and publishes that set on a watch channel after a
+//!   debounce;
 //! - [`overlay`] adds one upstream per usable server to a file configuration.
+//!
+//! A server is identified by its DNS-SD full name, compared without regard to
+//! letter case. Two instances that advertise the same `id` are two servers. A
+//! record under one full name whose `id` differs from the stored one describes
+//! a restart of that server and changes the published set. A server that mDNS
+//! conflict resolution renames is the removal of one full name and the
+//! addition of another; while records of both names are cached, both servers
+//! have the same base URL and [`overlay`] makes one upstream of them
+//! ([`SkipReason::Duplicate`]).
 //!
 //! Discovery never contacts a server. Model lists and reachability of
 //! discovered upstreams come from the endpoint probers, as for configured
@@ -48,18 +72,23 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
-/// DNS-SD service type of a Flare HTTP serving endpoint.
-pub const SERVICE_TYPE: &str = "_flare._tcp.local.";
+/// DNS-SD service type of an HTTP listener that serves model APIs, as browsed
+/// on the local link.
+pub const SERVICE_TYPE: &str = "_ai-gateway._tcp.local.";
 
 /// The TXT key-set version this gateway understands.
 const TXT_VERSION: &str = "1";
 
-/// API base path of a server whose TXT record names none.
-const DEFAULT_API_PATH: &str = "/v1";
+/// Path of the versioned API root below a server's mount prefix. A discovered
+/// upstream's base URL ends with it, as a configured `upstream_base_url` does.
+const API_ROOT: &str = "/v1";
+
+/// Name of the upstream for a server whose instance name is empty.
+const UNNAMED_INSTANCE: &str = "ai-gateway";
 
 /// Load-balance group every discovered upstream belongs to, so discovered
 /// servers that report the same model id share its requests.
-pub const LOAD_BALANCE_GROUP: &str = "flare-discovery";
+pub const LOAD_BALANCE_GROUP: &str = "discovered";
 
 /// How long the browser task waits after the first change of a burst before it
 /// publishes the server set.
@@ -152,14 +181,14 @@ impl fmt::Display for IpNetwork {
 /// One DNS-SD instance as the mDNS layer resolved it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedInstance {
-    /// DNS-SD full name, `<instance>._flare._tcp.local.`, with a dot or
+    /// DNS-SD full name, `<instance>._ai-gateway._tcp.local.`, with a dot or
     /// backslash inside the instance name escaped by a backslash.
     pub fullname: String,
     /// Port of the instance's SRV record.
     pub port: u16,
     /// Addresses of the instance's SRV target host.
     pub addresses: Vec<IpAddr>,
-    /// TXT record entries by key.
+    /// TXT record entries by key, in the letter case the record uses.
     pub txt: BTreeMap<String, String>,
 }
 
@@ -206,7 +235,7 @@ impl DiscoverySource for MdnsSource {
             let daemon = daemon;
             if joined_multicast_group(&daemon.0).await == Some(false) {
                 tracing::warn!(
-                    "no network interface joined the mDNS multicast group; no Flare server can be discovered until one does"
+                    "no network interface joined the mDNS multicast group; no server can be discovered until one does"
                 );
             }
             while let Ok(event) = events.recv_async().await {
@@ -215,11 +244,9 @@ impl DiscoverySource for MdnsSource {
                         yield DiscoveryEvent::Resolved(ResolvedInstance {
                             fullname: service.fullname.clone(),
                             port: service.port,
-                            addresses: service
-                                .addresses
-                                .iter()
-                                .map(|address| address.to_ip_addr())
-                                .collect(),
+                            addresses: without_loopback(
+                                service.addresses.iter().map(|address| address.to_ip_addr()),
+                            ),
                             txt: service
                                 .txt_properties
                                 .iter()
@@ -237,6 +264,15 @@ impl DiscoverySource for MdnsSource {
             }
         }))
     }
+}
+
+/// The addresses a record received from the network may name. A loopback
+/// address is dropped: requests to it, and `discovery.api_key` with them,
+/// would go to a port of the machine the gateway runs on.
+fn without_loopback(addresses: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
+    addresses
+        .filter(|address| !address.to_canonical().is_loopback())
+        .collect()
 }
 
 /// Whether the mDNS thread of `daemon` has joined the multicast group on at
@@ -258,26 +294,33 @@ async fn joined_multicast_group(daemon: &ServiceDaemon) -> Option<bool> {
     })
 }
 
-/// A Flare server whose advertisement is valid. The TXT `model` is not kept:
-/// the models a server serves come from probing its `/v1/models`.
+/// A server whose advertisement is valid. The models it serves come from
+/// probing its `/v1/models`; the advertisement names none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoveredServer {
-    /// TXT `id`: identifies one server start. The instance name does not
-    /// identify a server, because mDNS conflict resolution can rename it.
-    pub(crate) id: String,
-    /// The DNS-SD instance name, `<hostname>:<port>` as Flare registers it.
+    /// TXT `id`, when the record carries one of non-empty printable ASCII.
+    /// Flare advertises 16 hex digits that are unique per server start; other
+    /// products advertise ids as short as four characters, or a constant. It
+    /// does not identify the server: it tells one start of a server from
+    /// another, and it supplies the suffix of an upstream name that is taken.
+    pub(crate) id: Option<String>,
+    /// The DNS-SD instance name. Flare registers `<hostname>:<port>`.
     pub(crate) instance: String,
-    /// The DNS-SD full name in lower case, which removals are matched by.
+    /// The DNS-SD full name in lower case, which identifies the server: the
+    /// registry and the skipped map are keyed by it.
     fullname: String,
     /// Addresses of the server's host, in ascending order.
     pub(crate) addresses: Vec<IpAddr>,
-    /// The API port.
+    /// The port of the SRV record.
     pub(crate) port: u16,
-    /// TXT `api`: the client protocols the server speaks itself.
+    /// TXT `protocols`: the client protocols the server speaks itself.
     pub(crate) native_apis: Vec<NativeApi>,
+    /// TXT `tls`: the listener speaks HTTPS.
+    pub(crate) tls: bool,
     /// TXT `auth`: the server requires a bearer key.
     pub(crate) requires_key: bool,
-    /// TXT `path`: the API base path.
+    /// TXT `path`: the mount prefix the standard routes hang under, `/` or a
+    /// path without a trailing slash.
     pub(crate) path: String,
 }
 
@@ -292,37 +335,24 @@ impl DiscoveredServer {
                 .find(|(name, _)| name.eq_ignore_ascii_case(key))
                 .map(|(_, value)| value.as_str())
         };
-        match txt("v") {
+        match txt("txtvers") {
             Some(TXT_VERSION) => {}
-            Some(version) => return Err(format!("unsupported TXT version {version:?}")),
-            None => return Err("the TXT record has no version".to_string()),
+            Some(version) => return Err(format!("unsupported TXT txtvers value {version:?}")),
+            None => return Err("the TXT record has no txtvers".to_string()),
         }
-        let id = txt("id")
-            .filter(|id| {
-                id.len() == 16
-                    && id
-                        .bytes()
-                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            })
-            .ok_or("the TXT record has no id of 16 lowercase hex digits")?;
         if instance.port == 0 {
             return Err("the port is 0".to_string());
         }
-        let requires_key = match txt("auth") {
-            None | Some("0") => false,
-            Some("1") => true,
-            Some(auth) => return Err(format!("unsupported TXT auth value {auth:?}")),
-        };
-        let path = txt("path").unwrap_or(DEFAULT_API_PATH);
-        let path_is_valid = Url::parse(&format!("http://localhost{path}"))
-            .is_ok_and(|url| path.starts_with('/') && url.path() == path);
-        if !path_is_valid {
-            return Err(format!("the TXT path {path:?} is not a URL path"));
+        let path = txt("path").ok_or("the TXT record has no path")?;
+        if !is_mount_path(path) {
+            return Err(format!("the TXT path {path:?} is not a mount path"));
         }
+        let tls = txt_flag("tls", txt("tls"))?;
+        let requires_key = txt_flag("auth", txt("auth"))?;
         let mut native_apis = Vec::new();
-        for api in txt("api").unwrap_or_default().split(',') {
-            let api = match api.trim() {
-                "chat" => NativeApi::Chat,
+        for protocol in txt("protocols").unwrap_or_default().split(',') {
+            let api = match protocol {
+                "chat-completions" => NativeApi::Chat,
                 "responses" => NativeApi::Responses,
                 "messages" => NativeApi::Messages,
                 _ => continue,
@@ -331,6 +361,8 @@ impl DiscoveredServer {
                 native_apis.push(api);
             }
         }
+        let id = txt("id")
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| matches!(byte, 0x20..=0x7e)));
         let mut addresses: Vec<IpAddr> = instance
             .addresses
             .iter()
@@ -339,21 +371,66 @@ impl DiscoveredServer {
         addresses.sort_unstable();
         addresses.dedup();
         Ok(Self {
-            id: id.to_string(),
+            id: id.map(str::to_string),
             instance: mdns_sd::instance_name_unescaped(&instance.fullname),
             fullname: instance.fullname.to_ascii_lowercase(),
             addresses,
             port: instance.port,
             native_apis,
+            tls,
             requires_key,
             path: path.to_string(),
         })
     }
+
+    /// The base URL of the server at `address`:
+    /// `<scheme>://<address>:<port><path>/v1`, where the mount prefix `/`
+    /// contributes nothing. A server that advertises `tls=1` is reached over
+    /// HTTPS at the address, not at a host name, so its certificate has to
+    /// cover the address.
+    fn base_url(&self, address: IpAddr) -> Option<Url> {
+        let scheme = if self.tls { "https" } else { "http" };
+        let mount = self.path.trim_end_matches('/');
+        Url::parse(&format!(
+            "{scheme}://{}{mount}{API_ROOT}",
+            SocketAddr::new(address, self.port)
+        ))
+        .ok()
+    }
+}
+
+/// The value of a TXT attribute that is either `0` or `1`. The attribute has
+/// no default: a record without it is as unusable as one with another value.
+fn txt_flag(key: &str, value: Option<&str>) -> Result<bool, String> {
+    match value {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(value) => Err(format!("unsupported TXT {key} value {value:?}")),
+        None => Err(format!("the TXT record has no {key}")),
+    }
+}
+
+/// Whether `path` is a mount prefix: `/`, or one or more segments that each
+/// follow a `/`, with no trailing `/`. A segment is non-empty, is neither `.`
+/// nor `..`, and holds only visible ASCII without `?`, `#`, `\` and `%`. A
+/// path that starts with `//` or contains `://` has an empty segment.
+fn is_mount_path(path: &str) -> bool {
+    let Some(segments) = path.strip_prefix('/') else {
+        return false;
+    };
+    path == "/"
+        || segments.split('/').all(|segment| {
+            !matches!(segment, "" | "." | "..")
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#' | b'\\' | b'%')
+                })
+        })
 }
 
 /// The valid servers currently advertised, reduced from discovery events.
 #[derive(Debug, Default)]
 struct Registry {
+    /// The servers by lower-case full name.
     servers: BTreeMap<String, DiscoveredServer>,
     /// Lower-case full names of instances whose advertisement was rejected, so
     /// each rejection is logged once.
@@ -369,54 +446,41 @@ impl Registry {
                 match DiscoveredServer::from_instance(&instance) {
                     Ok(server) => {
                         self.rejected.remove(&fullname);
-                        // A server that restarts under the same instance name
-                        // advertises a new id; the earlier start is gone.
-                        let before = self.servers.len();
-                        self.servers
-                            .retain(|id, other| other.fullname != fullname || *id == server.id);
-                        let superseded = self.servers.len() != before;
-                        let previous = self.servers.insert(server.id.clone(), server.clone());
-                        superseded || previous.as_ref() != Some(&server)
+                        let changed = self.servers.get(&fullname) != Some(&server);
+                        self.servers.insert(fullname, server);
+                        changed
                     }
                     Err(reason) => {
                         if self.rejected.insert(fullname.clone()) {
                             tracing::debug!(
                                 instance = %instance.fullname,
                                 %reason,
-                                "ignoring Flare advertisement"
+                                "ignoring AI gateway advertisement"
                             );
                         }
-                        self.remove_instance(&fullname)
+                        self.servers.remove(&fullname).is_some()
                     }
                 }
             }
             DiscoveryEvent::Removed(fullname) => {
                 let fullname = fullname.to_ascii_lowercase();
                 self.rejected.remove(&fullname);
-                self.remove_instance(&fullname)
+                self.servers.remove(&fullname).is_some()
             }
         }
     }
 
-    fn remove_instance(&mut self, fullname: &str) -> bool {
-        let before = self.servers.len();
-        self.servers.retain(|_, server| server.fullname != fullname);
-        self.servers.len() != before
-    }
-
-    /// The servers ordered by instance name, then id.
+    /// The servers ordered by lower-case full name.
     fn snapshot(&self) -> Vec<DiscoveredServer> {
-        let mut servers: Vec<DiscoveredServer> = self.servers.values().cloned().collect();
-        servers.sort_by(|a, b| (&a.instance, &a.id).cmp(&(&b.instance, &b.id)));
-        servers
+        self.servers.values().cloned().collect()
     }
 }
 
 /// A running browser task and the server set it publishes. Dropping the value
 /// stops the task and its discovery source.
 pub(crate) struct Browser {
-    /// The valid servers currently advertised, ordered by instance name and
-    /// id. Updated at most once per [`DEBOUNCE`].
+    /// The valid servers currently advertised, ordered by lower-case full
+    /// name. Updated at most once per [`DEBOUNCE`].
     pub(crate) servers: watch::Receiver<Arc<Vec<DiscoveredServer>>>,
     _task: AbortOnDropHandle<()>,
 }
@@ -454,7 +518,7 @@ async fn reduce(mut events: DiscoveryEvents, published: watch::Sender<Arc<Vec<Di
         }
     }
     publish(&registry, &published);
-    tracing::warn!("the discovery source ended; the discovered Flare servers no longer change");
+    tracing::warn!("the discovery source ended; the discovered servers no longer change");
     // Keep the last server set readable for as long as anyone holds it.
     published.closed().await;
 }
@@ -534,7 +598,8 @@ pub(crate) struct DiscoveredUpstream {
 pub(crate) enum SkipReason {
     /// It requires a bearer key and `discovery.api_key` is unset.
     KeyRequired,
-    /// Its chosen address lies outside every `discovery.allow` network.
+    /// None of its addresses lies inside a `discovery.allow` network. The
+    /// address is the one that would be used without the list.
     NotAllowed(IpAddr),
     /// It advertises no address a request can be sent to.
     NoUsableAddress,
@@ -556,7 +621,7 @@ pub(crate) struct Skipped {
 pub(crate) struct Outcome {
     /// The discovered upstreams, in `upstreams` order.
     pub(crate) upstreams: Vec<DiscoveredUpstream>,
-    /// The servers left out, by id.
+    /// The servers left out, by lower-case full name.
     pub(crate) skipped: BTreeMap<String, Skipped>,
     /// The file configuration has no `upstreams`, so the discovered upstreams
     /// took its top-level upstream and `fallback_upstreams` out of service.
@@ -576,7 +641,7 @@ impl Outcome {
                     instance = %upstream.instance,
                     base_url = %upstream.base_url,
                     upstream = %upstream.name,
-                    "discovered Flare server added"
+                    "discovered server added"
                 );
             }
         }
@@ -586,41 +651,41 @@ impl Outcome {
                     instance = %upstream.instance,
                     base_url = %upstream.base_url,
                     upstream = %upstream.name,
-                    "discovered Flare server removed"
+                    "discovered server removed"
                 );
             }
         }
         if self.replaces_top_level && !previous.replaces_top_level {
             tracing::info!(
-                "discovered Flare servers serve in place of the top-level upstream while they are advertised"
+                "discovered servers serve in place of the top-level upstream while they are advertised"
             );
         }
-        for (id, skipped) in &self.skipped {
-            if previous.skipped.get(id) == Some(skipped) {
+        for (fullname, skipped) in &self.skipped {
+            if previous.skipped.get(fullname) == Some(skipped) {
                 continue;
             }
             let instance = &skipped.instance;
             match &skipped.reason {
                 SkipReason::KeyRequired => tracing::warn!(
                     %instance,
-                    "discovered Flare server requires a key and discovery.api_key is not set; not using it"
+                    "discovered server requires a key and discovery.api_key is not set; not using it"
                 ),
                 SkipReason::NotAllowed(address) => tracing::info!(
                     %instance,
                     %address,
-                    "discovered Flare server is outside discovery.allow; not using it"
+                    "discovered server is outside discovery.allow; not using it"
                 ),
                 SkipReason::NoUsableAddress => tracing::info!(
                     %instance,
-                    "discovered Flare server advertises no usable address; not using it"
+                    "discovered server advertises no usable address; not using it"
                 ),
                 SkipReason::Configured => tracing::debug!(
                     %instance,
-                    "discovered Flare server is a configured upstream; using the configured one"
+                    "discovered server is a configured upstream; using the configured one"
                 ),
                 SkipReason::Duplicate => tracing::debug!(
                     %instance,
-                    "discovered Flare server shares its address with another one; using the other"
+                    "discovered server shares its address with another one; using the other"
                 ),
             }
         }
@@ -655,8 +720,10 @@ fn is_own_address(address: IpAddr, local: &[LocalAddress]) -> bool {
 /// 4. An address on a network a local interface is on.
 /// 5. The lowest address.
 ///
-/// An IPv6 link-local address is never chosen: it is reachable only with a
-/// zone identifier, which a URL cannot carry.
+/// An unspecified or multicast address is never chosen. Neither is an IPv6
+/// link-local address: it is reachable only with a zone identifier, which a
+/// URL cannot carry. Loopback addresses rank as this machine's own; none
+/// arrives from mDNS, because [`MdnsSource`] drops them.
 fn choose_address(addresses: &[IpAddr], local: &[LocalAddress]) -> Option<IpAddr> {
     addresses
         .iter()
@@ -691,21 +758,33 @@ fn candidate<'a>(
     discovery: &DiscoveryConfig,
     local: &[LocalAddress],
 ) -> Result<Candidate<'a>, SkipReason> {
-    let address = choose_address(&server.addresses, local).ok_or(SkipReason::NoUsableAddress)?;
-    if let Some(allow) = &discovery.allow
-        && !allow.iter().any(|network| network.contains(address))
-    {
-        return Err(SkipReason::NotAllowed(address));
-    }
+    // A server on several networks advertises an address on each; the allow list
+    // selects among them before one is chosen.
+    let address = match &discovery.allow {
+        Some(allow) => {
+            let allowed: Vec<IpAddr> = server
+                .addresses
+                .iter()
+                .copied()
+                .filter(|address| allow.iter().any(|network| network.contains(*address)))
+                .collect();
+            match choose_address(&allowed, local) {
+                Some(address) => address,
+                None => {
+                    let preferred = choose_address(&server.addresses, local)
+                        .ok_or(SkipReason::NoUsableAddress)?;
+                    return Err(SkipReason::NotAllowed(preferred));
+                }
+            }
+        }
+        None => choose_address(&server.addresses, local).ok_or(SkipReason::NoUsableAddress)?,
+    };
     if server.requires_key && discovery.api_key.is_none() {
         return Err(SkipReason::KeyRequired);
     }
-    let base_url = Url::parse(&format!(
-        "http://{}{}",
-        SocketAddr::new(address, server.port),
-        server.path
-    ))
-    .map_err(|_| SkipReason::NoUsableAddress)?;
+    let base_url = server
+        .base_url(address)
+        .ok_or(SkipReason::NoUsableAddress)?;
     Ok(Candidate {
         server,
         address,
@@ -803,14 +882,20 @@ fn configured_names(config: &Config) -> HashSet<String> {
 }
 
 /// Add one upstream per usable discovered server to the file configuration
-/// `config`. Without `discovery.flare` the configuration is returned unchanged.
+/// `config`. Without `discovery.enabled` the configuration is returned
+/// unchanged.
 ///
 /// Each discovered upstream is appended to `upstreams` after the configured
 /// ones, in [`LOAD_BALANCE_GROUP`], named after its instance, with the base URL
-/// `http://<address>:<port><path>`, the advertised native protocols, and
+/// `<scheme>://<address>:<port><path>/v1`, the advertised native protocols, and
 /// `discovery.api_key` when the server requires a key. Appending to `upstreams`
 /// puts the gateway in routing mode, where `strict_routing` applies to
 /// discovered upstreams as to configured ones.
+///
+/// An upstream whose instance name is already taken, by a configured provider
+/// or by another discovered upstream, gets a suffix: the first eight
+/// characters of the server's TXT `id`, then the whole `id`, then the lowest
+/// free number from 2. A server without an `id` gets the number.
 ///
 /// A discovered server at the host and port of a configured upstream that is
 /// in service is left out. A route target is always in service. In a
@@ -826,12 +911,12 @@ pub(crate) fn overlay(
     host: &dyn Host,
 ) -> Overlay {
     let mut outcome = Outcome::default();
-    if !config.discovery.flare || servers.is_empty() {
+    if !config.discovery.enabled || servers.is_empty() {
         return Overlay { config, outcome };
     }
     fn skip(outcome: &mut Outcome, server: &DiscoveredServer, reason: SkipReason) {
         outcome.skipped.insert(
-            server.id.clone(),
+            server.fullname.clone(),
             Skipped {
                 instance: server.instance.clone(),
                 reason,
@@ -896,16 +981,23 @@ pub(crate) fn overlay(
     } in candidates
     {
         let instance = if server.instance.is_empty() {
-            "flare"
+            UNNAMED_INSTANCE
         } else {
             server.instance.as_str()
         };
         let mut name = instance.to_string();
-        if names.contains(&name) {
-            name = format!("{instance}-{}", &server.id[..8]);
+        if let Some(id) = &server.id {
+            if names.contains(&name) {
+                name = format!("{instance}-{}", id.get(..8).unwrap_or(id));
+            }
+            if names.contains(&name) {
+                name = format!("{instance}-{id}");
+            }
         }
-        if names.contains(&name) {
-            name = format!("{instance}-{}", server.id);
+        let mut number = 2;
+        while names.contains(&name) {
+            name = format!("{instance}-{number}");
+            number += 1;
         }
         names.insert(name.clone());
         config.discovery.discovered.insert(name.clone());
@@ -961,20 +1053,25 @@ mod tests {
         address.parse().unwrap()
     }
 
-    /// A resolved instance with a complete, valid TXT record that advertises
-    /// every protocol and no key requirement.
+    /// A resolved instance with the TXT record a Flare server advertises: a
+    /// plain HTTP listener mounted at `/` that speaks every protocol and
+    /// requires no key.
     fn instance(name: &str, id: &str, addresses: &[&str], port: u16) -> ResolvedInstance {
         ResolvedInstance {
             fullname: format!("{name}.{SERVICE_TYPE}"),
             port,
             addresses: addresses.iter().map(|address| ip(address)).collect(),
             txt: [
-                ("v", "1"),
-                ("id", id),
-                ("model", "model-a"),
-                ("api", "chat,responses,messages"),
+                ("txtvers", "1"),
+                ("path", "/"),
+                ("tls", "0"),
                 ("auth", "0"),
-                ("path", "/v1"),
+                (
+                    "protocols",
+                    "chat-completions,responses,messages,completions,count-tokens",
+                ),
+                ("product", "flare"),
+                ("id", id),
             ]
             .into_iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1051,11 +1148,19 @@ mod tests {
             .collect()
     }
 
+    /// The instance names of the servers left out, with the reasons.
     fn skip_reasons(outcome: &Outcome) -> Vec<(&str, &SkipReason)> {
         outcome
             .skipped
+            .values()
+            .map(|skipped| (skipped.instance.as_str(), &skipped.reason))
+            .collect()
+    }
+
+    fn instances(servers: &[DiscoveredServer]) -> Vec<&str> {
+        servers
             .iter()
-            .map(|(id, skipped)| (id.as_str(), &skipped.reason))
+            .map(|server| server.instance.as_str())
             .collect()
     }
 
@@ -1095,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_adds_updates_and_removes_servers_by_id() {
+    fn the_registry_adds_updates_and_removes_servers_by_full_name() {
         let mut registry = Registry::default();
         let first = instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000);
         assert!(registry.apply(DiscoveryEvent::Resolved(first.clone())));
@@ -1105,76 +1210,217 @@ mod tests {
             [server("maxwell:8000", ID_A, &["192.168.1.20"], 8000)]
         );
 
-        // The same id at another address is the same server.
-        let moved = instance("maxwell:8000", ID_A, &["192.168.1.21", "fd00::21"], 8000);
+        // A changed record under the same full name describes the same server,
+        // whatever the letter case of the name.
+        let moved = instance("Maxwell:8000", ID_A, &["192.168.1.21", "fd00::21"], 8000);
         assert!(registry.apply(DiscoveryEvent::Resolved(moved)));
         let servers = registry.snapshot();
-        assert_eq!(servers.len(), 1);
+        assert_eq!(instances(&servers), ["Maxwell:8000"]);
         assert_eq!(servers[0].addresses, [ip("192.168.1.21"), ip("fd00::21")]);
 
-        // Conflict resolution renamed the instance; the id still identifies it.
-        let renamed = instance("maxwell:8000 (2)", ID_A, &["192.168.1.21"], 8000);
-        assert!(registry.apply(DiscoveryEvent::Resolved(renamed)));
-        let servers = registry.snapshot();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].instance, "maxwell:8000 (2)");
+        // A server without an id is identified the same way.
+        let unnamed = || {
+            with_txt(
+                instance("faraday:8000", ID_B, &["192.168.1.30"], 8000),
+                "id",
+                None,
+            )
+        };
+        assert!(registry.apply(DiscoveryEvent::Resolved(unnamed())));
+        assert!(!registry.apply(DiscoveryEvent::Resolved(unnamed())));
+        assert_eq!(
+            instances(&registry.snapshot()),
+            ["faraday:8000", "Maxwell:8000"]
+        );
 
-        let second = instance("faraday:8000", ID_B, &["192.168.1.30"], 8000);
-        assert!(registry.apply(DiscoveryEvent::Resolved(second)));
-        let instances: Vec<String> = registry
-            .snapshot()
-            .into_iter()
-            .map(|server| server.instance)
-            .collect();
-        assert_eq!(instances, ["faraday:8000", "maxwell:8000 (2)"]);
-
-        assert!(!registry.apply(DiscoveryEvent::Removed(fullname("maxwell:8000"))));
+        assert!(!registry.apply(DiscoveryEvent::Removed(fullname("lorentz:8000"))));
         assert!(registry.apply(DiscoveryEvent::Removed(
-            fullname("maxwell:8000 (2)").to_ascii_uppercase()
+            fullname("maxwell:8000").to_ascii_uppercase()
         )));
         assert!(registry.apply(DiscoveryEvent::Removed(fullname("faraday:8000"))));
         assert_eq!(registry.snapshot(), []);
     }
 
     #[test]
-    fn a_restarted_server_replaces_the_start_that_held_its_instance_name() {
+    fn a_record_with_another_id_under_the_same_full_name_is_a_change() {
         let mut registry = Registry::default();
-        registry.apply(DiscoveryEvent::Resolved(instance(
+        let start = |id: Option<&str>| {
+            DiscoveryEvent::Resolved(with_txt(
+                instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000),
+                "id",
+                id,
+            ))
+        };
+        let ids = |registry: &Registry| -> Vec<Option<String>> {
+            registry
+                .snapshot()
+                .into_iter()
+                .map(|server| server.id)
+                .collect()
+        };
+        assert!(registry.apply(start(Some(ID_A))));
+        // The server restarted: one entry, with the id of the later start.
+        assert!(registry.apply(start(Some(ID_B))));
+        assert_eq!(ids(&registry), [Some(ID_B.to_string())]);
+        assert!(!registry.apply(start(Some(ID_B))));
+        // Losing and gaining the id are changes of the same entry too.
+        assert!(registry.apply(start(None)));
+        assert_eq!(ids(&registry), [None]);
+        assert!(registry.apply(start(Some("8F3B"))));
+        assert_eq!(ids(&registry), [Some("8F3B".to_string())]);
+    }
+
+    #[test]
+    fn two_instances_that_share_an_id_are_two_servers() {
+        let mut registry = Registry::default();
+        for (name, address) in [
+            ("maxwell:8317", "192.168.1.20"),
+            ("faraday:8317", "192.168.1.30"),
+        ] {
+            assert!(registry.apply(DiscoveryEvent::Resolved(instance(
+                name,
+                "8F3B",
+                &[address],
+                8317,
+            ))));
+        }
+        let servers = registry.snapshot();
+        assert_eq!(instances(&servers), ["faraday:8317", "maxwell:8317"]);
+
+        let file = config(json!({"discovery": {"enabled": true}, "upstreams": [
+            {"name": "configured", "upstream_base_url": "http://192.168.1.2:8000/v1"}
+        ]}));
+        let overlay = overlay(file, &servers, &FakeHost::new());
+        assert_eq!(
+            upstream_urls(&overlay.config)[1..],
+            [
+                ("faraday:8317", "http://192.168.1.30:8317/v1"),
+                ("maxwell:8317", "http://192.168.1.20:8317/v1"),
+            ]
+        );
+        assert_eq!(overlay.outcome.skipped, BTreeMap::new());
+
+        // Removing one leaves the other.
+        assert!(registry.apply(DiscoveryEvent::Removed(fullname("maxwell:8317"))));
+        assert_eq!(instances(&registry.snapshot()), ["faraday:8317"]);
+    }
+
+    #[test]
+    fn a_renamed_server_is_one_upstream_while_both_names_are_cached() {
+        let mut registry = Registry::default();
+        assert!(registry.apply(DiscoveryEvent::Resolved(instance(
             "maxwell:8000",
             ID_A,
             &["192.168.1.20"],
             8000,
-        )));
+        ))));
+        // Conflict resolution renamed the instance, and the records of the
+        // earlier name have not expired.
         assert!(registry.apply(DiscoveryEvent::Resolved(instance(
-            "maxwell:8000",
-            ID_B,
+            "maxwell:8000 (2)",
+            ID_A,
             &["192.168.1.20"],
             8000,
         ))));
-        let ids: Vec<String> = registry
-            .snapshot()
-            .into_iter()
-            .map(|server| server.id)
-            .collect();
-        assert_eq!(ids, [ID_B]);
+        let servers = registry.snapshot();
+        assert_eq!(instances(&servers), ["maxwell:8000 (2)", "maxwell:8000"]);
+
+        let file = || {
+            config(json!({"discovery": {"enabled": true}, "upstreams": [
+                {"name": "configured", "upstream_base_url": "http://192.168.1.2:8000/v1"}
+            ]}))
+        };
+        // The first of the two in full-name order is the upstream.
+        let both = overlay(file(), &servers, &FakeHost::new());
+        assert_eq!(
+            upstream_urls(&both.config)[1..],
+            [("maxwell:8000 (2)", "http://192.168.1.20:8000/v1")]
+        );
+        assert_eq!(
+            skip_reasons(&both.outcome),
+            [("maxwell:8000", &SkipReason::Duplicate)]
+        );
+
+        assert!(registry.apply(DiscoveryEvent::Removed(fullname("maxwell:8000"))));
+        let renamed = overlay(file(), &registry.snapshot(), &FakeHost::new());
+        assert_eq!(
+            upstream_urls(&renamed.config)[1..],
+            [("maxwell:8000 (2)", "http://192.168.1.20:8000/v1")]
+        );
+        assert_eq!(renamed.outcome.skipped, BTreeMap::new());
     }
 
     #[test]
-    fn records_with_bad_or_missing_txt_fields_are_ignored() {
+    fn an_id_is_any_printable_ascii_and_an_invalid_one_counts_as_absent() {
+        let id_of = |id: Option<&str>| {
+            DiscoveredServer::from_instance(&with_txt(
+                instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000),
+                "id",
+                id,
+            ))
+            .expect("no id value makes an advertisement invalid")
+            .id
+        };
+        for id in ["8F3B", "a", "CPA 8F3B", ID_A, "a1b2c3d4e5f6071829303132"] {
+            assert_eq!(id_of(Some(id)).as_deref(), Some(id));
+        }
+        for id in [
+            None,
+            Some(""),
+            Some("8F\u{7f}3B"),
+            Some("8F\t3B"),
+            Some("caf\u{e9}"),
+        ] {
+            assert_eq!(id_of(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn records_with_bad_or_missing_required_fields_are_ignored() {
         let valid = || instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000);
-        let rejected = [
-            with_txt(valid(), "v", None),
-            with_txt(valid(), "v", Some("2")),
-            with_txt(valid(), "id", None),
-            with_txt(valid(), "id", Some("")),
-            with_txt(valid(), "id", Some("a1b2c3d4")),
-            with_txt(valid(), "id", Some("A1B2C3D4E5F60718")),
-            with_txt(valid(), "id", Some("a1b2c3d4e5f6071g")),
+        let mut rejected = vec![
+            with_txt(valid(), "txtvers", None),
+            with_txt(valid(), "txtvers", Some("")),
+            with_txt(valid(), "txtvers", Some("2")),
+            with_txt(valid(), "txtvers", Some("1.0")),
+            with_txt(valid(), "path", None),
+            // Neither required flag has a default.
+            with_txt(valid(), "tls", None),
+            with_txt(valid(), "tls", Some("")),
+            with_txt(valid(), "tls", Some("2")),
+            with_txt(valid(), "tls", Some("true")),
+            with_txt(valid(), "auth", None),
+            with_txt(valid(), "auth", Some("")),
             with_txt(valid(), "auth", Some("2")),
-            with_txt(valid(), "path", Some("v1")),
-            with_txt(valid(), "path", Some("/v1?key=1")),
+            with_txt(valid(), "auth", Some("false")),
             ResolvedInstance { port: 0, ..valid() },
         ];
+        for path in [
+            "",
+            "ai",
+            "v1/",
+            "//",
+            "//ai",
+            "//host/ai",
+            "http://host/ai",
+            "/http://host",
+            "/ai?key=1",
+            "/ai#models",
+            "/ai\\v1",
+            "/ai gateway",
+            "/ai\tgateway",
+            "/ai\u{7f}",
+            "/caf\u{e9}",
+            "/ai/",
+            "/ai//v1",
+            "/.",
+            "/..",
+            "/ai/./v1",
+            "/ai/../v1",
+            "/ai%2Fv1",
+        ] {
+            rejected.push(with_txt(valid(), "path", Some(path)));
+        }
         for record in rejected {
             let mut registry = Registry::default();
             assert!(
@@ -1188,32 +1434,145 @@ mod tests {
             assert!(registry.apply(DiscoveryEvent::Resolved(record.clone())));
             assert_eq!(registry.snapshot(), [], "{record:?}");
         }
+    }
 
-        // Optional keys have defaults, and unknown protocols are skipped.
-        let sparse = with_txt(valid(), "auth", None);
-        let sparse = with_txt(sparse, "path", None);
-        let sparse = with_txt(sparse, "model", None);
-        let sparse = with_txt(sparse, "api", Some("messages, grpc,chat,messages"));
-        let server = DiscoveredServer::from_instance(&sparse).unwrap();
-        assert!(!server.requires_key);
-        assert_eq!(server.path, "/v1");
-        assert_eq!(server.native_apis, [NativeApi::Messages, NativeApi::Chat]);
-        let no_api = DiscoveredServer::from_instance(&with_txt(valid(), "api", None)).unwrap();
-        assert_eq!(no_api.native_apis, []);
-        let keyed = DiscoveredServer::from_instance(&with_txt(valid(), "auth", Some("1"))).unwrap();
-        assert!(keyed.requires_key);
+    #[test]
+    fn a_valid_record_is_read_by_case_insensitive_key_and_optional_keys_may_be_absent() {
+        let valid = || instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000);
+        let parse = |record: ResolvedInstance| {
+            DiscoveredServer::from_instance(&record).expect("the advertisement is valid")
+        };
+
+        let flare = parse(valid());
+        assert_eq!(flare.id.as_deref(), Some(ID_A));
+        assert_eq!(flare.instance, "maxwell:8000");
+        assert_eq!(flare.port, 8000);
+        assert_eq!(flare.path, "/");
+        assert!(!flare.tls);
+        assert!(!flare.requires_key);
+        assert_eq!(
+            flare.native_apis,
+            [NativeApi::Chat, NativeApi::Responses, NativeApi::Messages]
+        );
+
+        let mut upper = valid();
+        upper.txt = upper
+            .txt
+            .into_iter()
+            .map(|(key, value)| (key.to_ascii_uppercase(), value))
+            .collect();
+        assert_eq!(parse(upper), flare);
+
+        // Only the four required keys.
+        let mut sparse = valid();
+        sparse
+            .txt
+            .retain(|key, _| matches!(key.as_str(), "txtvers" | "path" | "tls" | "auth"));
+        let sparse = parse(sparse);
+        assert_eq!(sparse.id, None);
+        assert_eq!(sparse.native_apis, []);
+
+        // Keys the gateway does not read change nothing.
+        let extra = with_txt(valid(), "auth_type", Some("api_key,oauth"));
+        let extra = with_txt(extra, "role", Some("standalone"));
+        let extra = with_txt(extra, "product", Some("cliproxyapi"));
+        let extra = with_txt(extra, "model", Some("model-a"));
+        assert_eq!(parse(extra), flare);
+
+        assert!(parse(with_txt(valid(), "tls", Some("1"))).tls);
+        assert!(parse(with_txt(valid(), "auth", Some("1"))).requires_key);
+        for path in ["/", "/ai", "/ai/gateway", "/a.b/c-d_e~f"] {
+            assert_eq!(parse(with_txt(valid(), "path", Some(path))).path, path);
+        }
+    }
+
+    #[test]
+    fn only_the_three_client_protocols_are_taken_from_the_protocols_list() {
+        let apis = |protocols: Option<&str>| {
+            DiscoveredServer::from_instance(&with_txt(
+                instance("maxwell:8000", ID_A, &["192.168.1.20"], 8000),
+                "protocols",
+                protocols,
+            ))
+            .expect("no protocols value makes an advertisement invalid")
+            .native_apis
+        };
+        assert_eq!(apis(None), []);
+        assert_eq!(apis(Some("")), []);
+        assert_eq!(apis(Some("completions,count-tokens")), []);
+        assert_eq!(
+            apis(Some(
+                "messages,generate-content,chat-completions,responses-ws,grpc,messages"
+            )),
+            [NativeApi::Messages, NativeApi::Chat]
+        );
+        assert_eq!(apis(Some("responses")), [NativeApi::Responses]);
+        // A token is matched whole and in the letter case the profile defines.
+        assert_eq!(apis(Some("chat,Messages, responses,chat_completions")), []);
+    }
+
+    #[test]
+    fn the_base_url_is_scheme_address_port_mount_prefix_and_v1() {
+        let base_url = |txt: &[(&str, &str)], address: &str, port: u16| {
+            let mut record = instance("maxwell:8000", ID_A, &[address], port);
+            for (key, value) in txt {
+                record = with_txt(record, key, Some(value));
+            }
+            DiscoveredServer::from_instance(&record)
+                .unwrap()
+                .base_url(ip(address))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            base_url(&[], "192.168.1.20", 8000),
+            "http://192.168.1.20:8000/v1"
+        );
+        assert_eq!(
+            base_url(&[("path", "/ai")], "192.168.1.20", 8000),
+            "http://192.168.1.20:8000/ai/v1"
+        );
+        assert_eq!(
+            base_url(&[("path", "/ai/gateway")], "fd00::20", 8317),
+            "http://[fd00::20]:8317/ai/gateway/v1"
+        );
+        assert_eq!(
+            base_url(&[("tls", "1")], "192.168.1.20", 8443),
+            "https://192.168.1.20:8443/v1"
+        );
+        assert_eq!(
+            base_url(&[("tls", "1"), ("path", "/ai")], "fd00::20", 8443),
+            "https://[fd00::20]:8443/ai/v1"
+        );
+    }
+
+    #[test]
+    fn the_mdns_source_drops_loopback_addresses() {
+        let addresses = [
+            "127.0.0.1",
+            "192.168.1.20",
+            "127.8.8.8",
+            "::1",
+            "fd00::20",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+        ];
+        assert_eq!(
+            without_loopback(addresses.into_iter().map(ip)),
+            [ip("192.168.1.20"), ip("fd00::20"), ip("fe80::1")]
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_browser_publishes_a_burst_of_events_once_after_the_debounce() {
         let (events, stream) = mpsc::unbounded_channel();
         let mut browser = spawn_browser(Box::pin(UnboundedReceiverStream::new(stream)));
-        let ids = |browser: &mut Browser| -> Vec<String> {
+        let names = |browser: &mut Browser| -> Vec<String> {
             browser
                 .servers
                 .borrow_and_update()
                 .iter()
-                .map(|server| server.id.clone())
+                .map(|server| server.instance.clone())
                 .collect()
         };
         let resolved = |name: &str, id: &str, address: &str| {
@@ -1234,7 +1593,7 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         assert!(browser.servers.has_changed().unwrap());
-        assert_eq!(ids(&mut browser), [ID_B]);
+        assert_eq!(names(&mut browser), ["faraday:8000"]);
         tokio::time::sleep(DEBOUNCE * 2).await;
         assert!(!browser.servers.has_changed().unwrap());
 
@@ -1253,7 +1612,7 @@ mod tests {
             .unwrap();
         tokio::time::sleep(DEBOUNCE + Duration::from_millis(1)).await;
         assert!(browser.servers.has_changed().unwrap());
-        assert_eq!(ids(&mut browser), Vec::<String>::new());
+        assert_eq!(names(&mut browser), Vec::<String>::new());
     }
 
     #[test]
@@ -1299,7 +1658,7 @@ mod tests {
         );
         assert_eq!(choose(&["127.0.0.1"]), Some(ip("127.0.0.1")));
 
-        let file = config(json!({"discovery": {"flare": true}, "upstreams": [
+        let file = config(json!({"discovery": {"enabled": true}, "upstreams": [
             {"name": "configured", "upstream_base_url": "http://192.168.1.2:8000/v1"}
         ]}));
         let servers = [
@@ -1318,15 +1677,15 @@ mod tests {
         );
         assert_eq!(
             skip_reasons(&overlay.outcome),
-            [(ID_C, &SkipReason::NoUsableAddress)]
+            [("maxwell:8000", &SkipReason::NoUsableAddress)]
         );
     }
 
     #[test]
-    fn allow_filters_on_the_chosen_address() {
+    fn allow_selects_among_the_addresses_a_server_advertises() {
         let file = |allow: Value| {
             config(
-                json!({"discovery": {"flare": true, "allow": allow}, "upstreams": [
+                json!({"discovery": {"enabled": true, "allow": allow}, "upstreams": [
                     {"name": "configured", "upstream_base_url": "http://192.168.1.2:8000/v1"}
                 ]}),
             )
@@ -1334,7 +1693,7 @@ mod tests {
         let servers = [
             server("faraday:8000", ID_A, &["10.0.0.5"], 8000),
             server("lorentz:8000", ID_B, &["10.9.9.9", "192.168.1.40"], 8000),
-            // IPv4 is chosen over the IPv6 address the list would admit.
+            // The IPv4 address is preferred, but only the IPv6 one is allowed.
             server("maxwell:8000", ID_C, &["10.0.0.7", "fd00::7"], 8000),
         ];
         let overlay_for = |allow: Value| overlay(file(allow), &servers, &FakeHost::new());
@@ -1342,14 +1701,14 @@ mod tests {
         let filtered = overlay_for(json!(["192.168.1.0/24", "fd00::/8"]));
         assert_eq!(
             upstream_urls(&filtered.config)[1..],
-            [("lorentz:8000", "http://192.168.1.40:8000/v1")]
+            [
+                ("lorentz:8000", "http://192.168.1.40:8000/v1"),
+                ("maxwell:8000", "http://[fd00::7]:8000/v1"),
+            ]
         );
         assert_eq!(
             skip_reasons(&filtered.outcome),
-            [
-                (ID_A, &SkipReason::NotAllowed(ip("10.0.0.5"))),
-                (ID_C, &SkipReason::NotAllowed(ip("10.0.0.7"))),
-            ]
+            [("faraday:8000", &SkipReason::NotAllowed(ip("10.0.0.5")))]
         );
 
         assert_eq!(upstream_urls(&overlay_for(json!([])).config).len(), 1);
@@ -1371,18 +1730,18 @@ mod tests {
         .unwrap();
         let servers = [keyed, server("maxwell:8000", ID_B, &["192.168.1.20"], 8000)];
 
-        let without_key = overlay(file(json!({"flare": true})), &servers, &FakeHost::new());
+        let without_key = overlay(file(json!({"enabled": true})), &servers, &FakeHost::new());
         assert_eq!(
             upstream_urls(&without_key.config)[1..],
             [("maxwell:8000", "http://192.168.1.20:8000/v1")]
         );
         assert_eq!(
             skip_reasons(&without_key.outcome),
-            [(ID_A, &SkipReason::KeyRequired)]
+            [("faraday:8000", &SkipReason::KeyRequired)]
         );
 
         let with_key = overlay(
-            file(json!({"flare": true, "api_key": "discovery-key"})),
+            file(json!({"enabled": true, "api_key": "discovery-key"})),
             &servers,
             &FakeHost::new(),
         );
@@ -1406,7 +1765,7 @@ mod tests {
     #[test]
     fn discovered_upstreams_carry_the_advertised_protocols_in_one_balance_group() {
         let file = config(json!({
-            "discovery": {"flare": true},
+            "discovery": {"enabled": true},
             "strict_routing": true,
             "upstream_request_log_path": "/var/log/llmconduit/upstream.jsonl",
             "upstreams": [{
@@ -1418,14 +1777,18 @@ mod tests {
         let servers = [
             DiscoveredServer::from_instance(&with_txt(
                 instance("faraday:8000", ID_A, &["192.168.1.30"], 8000),
-                "api",
-                Some("chat,messages"),
+                "protocols",
+                Some("chat-completions,messages"),
             ))
             .unwrap(),
             DiscoveredServer::from_instance(&with_txt(
-                instance("maxwell:8000", ID_B, &["192.168.1.20"], 8000),
-                "path",
-                Some("/api/v1"),
+                with_txt(
+                    instance("maxwell:8000", ID_B, &["192.168.1.20"], 8443),
+                    "path",
+                    Some("/ai"),
+                ),
+                "tls",
+                Some("1"),
             ))
             .unwrap(),
         ];
@@ -1437,7 +1800,7 @@ mod tests {
             [
                 ("configured", "http://192.168.1.2:8000/v1"),
                 ("faraday:8000", "http://192.168.1.30:8000/v1"),
-                ("maxwell:8000", "http://192.168.1.20:8000/api/v1"),
+                ("maxwell:8000", "https://192.168.1.20:8443/ai/v1"),
             ]
         );
         assert_eq!(
@@ -1481,7 +1844,7 @@ mod tests {
                 DiscoveredUpstream {
                     name: "maxwell:8000".to_string(),
                     instance: "maxwell:8000".to_string(),
-                    base_url: Url::parse("http://192.168.1.20:8000/api/v1").unwrap(),
+                    base_url: Url::parse("https://192.168.1.20:8443/ai/v1").unwrap(),
                     native_apis: vec![NativeApi::Chat, NativeApi::Responses, NativeApi::Messages],
                     keyed: false,
                 },
@@ -1492,7 +1855,7 @@ mod tests {
 
     #[test]
     fn a_name_held_by_a_configured_upstream_gets_a_suffix_from_the_id() {
-        let file = config(json!({"discovery": {"flare": true}, "upstreams": [{
+        let file = config(json!({"discovery": {"enabled": true}, "upstreams": [{
             "name": "maxwell:8000",
             "upstream_base_url": "http://192.168.1.2:8000/v1",
             "fallback_upstreams": [
@@ -1534,9 +1897,61 @@ mod tests {
     }
 
     #[test]
+    fn a_taken_name_gets_a_number_when_the_id_is_short_taken_or_absent() {
+        let file = config(json!({"discovery": {"enabled": true}, "upstreams": [
+            {"name": "maxwell:8000", "upstream_base_url": "http://192.168.1.2:8000/v1"},
+            {"name": "faraday:8000", "upstream_base_url": "http://192.168.1.3:8000/v1"},
+            {"name": "faraday:8000-8F3B", "upstream_base_url": "http://192.168.1.4:8000/v1"},
+            {"name": "lorentz:8000", "upstream_base_url": "http://192.168.1.5:8000/v1"},
+            {"name": "lorentz:8000-a1b2c3d4", "upstream_base_url": "http://192.168.1.6:8000/v1"},
+            {"name": "planck:8000", "upstream_base_url": "http://192.168.1.7:8000/v1"},
+        ]}));
+        let with_id = |name: &str, id: Option<&str>, address: &str| {
+            DiscoveredServer::from_instance(&with_txt(
+                instance(name, ID_A, &[address], 8000),
+                "id",
+                id,
+            ))
+            .unwrap()
+        };
+        let servers = [
+            // An id shorter than eight characters is the whole suffix.
+            with_id("maxwell:8000", Some("8F3B"), "192.168.1.20"),
+            with_id("maxwell:8000", Some("123456789"), "192.168.1.21"),
+            // The short suffix is taken and the id has nothing more to add.
+            with_id("faraday:8000", Some("8F3B"), "192.168.1.30"),
+            // The short suffix is taken, so the whole id is used.
+            with_id("lorentz:8000", Some(ID_A), "192.168.1.40"),
+            // Without an id the suffix counts up from 2.
+            with_id("planck:8000", None, "192.168.1.50"),
+            with_id("planck:8000", None, "192.168.1.51"),
+            // An empty instance name has a stand-in.
+            with_id("", None, "192.168.1.60"),
+            with_id("", Some("8F3B"), "192.168.1.61"),
+        ];
+        let overlay = overlay(file, &servers, &FakeHost::new());
+        assert_eq!(
+            upstream_urls(&overlay.config)[6..],
+            [
+                ("maxwell:8000-8F3B", "http://192.168.1.20:8000/v1"),
+                ("maxwell:8000-12345678", "http://192.168.1.21:8000/v1"),
+                ("faraday:8000-2", "http://192.168.1.30:8000/v1"),
+                (
+                    "lorentz:8000-a1b2c3d4e5f60718",
+                    "http://192.168.1.40:8000/v1"
+                ),
+                ("planck:8000-2", "http://192.168.1.50:8000/v1"),
+                ("planck:8000-3", "http://192.168.1.51:8000/v1"),
+                ("ai-gateway", "http://192.168.1.60:8000/v1"),
+                ("ai-gateway-8F3B", "http://192.168.1.61:8000/v1"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_configured_upstream_at_the_same_host_and_port_wins() {
         let file = config(json!({
-            "discovery": {"flare": true},
+            "discovery": {"enabled": true},
             "upstreams": [
                 {
                     "name": "by-address",
@@ -1606,14 +2021,14 @@ mod tests {
         assert_eq!(
             skip_reasons(&overlay.outcome),
             [
-                ("0000000000000003", &SkipReason::Duplicate),
-                ("00000000000000a0", &SkipReason::Configured),
-                ("00000000000000b0", &SkipReason::Configured),
-                ("00000000000000c0", &SkipReason::Configured),
-                ("00000000000000d0", &SkipReason::Configured),
-                ("00000000000000e0", &SkipReason::Configured),
-                ("00000000000000e1", &SkipReason::Configured),
-                ("00000000000000f0", &SkipReason::Configured),
+                ("a:8000", &SkipReason::Configured),
+                ("b:8000", &SkipReason::Configured),
+                ("c:8000", &SkipReason::Configured),
+                ("d:8000", &SkipReason::Configured),
+                ("e:9000", &SkipReason::Configured),
+                ("e:9001", &SkipReason::Configured),
+                ("f:80", &SkipReason::Configured),
+                ("i:8000", &SkipReason::Duplicate),
             ]
         );
     }
@@ -1622,7 +2037,7 @@ mod tests {
     fn discovered_servers_switch_a_single_upstream_configuration_to_routing_mode() {
         let file = || {
             config(json!({
-                "discovery": {"flare": true},
+                "discovery": {"enabled": true},
                 "upstream_base_url": "http://192.168.1.20:8000/v1",
                 "fallback_upstreams": [
                     {"name": "fallback", "upstream_base_url": "http://192.168.1.21:8000/v1"},
@@ -1645,8 +2060,8 @@ mod tests {
         assert_eq!(
             skip_reasons(&unchanged.outcome),
             [
-                (ID_A, &SkipReason::Configured),
-                (ID_B, &SkipReason::Configured),
+                ("faraday:8000", &SkipReason::Configured),
+                ("maxwell:8000", &SkipReason::Configured),
             ]
         );
 
@@ -1668,7 +2083,7 @@ mod tests {
         assert!(routing.outcome.replaces_top_level);
         assert_eq!(routing.outcome.skipped, BTreeMap::new());
 
-        // Without servers, and without `discovery.flare`, the file
+        // Without servers, and without `discovery.enabled`, the file
         // configuration is the effective one.
         let empty = overlay(file(), &[], &FakeHost::new());
         assert!(empty.config.upstreams.is_empty());
@@ -1683,7 +2098,7 @@ mod tests {
     fn model_routes_keep_the_top_level_upstream_until_a_server_is_added() {
         let file = || {
             config(json!({
-                "discovery": {"flare": true},
+                "discovery": {"enabled": true},
                 "upstream_base_url": "http://192.168.1.20:8000/v1",
                 "fallback_upstreams": [
                     {"name": "fallback", "upstream_base_url": "http://192.168.1.21:8000/v1"},
@@ -1709,9 +2124,9 @@ mod tests {
         assert_eq!(
             skip_reasons(&unchanged.outcome),
             [
-                (ID_A, &SkipReason::Configured),
-                (ID_B, &SkipReason::Configured),
-                (ID_C, &SkipReason::Configured),
+                ("faraday:8000", &SkipReason::Configured),
+                ("lorentz:8000", &SkipReason::Configured),
+                ("maxwell:8000", &SkipReason::Configured),
             ]
         );
 
@@ -1735,7 +2150,7 @@ mod tests {
         assert!(replaced.outcome.replaces_top_level);
         assert_eq!(
             skip_reasons(&replaced.outcome),
-            [(ID_C, &SkipReason::Configured)]
+            [("lorentz:8000", &SkipReason::Configured)]
         );
     }
 
@@ -1753,7 +2168,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_discovered_upstream_leaves_the_catalog_after_thirty_unreachable_seconds() {
-        let file = config(json!({"discovery": {"flare": true}, "upstreams": [
+        let file = config(json!({"discovery": {"enabled": true}, "upstreams": [
             {"name": "configured", "upstream_base_url": "http://192.168.1.2:8000/v1"}
         ]}));
         let servers = [server("maxwell:8000", ID_A, &["192.168.1.20"], 8000)];
@@ -1795,8 +2210,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_mdns_browser_reports_a_registered_flare_service() {
-        const TEST: &str = "the_mdns_browser_reports_a_registered_flare_service";
+    async fn the_mdns_browser_reports_a_registered_ai_gateway_service() {
+        const TEST: &str = "the_mdns_browser_reports_a_registered_ai_gateway_service";
         let advertiser = match ServiceDaemon::new() {
             Ok(daemon) => MdnsDaemon(daemon),
             Err(error) => {
@@ -1817,12 +2232,13 @@ mod tests {
         let name = format!("llmconduit-test-{id}:{port}");
         let host = format!("llmconduit-test-{id}.local.");
         let txt = [
-            ("v", "1"),
-            ("id", id.as_str()),
-            ("model", "discovery-test-model"),
-            ("api", "chat,messages"),
+            ("txtvers", "1"),
+            ("path", "/"),
+            ("tls", "0"),
             ("auth", "1"),
-            ("path", "/v1"),
+            ("protocols", "chat-completions,messages,count-tokens"),
+            ("product", "llmconduit-test"),
+            ("id", id.as_str()),
         ];
         let service = ServiceInfo::new(SERVICE_TYPE, &name, &host, (), port, &txt[..])
             .unwrap()
@@ -1835,7 +2251,10 @@ mod tests {
             loop {
                 browser.servers.changed().await.unwrap();
                 let servers = browser.servers.borrow_and_update().clone();
-                if let Some(server) = servers.iter().find(|server| server.id == id) {
+                if let Some(server) = servers
+                    .iter()
+                    .find(|server| server.fullname == registered.to_ascii_lowercase())
+                {
                     break server.clone();
                 }
             }
@@ -1846,8 +2265,10 @@ mod tests {
         assert_eq!(found.port, port);
         assert_eq!(found.native_apis, [NativeApi::Chat, NativeApi::Messages]);
         assert!(found.requires_key);
-        assert_eq!(found.path, "/v1");
+        assert!(!found.tls);
+        assert_eq!(found.path, "/");
         assert!(!found.addresses.is_empty());
+        assert!(found.addresses.iter().all(|address| !address.is_loopback()));
 
         // The goodbye removes the server.
         let _ = advertiser.0.unregister(&registered).unwrap();
@@ -1856,7 +2277,7 @@ mod tests {
                 .servers
                 .borrow_and_update()
                 .iter()
-                .any(|server| server.id == id)
+                .any(|server| server.fullname == registered.to_ascii_lowercase())
             {
                 browser.servers.changed().await.unwrap();
             }

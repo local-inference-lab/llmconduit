@@ -14,8 +14,8 @@ converting the request to chat completions and the response back.
 
 The gateway also provides model routing across several servers, fallback chains, load balancing,
 per-model request defaults, server-side web search through Brave, configuration reload without a
-restart, automatic discovery of Flare servers on the local network, and a live request inspector
-at `/debug`.
+restart, automatic discovery of model servers advertised on the local network, and a live request
+inspector at `/debug`.
 
 **The gateway has no authentication on any route, including `/debug`, and does not terminate
 TLS.** It is built for one person on a trusted network. Access control is the bind address and
@@ -139,7 +139,7 @@ These keys describe the single top-level upstream. It serves requests when `upst
 | `model_routes` | map | `{}` | Request-model names or globs that go to their own upstream. See [Model route entries](#model-route-entries) and [Model routes](#model-routes). |
 | `strict_routing` | boolean | `false` | Require exact model ids and disable every fallback. See [Strict routing](#strict-routing). |
 | `upstream_probe_interval_secs` | integer | `5` | Seconds between background `/models` probes of each upstream. Values below 1 are treated as 1. See [Upstream health](#upstream-health). |
-| `discovery` | table | off | Discovery of Flare servers. See [Discovery](#discovery-of-flare-servers). |
+| `discovery` | table | off | Discovery of model servers advertised on the local network. See [Discovery](#discovery). |
 
 #### Upstream entries
 
@@ -215,9 +215,9 @@ Each entry of a `fallback_upstreams` list, top-level or nested in an upstream, a
 
 | Key | Type | Default | Meaning |
 |-|-|-|-|
-| `discovery.flare` | boolean | `false` | Browse the local network for Flare servers and serve each one found. |
-| `discovery.api_key` | string | unset | Bearer token for discovered servers that advertise that they require one. Without it such servers are not used. |
-| `discovery.allow` | list of CIDR networks | unset | When set, only servers whose address lies inside one of these networks are used. A bare address names one host. |
+| `discovery.enabled` | boolean | `false` | Browse the local network for advertised model servers and serve each conforming one found. See [Discovery](#discovery). |
+| `discovery.api_key` | string | unset | Bearer token sent to every discovered server that advertises `auth=1`. Without it such servers are not used. |
+| `discovery.allow` | list of CIDR networks | unset | When set, a server is reached only at an address inside one of these networks, and a server that advertises none is not used. A bare address names one host. |
 
 ### Environment variables
 
@@ -640,37 +640,69 @@ returned.
 - A failure after the first chunk of a response is passed to the client. It is never retried,
   because output has already been delivered.
 
-## Discovery of Flare servers
+## Discovery
 
 ```yaml
 discovery:
-  flare: true
+  enabled: true
   api_key: "..."              # only for servers that require a key
   allow: ["192.168.1.0/24"]   # optional
 ```
 
-With `discovery.flare: true` the gateway browses mDNS for the service `_flare._tcp.local.` and
-serves every Flare server it finds, with no entry in the file.
+With `discovery.enabled: true` the gateway browses mDNS for the DNS-SD service
+`_ai-gateway._tcp.local.` and serves every conforming server it finds, with no entry in the file.
+The service type and its TXT record are the DNS-SD profile of the Internet-Draft
+[`draft-su-ai-gateway-discovery-00`](https://datatracker.ietf.org/doc/html/draft-su-ai-gateway-discovery-00/).
+The service name `ai-gateway` is that draft's proposal and is not registered with IANA. Flare
+servers advertise this way unless started with `--no-advertise` or bound to loopback.
 
-**What a server advertises.** The gateway expects one DNS-SD instance per Flare serving endpoint.
-The instance's port is the API port. Its TXT record carries the key-set version (`v`, which must
-be `1`), an id of 16 hex digits that is unique per server start (`id`), the protocols the server
-speaks (`api`, a comma-separated list of `chat`, `responses`, `messages`), whether it requires a
-bearer key (`auth`, `1` or `0`), its API base path (`path`, default `/v1`), and its model
-(`model`, which the gateway does not use). An advertisement that does not fit is ignored.
+**With discovery enabled, the gateway uses any conforming server on the link that passes
+`discovery.allow`, and sends `discovery.api_key` to every such server that advertises `auth=1`.**
+mDNS advertisements are not authenticated, so any host on the link can publish one.
+`discovery.allow` limits the addresses a server is accepted at.
+
+**What a server advertises.** The gateway expects one DNS-SD instance per HTTP listener. The port
+of the instance's SRV record is the listener's port. The gateway reads these keys of the TXT
+record, without regard to the letter case of the key:
+
+| Key | Required | Value | Meaning |
+|-|-|-|-|
+| `txtvers` | yes | `1` | Version of the key set. |
+| `path` | yes | `/`, or a path such as `/ai` | The mount prefix the standard routes hang under, not the API base path. With `/` the routes are `/v1/chat/completions`, `/v1/models` and so on; with `/ai` they are `/ai/v1/...`. |
+| `tls` | yes | `0` or `1` | `0` for plain HTTP, `1` for HTTPS. |
+| `auth` | yes | `0` or `1` | `1` when the server requires a key. |
+| `protocols` | no | comma-separated tokens | The protocols the server speaks itself. `chat-completions`, `responses` and `messages` are read; every other token is ignored. Without the key the server has no native protocol. |
+| `id` | no | printable ASCII | An id of the server. It does not identify the server: servers are told apart by instance name, and two that advertise the same `id` are both used. The `id` supplies the suffix of an upstream name that is already taken. An empty value, or one that is not printable ASCII, counts as absent. |
+
+An advertisement is ignored when it lacks a required key, carries any other value for one, or
+has the port 0. No required key has a default. A `path` is valid when it is `/`, or starts with
+`/`, does not end with `/`, has no empty, `.` or `..` segment, and holds only printable ASCII
+without a space, `?`, `#`, `\` or `%`. Every other key, such as `product`, `auth_type` and
+`role`, is ignored. The gateway takes the protocols from the TXT record and does not browse
+DNS-SD subtypes.
 
 **What the gateway does with it.** Each server becomes an upstream named after its mDNS instance
-name, with the base URL `http://<address>:<port><path>`, `native_apis` set from the advertised
-protocols, and `discovery.api_key` as its key when the server requires one. The models it serves
-and whether it is reachable come from the regular `/models` probes, not from the advertisement.
-All discovered servers are in one load-balance group, so servers that list the same model share
+name, with the base URL `<scheme>://<address>:<port><path>/v1`: the scheme is `http` for `tls=0`
+and `https` for `tls=1`, and a `path` of `/` adds nothing. A server at `192.168.1.20:8000` gets
+`http://192.168.1.20:8000/v1` with `path=/` and `http://192.168.1.20:8000/ai/v1` with `path=/ai`.
+Its `native_apis` are set from `protocols` (`chat-completions` is `chat`), and its key is
+`discovery.api_key` when the server advertises `auth=1`. The models it serves and whether it is
+reachable come from the regular `/models` probes, not from the advertisement. All discovered
+servers are in one load-balance group, `discovered`, so servers that list the same model share
 its requests.
 
-- A server is skipped when it requires a key and `discovery.api_key` is unset, when its address
-  is outside `discovery.allow`, or when it advertises no usable address. IPv6 link-local addresses
-  are never used.
+- A server is skipped when it requires a key and `discovery.api_key` is unset, when none of its
+  addresses is inside `discovery.allow`, or when it advertises no usable address. A server that
+  advertises several addresses is reached at one inside `discovery.allow`. Loopback, unspecified,
+  multicast and IPv6 link-local addresses are never used.
+- The gateway connects to a server by address, not by host name, also over HTTPS. A certificate
+  that does not cover the address fails verification, which makes the server unreachable. So does
+  a self-signed certificate or one from a private authority: certificates are verified against
+  the public web roots built into the gateway.
 - A discovered server at the host and port of an upstream that is already configured is not added
   a second time. The configured entry is used.
+- When the instance name is already the name of another upstream, the discovered upstream's name
+  gets a suffix: the first eight characters of the server's `id`, or a number when it has none.
 - In a file without `upstreams`, the discovered servers serve in place of the top-level upstream
   and its fallbacks while they are advertised, unless every discovered server is one of those
   configured upstreams or a route's upstream. In a file with `upstreams`, they are added after
@@ -679,7 +711,7 @@ its requests.
   server that was killed can outlive it, so a discovered upstream is also dropped from the model
   list once it has been unreachable for 30 seconds, and returns when it answers again.
 - Changes are collected for half a second, a server that joins is probed, and the change is then
-  applied and logged as `discovered Flare server added` or `removed`.
+  applied and logged as `discovered server added` or `removed`.
 
 Discovery needs multicast on the local network. A gateway in a Docker container must run with
 host networking for it (see [Docker](#docker)); with the default bridge network no server is
@@ -884,7 +916,9 @@ other path returns 404.
 - **Failures after the first chunk are not retried.**
 - **Load is counted per gateway process.** Requests sent to a model server by anything else are
   not seen by load balancing.
-- **Discovery finds Flare servers only**, reaches them over plain HTTP, and needs multicast.
+- **Discovery needs multicast and does not authenticate advertisements.** Any host on the link
+  can advertise a server. An HTTPS server is reached by address, so its certificate has to cover
+  that address and chain to a public web root.
 
 ## Development
 

@@ -108,7 +108,7 @@ struct UpstreamsReport {
     strict_routing: bool,
     /// Seconds between two background probes of one endpoint.
     probe_interval_secs: u64,
-    /// mDNS discovery of Flare servers is on.
+    /// mDNS discovery of model servers is on.
     discovery: bool,
     /// Every upstream the gateway dispatches to: primaries with their
     /// fallback chains in configured order, then model-route targets.
@@ -131,7 +131,7 @@ pub async fn debug_upstreams(State(gateway): State<Arc<Gateway>>) -> Response {
             .unwrap_or(0),
         strict_routing: config.strict_routing,
         probe_interval_secs: config.upstream_probe_interval_secs.max(1),
-        discovery: config.discovery.flare,
+        discovery: config.discovery.enabled,
         upstreams,
     })
     .into_response();

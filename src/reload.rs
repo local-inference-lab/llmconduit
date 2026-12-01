@@ -79,7 +79,7 @@ impl ReloadableApp {
     /// Every upstream endpoint is probed once before this returns, so the model
     /// catalog and endpoint reachability are known before the first request.
     ///
-    /// While the file sets `discovery.flare`, Flare servers found by mDNS are
+    /// While the file sets `discovery.enabled`, model servers found by mDNS are
     /// served as upstreams. The first generation is built from the file alone;
     /// discovered servers join as they resolve.
     pub async fn load(
@@ -298,7 +298,7 @@ impl Watcher {
     /// stop it when it does not. A source that fails to start is not retried
     /// until discovery is disabled and enabled again.
     fn sync_browser(&mut self) {
-        if !self.file_config.discovery.flare {
+        if !self.file_config.discovery.enabled {
             self.browser = None;
             self.browse_failed = false;
             return;
@@ -310,12 +310,12 @@ impl Watcher {
             Ok(events) => {
                 tracing::info!(
                     service = discovery::SERVICE_TYPE,
-                    "browsing for Flare servers"
+                    "browsing for advertised servers"
                 );
                 self.browser = Some(discovery::spawn_browser(events));
             }
             Err(error) => {
-                tracing::warn!(%error, "Flare discovery did not start; no server will be discovered");
+                tracing::warn!(%error, "discovery did not start; no server will be discovered");
                 self.browse_failed = true;
             }
         }

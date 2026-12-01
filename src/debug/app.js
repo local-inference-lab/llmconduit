@@ -1525,7 +1525,7 @@ class UpstreamsView {
       summary.unreachable ? `${summary.unreachable} unreachable` : "all reachable",
       `probed every ${report.probe_interval_secs} s`,
       report.strict_routing ? "strict routing" : null,
-      report.discovery ? "Flare discovery on" : null,
+      report.discovery ? "discovery on" : null,
     ].filter(Boolean).join(" · "));
     // Ages advance with every report, so the list is redrawn on each.
     clear(this.list);

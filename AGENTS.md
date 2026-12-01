@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## What this is
 
-llmconduit is a personal LLM API gateway written in Rust. It runs in front of self-hosted model servers (Flare, vLLM, SGLang, any OpenAI-compatible `/v1/chat/completions` server) and serves three client protocols: Anthropic Messages (`/v1/messages`, used by Claude Code), OpenAI Responses (`/v1/responses` over HTTP and WebSocket, used by codex) and OpenAI Chat Completions (`/v1/chat/completions`). It adds model routing across upstreams, fallback chains, load-balance groups, per-model request shaping, server-side Brave web search, configuration reload, mDNS discovery of Flare servers, and a live inspection page at `/debug`.
+llmconduit is a personal LLM API gateway written in Rust. It runs in front of self-hosted model servers (Flare, vLLM, SGLang, any OpenAI-compatible `/v1/chat/completions` server) and serves three client protocols: Anthropic Messages (`/v1/messages`, used by Claude Code), OpenAI Responses (`/v1/responses` over HTTP and WebSocket, used by codex) and OpenAI Chat Completions (`/v1/chat/completions`). It adds model routing across upstreams, fallback chains, load-balance groups, per-model request shaping, server-side Brave web search, configuration reload, mDNS discovery of model servers that advertise themselves on the local network, and a live inspection page at `/debug`.
 
 No route authenticates clients, `/debug` included. Access control is the bind address and network placement. Do not add client authentication, persistence, or multi-tenant features without asking.
 
@@ -45,7 +45,7 @@ cargo fmt                      # format
 | `src/upstream/health.rs` | Endpoint reachability, last good model list, background probers, member backoff |
 | `src/upstream/balance.rs` | Least-outstanding-requests reservation for load-balance groups |
 | `src/upstream/describe.rs` | Description of every upstream endpoint for `GET /debug/upstreams` |
-| `src/discovery.rs` | mDNS browser for Flare servers and the overlay that turns them into upstreams |
+| `src/discovery.rs` | mDNS browser for advertised model servers and the overlay that turns them into upstreams |
 | `src/search.rs` | `SearchClient` trait and the Brave client |
 | `src/monitor.rs`, `src/monitor/payload.rs` | Event hub behind `/debug`: event model, derived request summary, retention budgets, snapshots, image store |
 | `src/debug_ui.rs` | Handlers for the `/debug` page, its assets, extracted images, the upstreams report and the event WebSocket |
@@ -120,7 +120,21 @@ State lives in `src/upstream/health.rs`, one `EndpointHealth` per base URL plus 
 
 ## Discovery
 
-With `discovery.flare: true`, `src/discovery.rs` browses mDNS for `_flare._tcp.local.` behind the `DiscoverySource` trait. Each valid advertisement (TXT `v=1`, a 16-hex-digit `id`, optional `api`, `auth`, `path`) becomes one `upstreams` entry appended by `overlay`: named after the instance, in the load-balance group `flare-discovery`, with `native_apis` from TXT `api` and `discovery.api_key` when the server advertises `auth=1`. A server at the host and port of a configured upstream in service is left out. Discovery never contacts a server; models and reachability come from the probers. A discovered upstream leaves the catalog once unreachable for 30 s (`UNREACHABLE_CATALOG_LIMIT`). `Watcher` in `src/reload.rs` rebuilds the generation when the published server set changes.
+With `discovery.enabled: true`, `src/discovery.rs` browses mDNS for `_ai-gateway._tcp.local.` behind the `DiscoverySource` trait. The service type and TXT record are the DNS-SD profile of the Internet-Draft `draft-su-ai-gateway-discovery-00`; the service name is the draft's proposal and is not IANA-registered. Flare is one product that advertises this way. DNS-SD subtypes are not browsed.
+
+`DiscoveredServer::from_instance` validates an advertisement, reading TXT keys case-insensitively:
+
+- `txtvers` must be `1`; `tls` and `auth` must each be `0` or `1`; `path` must be a mount prefix (`is_mount_path`: `/`, or `/`-led segments with no trailing `/`, no empty, `.` or `..` segment, and only visible ASCII without `?`, `#`, `\` and `%`). A record that lacks one of the four, carries another value, or has SRV port 0 is ignored. None of the four has a default.
+- `protocols` is optional: `chat-completions`, `responses` and `messages` map to `NativeApi::Chat`, `Responses` and `Messages`, and every other token is ignored.
+- `id` is optional, non-empty printable ASCII; any other value counts as absent. Every other key is ignored.
+
+A server is identified by its lower-case DNS-SD full name: the registry, the skipped map and the published order are keyed by it, and two instances that advertise the same `id` are two servers. The `id` has two uses: a record whose `id` differs from the stored one under the same full name changes the published set, and the `id` supplies the name suffix described below. A server that mDNS conflict resolution renames is the removal of one full name and the addition of another; while both are cached they have the same base URL, and `overlay` makes one upstream of them (`SkipReason::Duplicate`).
+
+Each valid server becomes one `upstreams` entry appended by `overlay`: named after the instance (`ai-gateway` when the name is empty), in the load-balance group `discovered`, with `native_apis` from `protocols` and `discovery.api_key` when the server advertises `auth=1`. Its base URL is `<scheme>://<address>:<port><path>/v1`, with `https` for `tls=1` and nothing for a `path` of `/`. `path` is the mount prefix of the standard routes, not the API base path. The gateway connects by address, so an HTTPS server's certificate has to cover the address. A taken name gets a suffix: the first eight characters of the `id`, then the whole `id`, then the lowest free number from 2.
+
+`choose_address` never picks an unspecified, multicast or IPv6 link-local address, and `MdnsSource` drops loopback addresses from what it resolves. An injected `DiscoverySource` is not filtered, which lets the integration tests in `tests/discovery.rs` advertise loopback listeners. With `discovery.allow` set, the address is chosen among the server's addresses inside those networks, and a server with none is skipped; so is one at the host and port of a configured upstream in service. With discovery enabled, any conforming server on the link that passes `discovery.allow` is used, and `discovery.api_key` is sent to each one that advertises `auth=1`.
+
+Discovery never contacts a server; models and reachability come from the probers. A discovered upstream leaves the catalog once unreachable for 30 s (`UNREACHABLE_CATALOG_LIMIT`). `Watcher` in `src/reload.rs` rebuilds the generation when the published server set changes.
 
 ## `/debug` and the event hub
 

@@ -1,4 +1,4 @@
-//! Discovered Flare servers joining and leaving a running gateway. The servers
+//! Discovered servers joining and leaving a running gateway. The servers
 //! are wiremock or axum upstreams on loopback, advertised through an injected
 //! discovery source, so no test touches multicast or another machine.
 
@@ -100,14 +100,15 @@ impl Gateway {
     }
 
     /// Advertise a server at `address` whose TXT record is the valid default
-    /// (no native protocols, no key) with `txt` applied over it.
+    /// (plain HTTP, mounted at `/`, no key, no native protocols) with `txt`
+    /// applied over it.
     fn advertise(&self, name: &str, id: &str, address: &SocketAddr, txt: &[(&str, &str)]) {
         let record: BTreeMap<String, String> = [
-            ("v", "1"),
-            ("id", id),
-            ("api", ""),
+            ("txtvers", "1"),
+            ("path", "/"),
+            ("tls", "0"),
             ("auth", "0"),
-            ("path", "/v1"),
+            ("id", id),
         ]
         .into_iter()
         .chain(txt.iter().copied())
@@ -201,9 +202,14 @@ impl Drop for Gateway {
 /// An upstream that lists `model` and answers every chat completion with one
 /// chunk whose content is `model`.
 async fn upstream(model: &str) -> MockServer {
+    upstream_mounted_at("", model).await
+}
+
+/// [`upstream`] with its routes below the path prefix `mount`.
+async fn upstream_mounted_at(mount: &str, model: &str) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/v1/models"))
+        .and(path(format!("{mount}/v1/models")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "object": "list", "data": [{"id": model, "object": "model"}]
         })))
@@ -215,7 +221,7 @@ async fn upstream(model: &str) -> MockServer {
         "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
     });
     Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
+        .and(path(format!("{mount}/v1/chat/completions")))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
@@ -238,7 +244,7 @@ async fn a_discovered_server_serves_its_model_until_its_advertisement_is_removed
     let configured = upstream("model-a").await;
     let discovered = upstream("model-b").await;
     let gateway = Gateway::start(&format!(
-        "upstream_base_url: {}/v1\ndiscovery:\n  flare: true\n  api_key: discovery-key\n",
+        "upstream_base_url: {}/v1\ndiscovery:\n  enabled: true\n  api_key: discovery-key\n",
         configured.uri()
     ))
     .await;
@@ -292,7 +298,7 @@ async fn discovered_servers_join_configured_upstreams_and_a_configured_one_wins(
     let configured = upstream("model-a").await;
     let discovered = upstream("model-b").await;
     let gateway = Gateway::start(&format!(
-        "discovery:\n  flare: true\nupstreams:\n  - name: maxwell:8000\n    upstream_base_url: {}/v1\n",
+        "discovery:\n  enabled: true\nupstreams:\n  - name: maxwell:8000\n    upstream_base_url: {}/v1\n",
         configured.uri()
     ))
     .await;
@@ -309,7 +315,7 @@ async fn discovered_servers_join_configured_upstreams_and_a_configured_one_wins(
         "planck:8000",
         "00000000000000e0",
         discovered.address(),
-        &[("v", "2")],
+        &[("txtvers", "2")],
     );
     gateway.advertise("maxwell:8000", ID_B, discovered.address(), &[]);
     gateway.wait_for_models(&["model-a", "model-b"]).await;
@@ -342,7 +348,7 @@ async fn a_native_protocol_from_the_txt_record_is_forwarded_unconverted() {
     let configured = upstream("model-a").await;
     let discovered = upstream("model-b").await;
     let gateway = Gateway::start(&format!(
-        "discovery:\n  flare: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+        "discovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
         configured.uri()
     ))
     .await;
@@ -350,7 +356,7 @@ async fn a_native_protocol_from_the_txt_record_is_forwarded_unconverted() {
         "maxwell:8000",
         ID_B,
         discovered.address(),
-        &[("api", "chat,responses,messages")],
+        &[("protocols", "chat-completions,responses,messages")],
     );
     gateway.wait_for_models(&["model-a", "model-b"]).await;
 
@@ -375,11 +381,136 @@ async fn a_native_protocol_from_the_txt_record_is_forwarded_unconverted() {
 }
 
 #[tokio::test]
+async fn a_server_mounted_under_a_path_prefix_is_probed_and_called_below_it() {
+    let configured = upstream("model-a").await;
+    let discovered = upstream_mounted_at("/ai", "model-b").await;
+    let gateway = Gateway::start(&format!(
+        "discovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+        configured.uri()
+    ))
+    .await;
+    gateway.advertise(
+        "maxwell:8000",
+        ID_B,
+        discovered.address(),
+        &[("path", "/ai")],
+    );
+    gateway.wait_for_models(&["model-a", "model-b"]).await;
+
+    let response = gateway.chat("model-b").await;
+    assert!(response.status().is_success());
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "model-b");
+    let requests = discovered.received_requests().await.unwrap();
+    let chats = requests
+        .iter()
+        .filter(|request| request.url.path() == "/ai/v1/chat/completions")
+        .count();
+    assert_eq!(chats, 1);
+}
+
+#[tokio::test]
+async fn an_advertisement_without_a_required_key_is_not_served() {
+    let configured = upstream("model-a").await;
+    let incomplete = upstream("model-b").await;
+    let complete = upstream("model-c").await;
+    let gateway = Gateway::start(&format!(
+        "discovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+        configured.uri()
+    ))
+    .await;
+    // A record under key names the profile does not define, and records with
+    // one required key left out.
+    for (name, txt) in [
+        (
+            "faraday:8000",
+            vec![("v", "1"), ("id", ID_C), ("path", "/v1")],
+        ),
+        (
+            "lorentz:8000",
+            vec![("txtvers", "1"), ("path", "/"), ("auth", "0")],
+        ),
+        (
+            "planck:8000",
+            vec![("txtvers", "1"), ("path", "/"), ("tls", "0")],
+        ),
+        (
+            "ampere:8000",
+            vec![("txtvers", "1"), ("tls", "0"), ("auth", "0")],
+        ),
+    ] {
+        gateway
+            .events
+            .send(DiscoveryEvent::Resolved(ResolvedInstance {
+                fullname: format!("{name}.{SERVICE_TYPE}"),
+                port: incomplete.address().port(),
+                addresses: vec![incomplete.address().ip()],
+                txt: txt
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            }))
+            .unwrap();
+    }
+    gateway.advertise("maxwell:8000", ID_B, complete.address(), &[]);
+    gateway.wait_for_models(&["model-a", "model-c"]).await;
+    assert_eq!(
+        gateway.upstreams(),
+        [
+            ("configured".to_string(), None),
+            (
+                "maxwell:8000".to_string(),
+                Some(LOAD_BALANCE_GROUP.to_string())
+            ),
+        ]
+    );
+    // No probe and no request goes to a server whose advertisement is ignored.
+    let requests = incomplete.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.path().starts_with("/v1")),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_servers_that_advertise_the_same_id_are_both_served() {
+    let configured = upstream("model-a").await;
+    let first = upstream("model-b").await;
+    let second = upstream("model-c").await;
+    let gateway = Gateway::start(&format!(
+        "discovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+        configured.uri()
+    ))
+    .await;
+    gateway.advertise("faraday:8317", "8F3B", first.address(), &[]);
+    gateway.advertise("maxwell:8317", "8F3B", second.address(), &[]);
+    gateway
+        .wait_for_models(&["model-a", "model-b", "model-c"])
+        .await;
+    for (model, server) in [("model-b", &first), ("model-c", &second)] {
+        let response = gateway.chat(model).await;
+        assert!(response.status().is_success());
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], model);
+        assert_eq!(
+            chat_requests(&server.received_requests().await.unwrap()).len(),
+            1
+        );
+    }
+
+    // Withdrawing one leaves the other in service.
+    gateway.withdraw("faraday:8317");
+    gateway.wait_for_models(&["model-a", "model-c"]).await;
+}
+
+#[tokio::test]
 async fn strict_routing_applies_to_discovered_servers() {
     let configured = upstream("model-a").await;
     let discovered = upstream("model-b").await;
     let gateway = Gateway::start(&format!(
-        "strict_routing: true\ndiscovery:\n  flare: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+        "strict_routing: true\ndiscovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
         configured.uri()
     ))
     .await;
@@ -407,9 +538,9 @@ async fn a_file_change_keeps_discovered_servers_and_the_file_setting_starts_and_
     let first = upstream("model-a").await;
     let second = upstream("model-c").await;
     let discovered = upstream("model-b").await;
-    let config = |server: &MockServer, flare: bool| {
+    let config = |server: &MockServer, enabled: bool| {
         format!(
-            "discovery:\n  flare: {flare}\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
+            "discovery:\n  enabled: {enabled}\nupstreams:\n  - name: configured\n    upstream_base_url: {}/v1\n",
             server.uri()
         )
     };
@@ -486,7 +617,7 @@ async fn an_in_flight_stream_completes_on_the_generation_a_discovery_change_repl
     }));
     let discovered = upstream("model-b").await;
     let gateway = Gateway::start(&format!(
-        "discovery:\n  flare: true\nupstreams:\n  - name: configured\n    upstream_base_url: {streaming_url}/v1\n"
+        "discovery:\n  enabled: true\nupstreams:\n  - name: configured\n    upstream_base_url: {streaming_url}/v1\n"
     ))
     .await;
 

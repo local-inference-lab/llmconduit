@@ -600,8 +600,9 @@ pub struct Config {
 /// Settings of zero-configuration upstream discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveryConfig {
-    /// Browse mDNS for Flare servers and serve each one found as an upstream.
-    pub flare: bool,
+    /// Browse mDNS for advertised model servers and serve each one found as an
+    /// upstream.
+    pub enabled: bool,
     /// Bearer key sent to discovered servers that advertise that they require
     /// one. Without it such servers are not used.
     pub api_key: Option<String>,
@@ -632,7 +633,7 @@ impl DiscoveryConfig {
             })
             .transpose()?;
         Ok(Self {
-            flare: persisted.flare,
+            enabled: persisted.enabled,
             api_key: trim_nonempty(persisted.api_key.as_deref()),
             allow,
             discovered: BTreeSet::new(),
@@ -644,9 +645,9 @@ impl DiscoveryConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedDiscovery {
-    /// Browse mDNS for Flare servers (`_flare._tcp.local.`).
+    /// Browse mDNS for advertised model servers (`_ai-gateway._tcp.local.`).
     #[serde(default)]
-    pub flare: bool,
+    pub enabled: bool,
     /// Bearer key for discovered servers that require one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -4301,20 +4302,20 @@ model_profiles:
             Config::from_persisted(&default).unwrap().discovery,
             DiscoveryConfig::default()
         );
-        assert!(!DiscoveryConfig::default().flare);
+        assert!(!DiscoveryConfig::default().enabled);
         assert!(
             !serde_yaml::to_string(&default)
                 .unwrap()
                 .contains("discovery")
         );
 
-        let yaml = "discovery:\n  flare: true\n  api_key: ' discovery-key '\n  allow:\n    - 192.168.1.0/24\n    - fd00::/8\n";
+        let yaml = "discovery:\n  enabled: true\n  api_key: ' discovery-key '\n  allow:\n    - 192.168.1.0/24\n    - fd00::/8\n";
         let persisted = parse_persisted_config(Path::new("config.yaml"), yaml).unwrap();
         let discovery = Config::from_persisted(&persisted).unwrap().discovery;
         assert_eq!(
             discovery,
             DiscoveryConfig {
-                flare: true,
+                enabled: true,
                 api_key: Some("discovery-key".to_string()),
                 allow: Some(vec![
                     "192.168.1.0/24".parse().unwrap(),
@@ -4329,10 +4330,10 @@ model_profiles:
             persisted
         );
 
-        let toml = "[discovery]\nflare = true\nallow = []\n";
+        let toml = "[discovery]\nenabled = true\nallow = []\n";
         let persisted = parse_persisted_config(Path::new("config.toml"), toml).unwrap();
         let discovery = Config::from_persisted(&persisted).unwrap().discovery;
-        assert!(discovery.flare);
+        assert!(discovery.enabled);
         assert_eq!(discovery.api_key, None);
         assert_eq!(discovery.allow, Some(Vec::new()));
     }
@@ -4350,7 +4351,7 @@ model_profiles:
             ),
         ] {
             let persisted: PersistedConfig =
-                serde_json::from_value(json!({"discovery": {"flare": true, "allow": allow}}))
+                serde_json::from_value(json!({"discovery": {"enabled": true, "allow": allow}}))
                     .unwrap();
             assert_eq!(Config::from_persisted(&persisted).unwrap_err(), expected);
         }
@@ -4392,7 +4393,7 @@ model_profiles:
                 "model_routes.claude-*: ",
             ),
             (
-                "discovery:\n  flare: true\n  interval: 3\n",
+                "discovery:\n  enabled: true\n  interval: 3\n",
                 "interval",
                 "discovery: ",
             ),
@@ -4431,7 +4432,7 @@ model_profiles:
                 "base_url",
                 3,
             ),
-            ("[discovery]\nflare = true\ninterval = 3\n", "interval", 3),
+            ("[discovery]\nenabled = true\ninterval = 3\n", "interval", 3),
         ] {
             let error = parse_error("config.toml", toml);
             assert!(

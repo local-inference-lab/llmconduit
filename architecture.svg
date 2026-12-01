@@ -157,7 +157,7 @@
 
     <rect x="528" y="646" width="436" height="50" rx="5" fill="#ffffff" stroke="#ea580c"/>
     <text x="746" y="666" font-weight="600">Discovery</text>
-    <text x="746" y="685" fill="#334155">mDNS _flare._tcp.local. → one upstream per Flare server</text>
+    <text x="746" y="685" fill="#334155">mDNS _ai-gateway._tcp.local. → one upstream per advertised server</text>
   </g>
 
   <!-- Model servers. -->
