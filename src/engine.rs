@@ -35,8 +35,7 @@ use crate::models::responses::ResponsesRequest;
 use crate::models::responses::WebSearchAction;
 use crate::monitor::MonitorEventKind;
 use crate::monitor::MonitorHub;
-use crate::monitor::PAYLOAD_PREVIEW_CHAR_LIMIT;
-use crate::monitor::preview_json_limited_with_images;
+use crate::monitor::preview_json;
 use crate::raw::RawOutput;
 use crate::search::SearchClient;
 use crate::search::SearchOutcome;
@@ -686,7 +685,7 @@ impl Gateway {
 
     pub fn subscribe_monitor(
         &self,
-    ) -> tokio::sync::broadcast::Receiver<crate::monitor::DebugUpdate> {
+    ) -> tokio::sync::broadcast::Receiver<crate::monitor::DebugFrame> {
         self.monitor.subscribe()
     }
 
@@ -1002,253 +1001,10 @@ impl Gateway {
         // response: the bare leaf or the failover layer records the name.
         let serving_provider = Arc::new(crate::upstream::ServingProvider::default());
         self.monitor.emit_with(response_id.as_str(), || {
-            MonitorEventKind::RequestStarted {
-                model: request.model.clone(),
-                input_items: request.input.len(),
-                tool_count: request.tools.len(),
-                turn_count: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::Message {
-                                role,
-                                ..
-                            } if role == "user"
-                        )
-                    })
-                    .count(),
-                user_messages: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::Message {
-                                role,
-                                ..
-                            } if role == "user"
-                        )
-                    })
-                    .count(),
-                assistant_messages: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::Message {
-                                role,
-                                ..
-                            } if role == "assistant"
-                        )
-                    })
-                    .count(),
-                system_messages: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::Message {
-                                role,
-                                ..
-                            } if role == "system"
-                        )
-                    })
-                    .count(),
-                developer_messages: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::Message {
-                                role,
-                                ..
-                            } if role == "developer"
-                        )
-                    })
-                    .count(),
-                reasoning_items: request
-                    .input
-                    .iter()
-                    .filter(|item| matches!(item, ResponseItem::Reasoning { .. }))
-                    .count(),
-                function_calls: request
-                    .input
-                    .iter()
-                    .filter(|item| matches!(item, ResponseItem::FunctionCall { .. }))
-                    .count(),
-                function_outputs: request
-                    .input
-                    .iter()
-                    .filter(|item| matches!(item, ResponseItem::FunctionCallOutput { .. }))
-                    .count(),
-                tool_items: request
-                    .input
-                    .iter()
-                    .filter(|item| {
-                        matches!(
-                            item,
-                            ResponseItem::FunctionCall { .. }
-                                | ResponseItem::FunctionCallOutput { .. }
-                                | ResponseItem::CustomToolCall { .. }
-                                | ResponseItem::CustomToolCallOutput { .. }
-                                | ResponseItem::ToolSearchCall { .. }
-                                | ResponseItem::ToolSearchOutput { .. }
-                                | ResponseItem::LocalShellCall { .. }
-                                | ResponseItem::WebSearchCall { .. }
-                                | ResponseItem::ImageGenerationCall { .. }
-                        )
-                    })
-                    .count(),
-                input_chars: request
-                    .input
-                    .iter()
-                    .map(|item| match item {
-                        ResponseItem::Message { content, .. } => content
-                            .iter()
-                            .map(|content| match content {
-                                crate::models::responses::ContentItem::InputText { text }
-                                | crate::models::responses::ContentItem::OutputText { text } => {
-                                    text.chars().count()
-                                }
-                                crate::models::responses::ContentItem::InputImage {
-                                    image_url,
-                                    file_id,
-                                    detail,
-                                } => image_url
-                                    .iter()
-                                    .chain(file_id.iter())
-                                    .chain(detail.iter())
-                                    .map(|value| value.chars().count())
-                                    .sum(),
-                                crate::models::responses::ContentItem::InputFile {
-                                    file_id,
-                                    file_url,
-                                    filename,
-                                    file_data,
-                                } => file_id
-                                    .iter()
-                                    .chain(file_url.iter())
-                                    .chain(filename.iter())
-                                    .chain(file_data.iter())
-                                    .map(|value| value.chars().count())
-                                    .sum(),
-                                crate::models::responses::ContentItem::Other(value) => {
-                                    value.to_string().chars().count()
-                                }
-                            })
-                            .sum::<usize>(),
-                        ResponseItem::Reasoning { content, .. } => content
-                            .as_ref()
-                            .map(|items| {
-                                items.iter()
-                                    .map(|item| match item {
-                                        crate::models::responses::ReasoningContentItem::ReasoningText {
-                                            text,
-                                        }
-                                        | crate::models::responses::ReasoningContentItem::Text {
-                                            text,
-                                        } => text.chars().count(),
-                                    })
-                                    .sum()
-                            })
-                            .unwrap_or(0),
-                        ResponseItem::FunctionCall {
-                            name, arguments, ..
-                        } => name.chars().count() + arguments.chars().count(),
-                        ResponseItem::FunctionCallOutput { call_id, output } => {
-                            call_id.chars().count() + output.to_string().chars().count()
-                        }
-                        ResponseItem::CustomToolCall { name, input, .. } => {
-                            name.chars().count() + input.chars().count()
-                        }
-                        ResponseItem::CustomToolCallOutput {
-                            call_id,
-                            name,
-                            output,
-                        } => {
-                            call_id.chars().count()
-                                + name.as_ref().map(|name| name.chars().count()).unwrap_or(0)
-                                + output.to_string().chars().count()
-                        }
-                        ResponseItem::ToolSearchCall { arguments, .. } => {
-                            arguments.to_string().chars().count()
-                        }
-                        ResponseItem::ToolSearchOutput { tools, .. } => tools
-                            .iter()
-                            .map(|tool| tool.to_string().chars().count())
-                            .sum(),
-                        ResponseItem::LocalShellCall { action, .. } => match action {
-                            crate::models::responses::LocalShellAction::Exec(exec) => exec
-                                .command
-                                .iter()
-                                .map(|part| part.chars().count())
-                                .sum(),
-                        },
-                        ResponseItem::WebSearchCall { action, .. } => action
-                            .as_ref()
-                            .map(|action| match action {
-                                crate::models::responses::WebSearchAction::Search {
-                                    query,
-                                    queries,
-                                } => {
-                                    query.as_ref().map(|q| q.chars().count()).unwrap_or(0)
-                                        + queries
-                                            .as_ref()
-                                            .map(|queries| {
-                                                queries
-                                                    .iter()
-                                                    .map(|query| query.chars().count())
-                                                    .sum()
-                                            })
-                                            .unwrap_or(0)
-                                }
-                                crate::models::responses::WebSearchAction::OpenPage {
-                                    url,
-                                } => url.as_ref().map(|url| url.chars().count()).unwrap_or(0),
-                                crate::models::responses::WebSearchAction::FindInPage {
-                                    url,
-                                    pattern,
-                                } => {
-                                    url.as_ref().map(|url| url.chars().count()).unwrap_or(0)
-                                        + pattern
-                                            .as_ref()
-                                            .map(|pattern| pattern.chars().count())
-                                            .unwrap_or(0)
-                                }
-                                crate::models::responses::WebSearchAction::Other => 0,
-                            })
-                            .unwrap_or(0),
-                        ResponseItem::ImageGenerationCall {
-                            revised_prompt,
-                            result,
-                            ..
-                        } => {
-                            revised_prompt
-                                .as_ref()
-                                .map(|text| text.chars().count())
-                                .unwrap_or(0)
-                                + result.chars().count()
-                        }
-                    })
-                    .sum(),
-                instructions_chars: request.instructions.chars().count(),
-            }
+            crate::monitor::request_started_event(&request)
         });
         self.monitor.emit_with(response_id.as_str(), || {
-            let request_preview =
-                preview_json_limited_with_images(&request, PAYLOAD_PREVIEW_CHAR_LIMIT);
-            MonitorEventKind::RequestPayload {
-                payload_preview: request_preview.text,
-                payload_truncated: request_preview.truncated,
-                payload_original_chars: request_preview.original_chars,
-                payload_entry_count: request.input.len(),
-                images: request_preview.images,
-            }
+            crate::monitor::request_payload_event(&request)
         });
         // `trailing_tool_output_items` reverse-walks the request tail and
         // allocates a `Vec`, so gate the whole loop on `is_enabled()` to keep the
@@ -1857,16 +1613,7 @@ impl Gateway {
             terminal_reason: Some(terminal_reason),
         };
         self.monitor.emit_with(response_id.as_str(), || {
-            let final_preview =
-                preview_json_limited_with_images(&resource, PAYLOAD_PREVIEW_CHAR_LIMIT);
-            MonitorEventKind::FinalResponse {
-                status: resource.status.clone(),
-                payload_preview: final_preview.text,
-                payload_truncated: final_preview.truncated,
-                payload_original_chars: final_preview.original_chars,
-                payload_entry_count: resource.output.len(),
-                images: final_preview.images,
-            }
+            crate::monitor::final_response_event(&resource)
         });
         if is_incomplete {
             self.send_event(&tx, incomplete_event(resource)).await?;
@@ -2481,24 +2228,6 @@ pub(crate) fn relax_tool_choice_after_stripping_tool(
     }
 }
 
-fn preview_json<T>(value: &T) -> String
-where
-    T: Serialize,
-{
-    preview_json_limited(value, ITEM_PREVIEW_CHAR_LIMIT)
-}
-
-/// Character budget for per-item previews (response items on the events
-/// timeline). Oversized string leaves are elided without cutting JSON syntax.
-const ITEM_PREVIEW_CHAR_LIMIT: usize = 64 * 1024;
-
-fn preview_json_limited<T>(value: &T, limit: usize) -> String
-where
-    T: Serialize,
-{
-    preview_json_limited_with_images(value, limit).text
-}
-
 fn summarize_response_item(item: &ResponseItem) -> String {
     match item {
         ResponseItem::Message { role, content, .. } => {
@@ -2627,12 +2356,9 @@ fn preview_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_json;
-    use super::preview_json_limited_with_images;
     use super::preview_text;
     use super::trailing_tool_output_items;
     use crate::models::responses::ResponseItem;
-    use crate::monitor::extract_data_image;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -2643,180 +2369,6 @@ mod tests {
 
         let text = format!("{}éβ", "a".repeat(1023));
         assert_eq!(preview_text(&text), format!("{}é...", "a".repeat(1023)));
-    }
-
-    #[test]
-    fn payload_preview_keeps_long_message_text_fully() {
-        // The debug UI shows message text IN FULL when a turn is expanded, so
-        // a realistic long message must survive the payload preview un-elided
-        // and un-truncated.
-        let value = json!({
-            "model": "m",
-            "messages": [{ "role": "user", "content": "y".repeat(200_000) }]
-        });
-        let preview = super::preview_json_limited(&value, super::PAYLOAD_PREVIEW_CHAR_LIMIT);
-        assert!(!preview.contains("… [+"), "no elision marker");
-        assert!(!preview.contains("[truncated]"));
-        assert!(preview.contains(&"y".repeat(200_000)), "full text present");
-    }
-
-    #[test]
-    fn preview_json_elides_oversized_string_leaves_instead_of_truncating() {
-        // A string LEAF that alone blows the whole budget is elided in place
-        // (with a char count marker) so the preview stays VALID JSON — the
-        // debug UI parses previews back into conversation turns, and a
-        // mid-string cut used to drop every turn after it.
-        let oversized = super::ITEM_PREVIEW_CHAR_LIMIT + 4_000;
-        let value = json!({ "text": format!("{}éβ", "a".repeat(oversized)) });
-        let preview = preview_json(&value);
-        assert!(!preview.contains("[truncated]"));
-        let parsed: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
-        let text = parsed["text"].as_str().expect("string leaf");
-        assert!(text.contains("… [+"), "elision marker present");
-        assert!(text.chars().count() < oversized);
-        assert!(preview.is_char_boundary(preview.len()));
-    }
-
-    #[test]
-    fn preview_json_elision_keeps_every_conversation_turn() {
-        // A many-turn conversation where ONE giant message used to evict all
-        // later turns via the whole-preview cut: after leaf elision every turn
-        // survives and the preview parses.
-        let giant = "x".repeat(super::ITEM_PREVIEW_CHAR_LIMIT + 10_000);
-        let mut messages = vec![json!({ "role": "user", "content": giant })];
-        for index in 0..20 {
-            messages.push(json!({ "role": "assistant", "content": format!("turn {index}") }));
-        }
-        let value = json!({ "model": "m", "messages": messages });
-        let preview = preview_json(&value);
-        let parsed: serde_json::Value = serde_json::from_str(&preview).expect("valid JSON");
-        let parsed_messages = parsed["messages"].as_array().expect("messages array");
-        assert_eq!(parsed_messages.len(), 21, "every turn retained");
-        assert!(preview.contains("turn 19"), "last turn visible");
-    }
-
-    #[test]
-    fn preview_json_under_budget_is_not_elided() {
-        // Elision only kicks in when the FULL render exceeds the limit; small
-        // payloads keep full fidelity even with individually long-ish strings.
-        let long_but_fits = "b".repeat(2_000);
-        let value = json!({ "text": long_but_fits });
-        let preview = preview_json(&value);
-        assert!(!preview.contains("… [+"));
-        assert!(preview.contains(&"b".repeat(2_000)));
-    }
-
-    #[test]
-    fn preview_json_progressively_elides_many_leaves_without_losing_entries() {
-        // Many individually modest leaves can exceed the aggregate budget. The
-        // preview must remain valid JSON and retain every array entry instead of
-        // manufacturing a parseable prefix that loses the suffix.
-        let per_leaf = 99;
-        let count = super::ITEM_PREVIEW_CHAR_LIMIT / per_leaf + 100;
-        let items: Vec<_> = (0..count)
-            .map(|_| json!(format!("{}é", "a".repeat(per_leaf))))
-            .collect();
-        let value = json!(items);
-        let preview =
-            super::preview_json_limited_with_images(&value, super::ITEM_PREVIEW_CHAR_LIMIT);
-        assert!(preview.truncated);
-        assert!(preview.original_chars > super::ITEM_PREVIEW_CHAR_LIMIT);
-        let parsed: serde_json::Value = serde_json::from_str(&preview.text).expect("valid JSON");
-        assert_eq!(parsed.as_array().expect("array").len(), count);
-        assert!(preview.text.contains("… [+"));
-    }
-
-    #[test]
-    fn preview_json_redacts_data_image_urls_and_collects_images() {
-        let data_url = "data:image/jpeg;base64,/9j/AA==";
-        let value = json!({
-            "type": "input_image",
-            "image_url": data_url,
-            "text": "keep me visible"
-        });
-
-        let preview = preview_json_limited_with_images(&value, 4_000);
-
-        // Non-image text survives; the data URL (incl. payload) is fully redacted
-        // via the shared redactor and the raw bytes never appear in the preview.
-        assert!(preview.text.contains("keep me visible"));
-        assert!(preview.text.contains("<redacted uri>"));
-        assert!(!preview.text.contains("/9j/AA=="));
-        // An image metadata card is still surfaced for the UI, but with NO raw
-        // `src` (round-4 #4): only mime/size/path descriptors.
-        assert_eq!(preview.images.len(), 1);
-        assert_eq!(preview.images[0].mime_type, "image/jpeg");
-        assert_eq!(preview.images[0].path, "$.image_url");
-    }
-
-    #[test]
-    fn preview_json_redacts_remote_and_uppercase_image_urls() {
-        // Round-4 #4: the monitor preview must also redact remote/signed image
-        // URLs and uppercase DATA: that the previous bespoke redactor missed.
-        let value = json!({
-            "image_url": "https://signed.example.com/i.png?sig=PREVIEWSECRET",
-            "other": "DATA:IMAGE/PNG;BASE64,UPPERLEAK",
-            "keep": "ordinary text"
-        });
-        let preview = preview_json_limited_with_images(&value, 4_000);
-        assert!(
-            !preview.text.contains("PREVIEWSECRET"),
-            "signed-url token redacted"
-        );
-        assert!(
-            !preview.text.contains("signed.example.com"),
-            "remote host redacted"
-        );
-        assert!(
-            !preview.text.contains("UPPERLEAK"),
-            "uppercase data: redacted"
-        );
-        assert!(preview.text.contains("ordinary text"));
-    }
-
-    #[test]
-    fn preview_handles_multibyte_strings_straddling_data_image_prefix() {
-        // Round-5: `extract_data_image` walks UNTRUSTED request/response JSON. A
-        // non-ASCII string whose byte at the `data:image/` prefix boundary
-        // (index 11) is mid-codepoint must NOT panic (the old byte slice did).
-        // `"data:imageé..."`: `data:image` is 10 bytes, `é` is 2 bytes, so byte
-        // 11 is the SECOND byte of `é` — not a char boundary.
-        let straddling = "data:imageé;base64,SHOULDNOTMATCH";
-        assert!(
-            !straddling.is_char_boundary(11),
-            "test premise: byte 11 mid-char"
-        );
-        // Direct call: must return None (prefix is `data:imageé`, not
-        // `data:image/`) without panicking.
-        assert!(extract_data_image(straddling, "$", 1).is_none());
-
-        // A short multibyte string (< 11 bytes) must also not panic.
-        assert!(extract_data_image("dáta", "$", 1).is_none());
-
-        // Through the full preview path (redaction + card collection) with a
-        // multibyte value at an image-bearing key: must not panic.
-        let value = json!({
-            "image_url": straddling,
-            "note": "café ☕ data:imagé/png oops",
-            "keep": "ünïcödé text"
-        });
-        let preview = preview_json_limited_with_images(&value, 4_000);
-        assert!(preview.text.contains("ünïcödé text"));
-        // No valid data:image/ match here, so no card; the point is no panic.
-        assert!(preview.images.is_empty());
-
-        // A VALID data:image/ URL with multibyte content after the comma is
-        // matched, redacted in the text, carded, and never panics.
-        let value2 = json!({
-            "image_url": "data:image/png;base64,QUJDé/+=",
-            "tag": "déjà vu"
-        });
-        let preview2 = preview_json_limited_with_images(&value2, 4_000);
-        assert_eq!(preview2.images.len(), 1);
-        assert_eq!(preview2.images[0].mime_type, "image/png");
-        assert!(preview2.text.contains("<redacted uri>"));
-        assert!(preview2.text.contains("déjà vu"));
-        assert!(!preview2.text.contains("QUJD"));
     }
 
     #[test]

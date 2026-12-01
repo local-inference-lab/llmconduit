@@ -656,6 +656,20 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       overflow-wrap: anywhere;
     }
+    .accordion > .image-list { margin: 0 12px 12px; }
+    /* An image shown in place inside a message's text. */
+    .inline-image {
+      display: block;
+      max-width: 100%;
+      max-height: 360px;
+      object-fit: contain;
+      margin: 6px 0;
+      background: #08090a;
+      border: 1px solid var(--line);
+      border-radius: 5px;
+    }
+    .image-missing { color: var(--muted); font-style: italic; }
+    .image-link { color: inherit; text-decoration: underline; }
 
     .event { border-bottom: 1px solid var(--line); padding: 10px 0; }
     .event summary { cursor: pointer; color: var(--text); list-style: none; }

@@ -1,11 +1,11 @@
-//! Image-URI redaction primitives shared across every logging/echoing surface.
+//! Image-URI redaction primitives shared across every logging surface.
 //!
 //! The inbound request trace (`http::redact_payload_secrets`), the upstream
-//! JSONL request log, and the debug monitor + `/debug/ws` broadcast all route
-//! through the SAME redactor so a `data:` image payload or a signed image URL
-//! cannot leak to any sink (AGENTS.md redact rule). Keeping the URI semantics in
-//! one module means there is exactly one definition of "what is a sensitive URI
-//! run" to audit.
+//! JSONL request log and upstream error text all route through the SAME
+//! redactor so a `data:` image payload or a signed image URL cannot leak to a
+//! log (AGENTS.md redact rule). Keeping the URI semantics in one module means
+//! there is exactly one definition of "what is a sensitive URI run" to audit.
+//! The debug UI (`/debug`) is not a log: it shows payloads as sent.
 
 /// URI prefixes that could carry raw image data or a signed image URL, in BOTH
 /// raw and JSON-escaped (`\/`) forms (G4 round-3 #4). Matched case-insensitively
@@ -33,10 +33,10 @@ fn is_uri_run_delimiter(c: char, is_data: bool) -> bool {
 /// THE single image-redaction primitive (G4 round-4 consolidation). Replaces
 /// every `data:` and `http(s)` URI run — case-insensitive, raw AND JSON-escaped
 /// (`\/`) form, including signed-URL query tokens — with `<redacted uri>`. This
-/// is the one place the URI semantics live; ALL logging/echoing surfaces route
-/// through it (inbound trace, upstream JSONL, debug monitor + `/debug/ws`), so
-/// request image bytes / signed URLs cannot leak to any sink (AGENTS.md redact
-/// rule). Does NOT truncate.
+/// is the one place the URI semantics live; ALL logging surfaces route through
+/// it (inbound trace, upstream JSONL, upstream error text), so request image
+/// bytes / signed URLs cannot leak to a log (AGENTS.md redact rule). Does NOT
+/// truncate.
 pub fn redact_image_uris(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());

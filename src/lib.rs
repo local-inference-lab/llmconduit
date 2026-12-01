@@ -114,7 +114,7 @@ pub(crate) fn build_app_generation(
     let monitor = if let Some(previous) = previous {
         previous.monitor_hub()
     } else if options.with_debug_ui {
-        MonitorHub::new(512)
+        MonitorHub::new(crate::monitor::RETAINED_REQUEST_LIMIT)
     } else {
         MonitorHub::disabled()
     };

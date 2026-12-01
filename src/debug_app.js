@@ -6,16 +6,14 @@
   const TILE_LINGER_MS = 30_000; // must match CSS opacity transition on request-tile
   const CLIENT_PAYLOAD_PREVIEW_CHAR_LIMIT = 24 * 1024 * 1024;
   const CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT = 128 * 1024 * 1024;
-  const CLIENT_SEGMENT_TEXT_CHAR_LIMIT = 128 * 1024;
+  const CLIENT_SEGMENT_TEXT_CHAR_LIMIT = 256 * 1024;
   const TILE_REQUEST_TEXT_CHAR_LIMIT = 64 * 1024;
   const TILE_TOTAL_TEXT_CHAR_LIMIT = 256 * 1024;
-
-  const escapeHtml = (value) => String(value ?? "")
-          .replaceAll("&", "&amp;")
-          .replaceAll("<", "&lt;")
-          .replaceAll(">", "&gt;")
-          .replaceAll('"', "&quot;")
-          .replaceAll("'", "&#039;");
+  // A payload refers to an image the server extracted from it as this prefix
+  // followed by the image's SHA-256; /debug/images/<sha256> serves the bytes.
+  const IMAGE_REFERENCE_PREFIX = "llmconduit-image:";
+  const RECONNECT_BASE_MS = 500;
+  const RECONNECT_MAX_MS = 15_000;
 
   const shortId = (id) => (id && id.length > 22) ? `${id.slice(0, 22)}...` : (id ?? "");
 
@@ -47,171 +45,82 @@
     return String(n);
   };
 
-  // Segments index where the current round's live stream begins. Protocol v2
-  // carries the exact payload event sequence on each segment; timestamps remain
-  // only as a protocol-v1 fallback.
+  // Capped exponential backoff between WebSocket connection attempts.
+  const reconnectDelayMs = (attempt) => Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
+
+  const isPayloadEvent = (event) => event.kind === "upstream_request" || event.kind === "request_payload";
+
+  // Segments index where the current round's live stream begins: the first
+  // segment that follows the newest payload event. Each segment carries the
+  // sequence of the payload event it follows.
   function computeLiveSegmentsFrom(request) {
     let lastPayloadSequence = 0;
-    let lastPayloadTs = 0;
-    for (const event of request.events || []) {
-      if (!event) continue;
-      if (event.kind !== "upstream_request" && event.kind !== "request_payload") continue;
+    for (const event of request.events) {
+      if (!isPayloadEvent(event)) continue;
       const sequence = Number(event.sequence || 0);
       if (sequence > lastPayloadSequence) lastPayloadSequence = sequence;
-      const ts = Number(event.timestamp_ms || 0);
-      if (ts > lastPayloadTs) lastPayloadTs = ts;
     }
-    const segments = request.segments || [];
-    if (lastPayloadSequence) {
-      for (let i = 0; i < segments.length; i++) {
-        if (Number(segments[i].payload_sequence || 0) >= lastPayloadSequence) return i;
-      }
-      return segments.length;
-    }
-    if (!lastPayloadTs) return 0;
+    if (!lastPayloadSequence) return 0;
+    const segments = request.segments;
     for (let i = 0; i < segments.length; i++) {
-      if (Number(segments[i].timestamp_ms || 0) >= lastPayloadTs) return i;
+      if (Number(segments[i].payload_sequence || 0) >= lastPayloadSequence) return i;
     }
     return segments.length;
   }
 
   // ------------------------------------------------------------------------
-  // Tolerant payload parsing. Server previews elide long string leaves but can
-  // still be hard-truncated (`...\n[truncated]` suffix). A strict JSON.parse
-  // fails on those, which used to silently drop the ENTIRE conversation from
-  // the Messages tab. The repair pass closes an unterminated string, drops a
-  // dangling partial token, and closes open brackets, then parses again.
+  // Images. The server replaces each base64 image in a payload with a
+  // reference string and serves the bytes itself; a remote image URL stays in
+  // the payload as text and is shown as a link, never fetched by the page.
   // ------------------------------------------------------------------------
 
-  const TRUNCATION_MARKER = "...\n[truncated]";
-
-  function parseJsonTolerant(raw) {
-    if (!raw) return { value: null, truncated: false };
-    try { return { value: JSON.parse(raw), truncated: false }; } catch (_) { /* repair below */ }
-    let text = raw;
-    if (text.endsWith(TRUNCATION_MARKER)) text = text.slice(0, -TRUNCATION_MARKER.length);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const repaired = repairTruncatedJson(text);
-      if (repaired !== null) {
-        try { return { value: JSON.parse(repaired), truncated: true }; } catch (_) { /* chop */ }
-      }
-      // The cut landed somewhere the repair pass couldn't classify: chop back
-      // to before the last comma and retry. Previews are pretty-printed, so
-      // commas at value boundaries dominate.
-      const cut = text.lastIndexOf(",");
-      if (cut <= 0) break;
-      text = text.slice(0, cut);
-    }
-    return { value: null, truncated: true };
+  // The SHA-256 a reference string names, or null for any other value.
+  function imageReferenceHash(value) {
+    if (typeof value !== "string" || !value.startsWith(IMAGE_REFERENCE_PREFIX)) return null;
+    const hash = value.slice(IMAGE_REFERENCE_PREFIX.length);
+    return /^[0-9a-f]{64}$/.test(hash) ? hash : null;
   }
 
-  function repairTruncatedJson(text) {
-    // One scan tracking string/escape state and the open-bracket stack.
-    const stack = [];
-    let inString = false;
-    let escape = false;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (inString) {
-        if (escape) { escape = false; continue; }
-        if (ch === "\\") { escape = true; continue; }
-        if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') inString = true;
-      else if (ch === "{" || ch === "[") stack.push(ch);
-      else if (ch === "}" || ch === "]") stack.pop();
+  const imageUrl = (hash) => `/debug/images/${hash}`;
+
+  // Where an image content block points, across the three protocols' shapes:
+  // { image: <sha256> } for an extracted image, { link: <url> } for a remote
+  // http(s) URL, or null when the block names neither.
+  function imageBlockMedia(block) {
+    const candidates = [
+      block.image_url && typeof block.image_url === "object" ? block.image_url.url : block.image_url,
+      block.source && typeof block.source === "object" ? (block.source.data ?? block.source.url) : undefined,
+      block.url,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const hash = imageReferenceHash(candidate);
+      if (hash) return { image: hash };
+      if (/^https?:\/\//i.test(candidate)) return { link: candidate };
     }
-    if (!stack.length && !inString) return null; // complete JSON; not a truncation problem
-    let out = text;
-    if (inString) {
-      if (escape) out = out.slice(0, -1); // dangling backslash
-      out = out.replace(/\\u[0-9a-fA-F]{0,3}$/, ""); // partial \uXXXX escape
-      out += '"';
-    }
-    // Normalize the tail to a clean value boundary.
-    for (let guard = 0; guard < 16; guard++) {
-      const trimmed = out.replace(/\s+$/, "");
-      if (trimmed.endsWith(",")) { out = trimmed.slice(0, -1); continue; }
-      if (trimmed.endsWith(":")) { out = trimmed + " null"; break; }
-      if (trimmed.endsWith('"')) {
-        // A complete string at the tail. In KEY position (preceded by `{` or
-        // `,`) it needs a value for the closed object to parse.
-        const start = findTailStringStart(trimmed);
-        if (start > 0) {
-          const before = trimmed.slice(0, start).replace(/\s+$/, "");
-          if (before.endsWith("{") || before.endsWith(",")) { out = trimmed + ": null"; break; }
-        }
-        out = trimmed;
-        break;
-      }
-      // A partial bare token (`tru`, `nul`, `-12.`, `1e`): drop it, re-check.
-      const token = trimmed.match(/[A-Za-z0-9+\-.eE]+$/);
-      if (token
-              && !/^(true|false|null)$/.test(token[0])
-              && !/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(token[0])) {
-        out = trimmed.slice(0, trimmed.length - token[0].length);
-        continue;
-      }
-      out = trimmed;
-      break;
-    }
-    for (let i = stack.length - 1; i >= 0; i--) out += stack[i] === "{" ? "}" : "]";
-    return out;
+    return null;
   }
 
-  // Index of the opening quote of the string literal that ENDS `text` (which
-  // must end with `"`), or -1. Walks back skipping escaped quotes.
-  function findTailStringStart(text) {
-    for (let i = text.length - 2; i >= 0; i--) {
-      if (text[i] !== '"') continue;
-      let backslashes = 0;
-      for (let j = i - 1; j >= 0 && text[j] === "\\"; j--) backslashes++;
-      if (backslashes % 2 === 0) return i;
+  // Every image reference inside a JSON value, in document order, each once.
+  function collectImageHashes(value, hashes = []) {
+    if (typeof value === "string") {
+      const hash = imageReferenceHash(value);
+      if (hash && !hashes.includes(hash)) hashes.push(hash);
+    } else if (Array.isArray(value)) {
+      for (const item of value) collectImageHashes(item, hashes);
+    } else if (value && typeof value === "object") {
+      for (const item of Object.values(value)) collectImageHashes(item, hashes);
     }
-    return -1;
+    return hashes;
   }
 
   // ------------------------------------------------------------------------
-  // Conversation extraction: turns a request/upstream payload preview into a
+  // Conversation extraction: turns a parsed request/upstream payload into a
   // uniform list of turn items (message / tool_call / tool_result), covering
   // OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses shapes —
   // including reasoning carried as Responses `type:"reasoning"` input items,
   // chat-shape assistant `reasoning_content`, and Anthropic `thinking` blocks.
   // ------------------------------------------------------------------------
-
-  function payloadEventCandidates(request) {
-    const events = request.events || [];
-    const upstream = [];
-    const client = [];
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i];
-      if (!event) continue;
-      if (event.kind === "upstream_request") upstream.push(event);
-      else if (event.kind === "request_payload") client.push(event);
-    }
-    // Include explicit body-omission records: they cannot be parsed, but they
-    // must invalidate the cache and prevent an older body from masquerading as
-    // the newest complete transcript. Upstream payloads still rank first
-    // because they carry the full lowered multi-round history.
-    return [...upstream, ...client];
-  }
-
-  function parseConversationEvent(event) {
-    if (!event) return null;
-    const { value, truncated } = parseJsonTolerant(event.payload_preview);
-    if (!value || typeof value !== "object") return null;
-    const convo = conversationFromPayload(value);
-    if (!convo) return null;
-    const expectedEntries = Number(event.payload_entry_count);
-    const hasExpectedEntries = Number.isFinite(expectedEntries) && expectedEntries >= 0;
-    const entryCountMatches = !hasExpectedEntries || convo.sourceEntryCount === expectedEntries;
-    convo.structurallyComplete = !truncated && entryCountMatches;
-    convo.truncated = truncated || Boolean(event.payload_truncated);
-    convo.expectedEntries = hasExpectedEntries ? expectedEntries : null;
-    convo.event = event;
-    return convo;
-  }
 
   // Reasoning text from a Responses `type:"reasoning"` item: summary parts
   // and/or content parts, whichever the provider populated.
@@ -232,7 +141,6 @@
 
   function conversationFromPayload(parsed) {
     const items = [];
-    let sourceEntryCount = 0;
     const pushReasoning = (text) => {
       items.push({ kind: "message", role: "reasoning", content: text || "[encrypted reasoning]" });
     };
@@ -243,17 +151,36 @@
         return;
       }
       const blocks = Array.isArray(content) ? content : [content];
+      // A message is its text, with one `[image]` marker per image block. A
+      // message that names images also keeps `parts`: the same text split
+      // around { image } / { link } entries, so the image can be shown where
+      // its marker stands.
       let textBuf = "";
+      let parts = [];
+      let hasMedia = false;
       const appendText = (text) => {
         if (!text) return;
         if (textBuf) textBuf += "\n";
         textBuf += text;
+        parts.push({ text });
+      };
+      const appendImage = (block) => {
+        const media = imageBlockMedia(block);
+        appendText("[image]");
+        if (media) {
+          parts[parts.length - 1] = media;
+          hasMedia = true;
+        }
       };
       const flushText = () => {
         if (textBuf) {
-          items.push({ kind: "message", role, content: textBuf });
-          textBuf = "";
+          const item = { kind: "message", role, content: textBuf };
+          if (hasMedia) item.parts = parts;
+          items.push(item);
         }
+        textBuf = "";
+        parts = [];
+        hasMedia = false;
       };
       for (const block of blocks) {
         if (typeof block === "string") { appendText(block); continue; }
@@ -284,8 +211,8 @@
           });
         } else if (t === "refusal") {
           appendText(`[refusal] ${block.refusal || ""}`);
-        } else if (t === "image" || t === "input_image") {
-          appendText("[image]");
+        } else if (t === "image" || t === "input_image" || t === "image_url") {
+          appendImage(block);
         } else {
           appendText(`[${t || "block"}]`);
         }
@@ -302,7 +229,6 @@
 
     if (Array.isArray(parsed.messages)) {
       // Anthropic and OpenAI Chat Completions: top-level messages[].
-      sourceEntryCount = parsed.messages.length;
       for (const msg of parsed.messages) {
         if (!msg) continue;
         const role = typeof msg.role === "string" ? msg.role : "user";
@@ -346,7 +272,6 @@
         pushFromContent("instructions", parsed.instructions);
       }
       if (Array.isArray(parsed.input)) {
-        sourceEntryCount = parsed.input.length;
         for (const item of parsed.input) {
           if (!item) continue;
           if (typeof item === "string") {
@@ -440,22 +365,138 @@
           } else if (typeof item.text === "string") {
             items.push({ kind: "message", role: "user", content: item.text });
           } else {
-            // Preserve the complete already-redacted preview for future typed
-            // items instead of reducing an unknown debugging surface to a label.
+            // Show an item of a type this view does not know as its JSON
+            // instead of reducing it to a label.
             let detail;
             try { detail = JSON.stringify(item, null, 2); } catch (_) { detail = String(item); }
             items.push({ kind: "message", role: "meta", content: detail });
           }
         }
       } else if (typeof parsed.input === "string") {
-        sourceEntryCount = 1;
         if (parsed.input) items.push({ kind: "message", role: "user", content: parsed.input });
       }
     } else {
       return null;
     }
 
-    return { system: "", items, sourceEntryCount };
+    return { items };
+  }
+
+  // ------------------------------------------------------------------------
+  // Payload cache. A request or upstream-request payload is parsed once, when
+  // its event arrives. The parse feeds the live tile, and the conversation
+  // extracted from it stays on the request (`request.payload`) until a newer
+  // payload with a conversation replaces it. The sidebar preview and the
+  // Messages tab read that cache, so nothing re-parses a payload while its
+  // response streams.
+  // ------------------------------------------------------------------------
+
+  function flattenContent(value) {
+    if (value === null || value === undefined) return "";
+    if (typeof value === "string") return value;
+    if (!Array.isArray(value)) return "";
+    const parts = [];
+    for (const item of value) {
+      if (typeof item === "string") parts.push(item);
+      else if (item && typeof item === "object") {
+        if (typeof item.text === "string") parts.push(item.text);
+        else if (item.content !== undefined) parts.push(flattenContent(item.content));
+      }
+    }
+    return parts.filter(Boolean).join(" ");
+  }
+
+  // Text of the last user message in a parsed payload.
+  function lastUserMessageFrom(parsed) {
+    if (Array.isArray(parsed.messages)) {
+      for (let i = parsed.messages.length - 1; i >= 0; i--) {
+        const m = parsed.messages[i];
+        if (m && m.role === "user") return flattenContent(m.content);
+      }
+    }
+    if (parsed.input !== undefined) {
+      // Responses shape: items may carry role/content.
+      if (Array.isArray(parsed.input)) {
+        for (let i = parsed.input.length - 1; i >= 0; i--) {
+          const it = parsed.input[i];
+          if (it && it.role === "user") return flattenContent(it.content ?? it);
+        }
+      }
+      return flattenContent(parsed.input);
+    }
+    return "";
+  }
+
+  // Parse the body of a payload event that just arrived and update the
+  // request's payload cache. Returns the parsed body for the tile, or null
+  // when the event carries no body.
+  function adoptPayload(request, event) {
+    if (!event.payload_preview) {
+      if (request.payload) request.payload.newerUnavailable = true;
+      return null;
+    }
+    const value = JSON.parse(event.payload_preview);
+    const conversation = (value && typeof value === "object") ? conversationFromPayload(value) : null;
+    if (!conversation || !conversation.items.length) {
+      // Not a conversation (for one, the server's notice that the payload's
+      // structure exceeds the preview budget): keep showing the previous one.
+      if (request.payload) request.payload.newerUnavailable = true;
+      return value;
+    }
+    const previous = request.payload;
+    if (previous) {
+      request.priorConversationItems[previous.event.kind] = previous.conversation.items.length;
+    }
+    request.payload = {
+      event,
+      conversation,
+      lastUserMessage: lastUserMessageFrom(value),
+      // Items the previous payload of the same kind already carried: the
+      // Messages tab collapses them as carry-over from the prior round.
+      carriedItems: request.priorConversationItems[event.kind] || 0,
+      // A later payload arrived that cannot be shown in its place.
+      newerUnavailable: false,
+    };
+    return value;
+  }
+
+  // What the Messages tab shows for a request: the cached conversation, plus
+  // a notice when that is not the complete picture.
+  //   key        identity of the content; a change rebuilds the tab
+  //   items      conversation items (empty without a cached conversation)
+  //   truncated  long string values were shortened by the server
+  //   notice     text of the "incomplete" banner, or ""
+  function conversationView(request) {
+    const cached = request.payload;
+    if (cached) {
+      return {
+        key: cached,
+        items: cached.conversation.items,
+        carriedItems: cached.carriedItems,
+        truncated: Boolean(cached.event.payload_truncated),
+        notice: cached.newerUnavailable
+                ? "A newer payload is not available as a conversation. This is the newest retained one; live segments that followed it are shown below."
+                : "",
+      };
+    }
+    // No conversation. Say why when a payload event exists whose body was
+    // dropped from retained history or replaced by the server's notice.
+    const events = request.events;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (!isPayloadEvent(event)) continue;
+      if (!event.payload_retention_omitted && !event.payload_truncated) continue;
+      const entries = Number(event.payload_entry_count);
+      const size = Number.isFinite(entries) ? ` of ${formatCount(entries)} entries` : "";
+      return {
+        key: event,
+        items: [],
+        carriedItems: 0,
+        truncated: Boolean(event.payload_truncated),
+        notice: `The payload${size} is not retained in a form that can be shown as a conversation. Raw and Events show what remains.`,
+      };
+    }
+    return { key: null, items: [], carriedItems: 0, truncated: false, notice: "" };
   }
 
   // ------------------------------------------------------------------------
@@ -472,13 +513,14 @@
       this._append(request, kind, text);
     },
 
-    applyEvent(request, event) {
+    // `payload` is the parsed body of a request/upstream payload event.
+    applyEvent(request, event, payload) {
       const k = event.kind;
       if (k === "request_started" || k === "final_response") {
         this._ensureNewlineBefore(request, "meta");
         this._append(request, "meta", `[${event.summary || k}]\n`);
-      } else if ((k === "request_payload" || k === "upstream_request") && event.payload_preview) {
-        this._appendRequestPayload(request, event.payload_preview);
+      } else if (isPayloadEvent(event) && event.payload_preview) {
+        this._appendRequestPayload(request, payload, event.payload_preview);
       }
     },
 
@@ -530,10 +572,8 @@
       if (last && !last.text.endsWith("\n")) last.text += "\n";
     },
 
-    _appendRequestPayload(request, preview) {
-      let parsed = null;
-      try { parsed = JSON.parse(preview); } catch (_) { /* may be truncated */ }
-      if (!parsed) {
+    _appendRequestPayload(request, parsed, preview) {
+      if (!parsed || typeof parsed !== "object") {
         this._ensureNewlineBefore(request, "request");
         this._append(request, "request", preview);
         this._append(request, "request", "\n");
@@ -594,75 +634,64 @@
     }
   };
 
-  function omitPayloadPreview(request, event) {
+  // The page keeps its own bounds on what a long session accumulates. The
+  // retained characters are running totals (`request.payloadChars`,
+  // `store.payloadChars`, `request.segmentChars`), updated as text arrives and
+  // is dropped.
+
+  // Drop the body of one payload event. Returns whether there was one.
+  function omitPayloadPreview(store, request, event) {
     const chars = event.payload_preview?.length || 0;
-    if (!chars) return 0;
+    if (!chars) return false;
     event.payload_original_chars ||= chars;
     event.payload_preview = null;
     event.payload_retention_omitted = true;
-    request.local_payload_previews_omitted =
-            Number(request.local_payload_previews_omitted || 0) + 1;
-    request.payload_budget_version = Number(request.payload_budget_version || 0) + 1;
-    return chars;
+    request.payloadChars -= chars;
+    store.payloadChars -= chars;
+    request.local_payload_previews_omitted += 1;
+    request.payload_budget_version += 1;
+    // A conversation whose source body is gone is no longer shown.
+    if (request.payload?.event === event) request.payload = null;
+    return true;
   }
 
-  function enforcePayloadPreviewBudget(request) {
-    let retained = 0;
-    for (const event of request.events || []) {
-      if (event?.payload_preview) retained += event.payload_preview.length;
-    }
-    if (retained <= CLIENT_PAYLOAD_PREVIEW_CHAR_LIMIT) return;
-
-    for (const event of request.events || []) {
-      if (retained <= CLIENT_PAYLOAD_PREVIEW_CHAR_LIMIT) break;
-      if (!event?.payload_preview) continue;
-      retained -= omitPayloadPreview(request, event);
+  function enforcePayloadPreviewBudget(store, request) {
+    for (const event of request.events) {
+      if (request.payloadChars <= CLIENT_PAYLOAD_PREVIEW_CHAR_LIMIT) return;
+      omitPayloadPreview(store, request, event);
     }
   }
 
+  // Returns the ids of the requests that lost a body.
   function enforceTotalPayloadPreviewBudget(store) {
     const changed = new Set();
-    let retained = 0;
-    for (const request of store.requests.values()) {
-      for (const event of request.events || []) {
-        if (event?.payload_preview) retained += event.payload_preview.length;
-      }
-    }
-    if (retained <= CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT) return changed;
-
-    // Oldest requests and oldest payloads yield first, matching the server's
-    // global retained-preview policy while preserving the newest transcript.
+    if (store.payloadChars <= CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT) return changed;
+    // Oldest requests and oldest payloads yield first, as on the server.
     for (const id of [...store.order].reverse()) {
       const request = store.requests.get(id);
-      if (!request) continue;
-      for (const event of request.events || []) {
-        if (retained <= CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT) return changed;
-        const omitted = omitPayloadPreview(request, event);
-        if (omitted) changed.add(id);
-        retained -= omitted;
+      if (!request?.payloadChars) continue;
+      for (const event of request.events) {
+        if (store.payloadChars <= CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT) return changed;
+        if (omitPayloadPreview(store, request, event)) changed.add(id);
       }
     }
     return changed;
   }
 
   function enforceSegmentTextBudget(request) {
-    let retained = 0;
-    for (const segment of request.segments || []) retained += segment.text.length;
-    let excess = retained - CLIENT_SEGMENT_TEXT_CHAR_LIMIT;
+    let excess = request.segmentChars - CLIENT_SEGMENT_TEXT_CHAR_LIMIT;
     while (excess > 0 && request.segments.length) {
       const first = request.segments[0];
-      if (excess >= first.text.length) {
-        excess -= first.text.length;
-        request.local_segments_omitted_chars =
-                Number(request.local_segments_omitted_chars || 0) + first.text.length;
+      const dropped = Math.min(excess, first.text.length);
+      if (dropped === first.text.length) {
         request.segments.shift();
-        request.liveSegmentsFrom = Math.max(0, Number(request.liveSegmentsFrom || 0) - 1);
+        request.liveSegmentsFrom = Math.max(0, request.liveSegmentsFrom - 1);
       } else {
-        first.text = first.text.slice(excess);
-        request.local_segments_omitted_chars =
-                Number(request.local_segments_omitted_chars || 0) + excess;
-        excess = 0;
+        first.text = first.text.slice(dropped);
       }
+      request.segmentChars -= dropped;
+      request.local_segments_omitted_chars += dropped;
+      excess -= dropped;
     }
   }
 
@@ -679,6 +708,10 @@
       this.selectedId = DASHBOARD_KEY;
       this.retentionMs = 30 * 60 * 1000;
       this.searchQuery = "";
+      // Characters of payload bodies held across all requests.
+      this.payloadChars = 0;
+      // Open/closed choices of the requests a snapshot is replacing, by id.
+      this._carriedToggles = null;
     }
 
     setSearchQuery(q) {
@@ -693,10 +726,10 @@
       if (!q) return true;
       if (request.response_id && request.response_id.toLowerCase().includes(q)) return true;
       if (request.model && request.model.toLowerCase().includes(q)) return true;
-      for (const seg of request.segments || []) {
+      for (const seg of request.segments) {
         if (seg.text && seg.text.toLowerCase().includes(q)) return true;
       }
-      for (const ev of request.events || []) {
+      for (const ev of request.events) {
         if (ev.summary && ev.summary.toLowerCase().includes(q)) return true;
         if (ev.payload_preview && ev.payload_preview.toLowerCase().includes(q)) return true;
       }
@@ -707,6 +740,7 @@
 
     ensureRequest(id) {
       if (!this.requests.has(id)) {
+        const carried = this._carriedToggles?.get(id);
         this.requests.set(id, {
           response_id: id,
           model: "",
@@ -714,20 +748,28 @@
           stats: {},
           segments: [],
           events: [],
+          segmentChars: 0,
+          payloadChars: 0,
+          // Payload cache: the newest payload that holds a conversation (see
+          // adoptPayload), and the item counts of the payloads it replaced.
+          payload: null,
+          priorConversationItems: {},
           tileSpans: [],
           tileLastKind: null,
           tileRequestChars: 0,
           temperature: null,
-          reasoningUserToggles: new Map(),
+          reasoningUserToggles: carried?.reasoningUserToggles ?? new Map(),
+          reasoningAutoClosed: carried?.reasoningAutoClosed ?? new Set(),
           // Detail-view local state: accordion open/close choices the user made
           // (keyed by section key) and the segments index where the CURRENT
           // upstream round's live stream begins (everything before it is
           // represented structurally in the latest payload event).
-          detailToggles: new Map(),
+          detailToggles: carried?.detailToggles ?? new Map(),
           liveSegmentsFrom: 0,
           breakNextSegmentMerge: false,
           local_payload_previews_omitted: 0,
           local_segments_omitted_chars: 0,
+          payload_budget_version: 0,
         });
         this.order.unshift(id);
       }
@@ -735,6 +777,8 @@
     }
 
     removeRequest(id) {
+      const request = this.requests.get(id);
+      if (request) this.payloadChars -= request.payloadChars;
       this.requests.delete(id);
       this.order = this.order.filter(x => x !== id);
       if (this.selectedId === id) this.selectedId = DASHBOARD_KEY;
@@ -765,55 +809,60 @@
     applyMessage(message) {
       switch (message.type) {
         case "hello":
+          // A snapshot follows: on connect, and again whenever the server
+          // resynchronizes a connection that fell behind. Every request is
+          // rebuilt from it as a new object, which is how the views tell that
+          // what they rendered is stale. Views are not notified until
+          // snapshot_done, so a burst of hundreds of requests renders once and
+          // a resynchronization does not blank the page.
           if (message.history_retention_ms) this.retentionMs = Number(message.history_retention_ms);
+          this._carriedToggles = new Map();
+          for (const [id, request] of this.requests) {
+            this._carriedToggles.set(id, {
+              detailToggles: request.detailToggles,
+              reasoningUserToggles: request.reasoningUserToggles,
+              reasoningAutoClosed: request.reasoningAutoClosed,
+            });
+          }
           this.requests.clear();
           this.order = [];
-          // Suppress per-message emits until snapshot_done so an initial
-          // burst of hundreds of upserts triggers a single render pass
-          // instead of one per request.
+          this.payloadChars = 0;
           this._snapshotLoading = true;
-          this._emit("list-changed");
-          this._emit("selection-changed");
           return;
 
-        case "snapshot_done":
+        case "snapshot_done": {
           this._snapshotLoading = false;
-          // Server may replay history in either direction; sort explicitly
-          // so the sidebar always shows newest first.
+          this._carriedToggles = null;
+          // The sidebar shows newest first, whatever order the snapshot used.
           this.order.sort((a, b) => {
             const ra = this.requests.get(a);
             const rb = this.requests.get(b);
             return Number(rb?.started_at_ms || 0) - Number(ra?.started_at_ms || 0);
           });
           enforceTotalPayloadPreviewBudget(this);
-          // Recompute the current-round watermark from protocol-v2 payload
-          // sequence ids. This also supports protocol-v1 snapshots through the
-          // timestamp fallback in computeLiveSegmentsFrom.
           for (const request of this.requests.values()) {
             request.liveSegmentsFrom = computeLiveSegmentsFrom(request);
           }
+          if (this.selectedId !== DASHBOARD_KEY && !this.requests.has(this.selectedId)) {
+            // The snapshot no longer holds the selected request.
+            this.selectedId = DASHBOARD_KEY;
+            this._emit("selection-changed");
+          }
           this._emit("list-changed");
-          // A mounted detail view suppressed per-request emits during the
-          // replay; wake it so it re-renders against the rebuilt record.
-          if (this.selectedId !== DASHBOARD_KEY && this.requests.has(this.selectedId)) {
+          // Wake a mounted detail view so it renders the rebuilt record.
+          if (this.selectedId !== DASHBOARD_KEY) {
             this._emit("request-changed", { id: this.selectedId });
           }
           return;
+        }
 
         case "request_upsert": {
           const id = message.request.response_id;
           const exists = this.requests.has(id);
           const request = this.ensureRequest(id);
-          // Don't clobber locally-tracked tile fields.
-          const { tileSpans, tileLastKind, tileRequestChars, temperature, reasoningUserToggles } = request;
+          // The summary carries only server fields; locally tracked state on
+          // the record is left alone.
           Object.assign(request, message.request);
-          request.tileSpans = tileSpans;
-          request.tileLastKind = tileLastKind;
-          request.tileRequestChars = tileRequestChars;
-          request.temperature = temperature;
-          request.reasoningUserToggles = reasoningUserToggles;
-          request.segments ||= [];
-          request.events ||= [];
           if (!exists) {
             this.order = [id, ...this.order.filter(x => x !== id)];
           }
@@ -837,13 +886,14 @@
           if (last && last.kind === message.segment.kind
                   && Number(last.payload_sequence || 0) === Number(message.segment.payload_sequence || 0)
                   && !request.breakNextSegmentMerge) {
-            // Merge into the run but KEEP the run's first-chunk timestamp —
-            // the detail view compares run starts against payload-event times.
+            // One run of text: a live delta, or the next stored chunk of a
+            // run in a snapshot.
             last.text += message.segment.text;
           } else {
             request.breakNextSegmentMerge = false;
             request.segments.push(message.segment);
           }
+          request.segmentChars += message.segment.text.length;
           enforceSegmentTextBudget(request);
           tileBuffer.appendSegment(request, message.segment.kind, message.segment.text);
           if (this._snapshotLoading) return;
@@ -855,23 +905,30 @@
           const id = message.response_id;
           const request = this.ensureRequest(id);
           request.updated_at_ms = message.event.timestamp_ms || Date.now();
-          request.events.push(message.event);
-          enforcePayloadPreviewBudget(request);
-          const globallyChanged = this._snapshotLoading
-                  ? new Set()
-                  : enforceTotalPayloadPreviewBudget(this);
-          const kind = message.event.kind;
-          if (kind === "upstream_request" || kind === "request_payload") {
+          const event = message.event;
+          request.events.push(event);
+          const bodyChars = event.payload_preview?.length || 0;
+          request.payloadChars += bodyChars;
+          this.payloadChars += bodyChars;
+          let payload = null;
+          if (isPayloadEvent(event)) {
+            // The one parse of this payload: its conversation goes to the
+            // request's cache and the parsed body to the tile.
+            payload = adoptPayload(request, event);
             // Payload boundary: stream content after this point belongs to the
             // new round; everything before it is represented structurally in
-            // this payload. Snapshot replay suppresses local watermark updates
-            // and snapshot_done recomputes from exact payload sequence ids.
+            // this payload. During a snapshot, snapshot_done sets the watermark
+            // from the payload sequence each segment carries.
             if (!this._snapshotLoading) {
               request.liveSegmentsFrom = request.segments.length;
               request.breakNextSegmentMerge = true;
             }
           }
-          tileBuffer.applyEvent(request, message.event);
+          tileBuffer.applyEvent(request, event, payload);
+          enforcePayloadPreviewBudget(this, request);
+          const globallyChanged = this._snapshotLoading
+                  ? new Set()
+                  : enforceTotalPayloadPreviewBudget(this);
           if (this._snapshotLoading) return;
           this._emit("request-changed", { id });
           for (const changedId of globallyChanged) {
@@ -959,13 +1016,16 @@
   const store = new Store();
 
   // ------------------------------------------------------------------------
-  // WebSocket connection (auto-reconnect, exposes status to <socket-indicator>)
+  // WebSocket connection (reconnects with capped exponential backoff, exposes
+  // status to <socket-indicator>)
   // ------------------------------------------------------------------------
 
   class DebugSocket extends EventTarget {
     constructor(store) {
       super();
       this.store = store;
+      // Connection attempts since the last one that delivered a snapshot.
+      this._failedAttempts = 0;
     }
     start() { this._connect(); }
     _connect() {
@@ -975,15 +1035,19 @@
       ws.addEventListener("open", () => this._setStatus("open", "live"));
       ws.addEventListener("message", e => {
         try {
-          this.store.applyMessage(JSON.parse(e.data));
+          const message = JSON.parse(e.data);
+          if (message.type === "hello") this._failedAttempts = 0;
+          this.store.applyMessage(message);
         } catch (error) {
           console.error("invalid /debug/ws frame", error);
           this._setStatus("error", "protocol error");
         }
       });
       ws.addEventListener("close", () => {
-        this._setStatus("closed", "closed");
-        setTimeout(() => this._connect(), 1000);
+        const delay = reconnectDelayMs(this._failedAttempts);
+        this._failedAttempts += 1;
+        this._setStatus("closed", `closed, reconnecting in ${(delay / 1000).toFixed(1)}s`);
+        setTimeout(() => this._connect(), delay);
       });
       ws.addEventListener("error", () => this._setStatus("error", "error"));
     }
@@ -1117,7 +1181,7 @@
       }
       this._setText("id", shortId(id));
 
-      const userText = lastUserMessageFrom(latestPayloadPreview(request));
+      const userText = request.payload?.lastUserMessage || "";
       const assistantText = responseStart(request);
       this._setPreview("user-preview", userText, "🡪");
       this._setPreview("assistant-preview", assistantText, "🡨");
@@ -1431,94 +1495,10 @@
     node.textContent = text;
   }
 
-  // ------------------------------------------------------------------------
-  // Preview extraction: pulls the last user message and the start of the
-  // model's response out of a request for the sidebar snippet rows.
-  //
-  // Live (in-flight) requests stream their upstream payload incrementally,
-  // so the JSON preview is often truncated mid-string. We try a strict
-  // JSON.parse first and fall back to a deliberately lax regex that hunts
-  // for the relevant fields without requiring balanced quotes.
-  // ------------------------------------------------------------------------
-
-  function flattenContent(value) {
-    if (value === null || value === undefined) return "";
-    if (typeof value === "string") return value;
-    if (!Array.isArray(value)) return "";
-    const parts = [];
-    for (const item of value) {
-      if (typeof item === "string") parts.push(item);
-      else if (item && typeof item === "object") {
-        if (typeof item.text === "string") parts.push(item.text);
-        else if (item.content !== undefined) parts.push(flattenContent(item.content));
-      }
-    }
-    return parts.filter(Boolean).join(" ");
-  }
-
-  // Match a JSON string literal value AFTER a "key":" marker, tolerant of
-  // truncation. The non-greedy capture stops at the first closing quote OR
-  // end-of-input, whichever comes first.
-  const JSON_STRING_TAIL = /((?:[^"\\]|\\.)*?)(?:"|$)/;
-
-  function unescapeJsonish(s) {
-    try { return JSON.parse(`"${s}"`); } catch (_) { return s; }
-  }
-
-  function lastUserMessageFrom(preview) {
-    if (!preview) return "";
-    // Strict path first.
-    try {
-      const parsed = JSON.parse(preview);
-      if (Array.isArray(parsed.messages)) {
-        for (let i = parsed.messages.length - 1; i >= 0; i--) {
-          const m = parsed.messages[i];
-          if (m && m.role === "user") return flattenContent(m.content);
-        }
-      }
-      if (parsed.input !== undefined) {
-        // responses-api shape: items may carry role/content.
-        if (Array.isArray(parsed.input)) {
-          for (let i = parsed.input.length - 1; i >= 0; i--) {
-            const it = parsed.input[i];
-            if (it && it.role === "user") return flattenContent(it.content ?? it);
-          }
-        }
-        return flattenContent(parsed.input);
-      }
-    } catch (_) { /* fall through to regex */ }
-
-    // Find the LAST "role":"user" occurrence, then look for the nearest
-    // content payload after it.
-    const roleRe = /"role"\s*:\s*"user"/g;
-    let lastIdx = -1, m;
-    while ((m = roleRe.exec(preview)) !== null) lastIdx = m.index;
-    if (lastIdx === -1) return "";
-    const after = preview.slice(lastIdx);
-
-    const stringContent = after.match(new RegExp(`"content"\\s*:\\s*"${JSON_STRING_TAIL.source}`));
-    if (stringContent) return unescapeJsonish(stringContent[1]);
-
-    // Content is an array of typed items: pull the first "text":"…".
-    const textInside = after.match(new RegExp(`"text"\\s*:\\s*"${JSON_STRING_TAIL.source}`));
-    if (textInside) return unescapeJsonish(textInside[1]);
-
-    return "";
-  }
-
+  // The start of the model's response, for the sidebar snippet row.
   function responseStart(request) {
-    for (const seg of request.segments || []) {
+    for (const seg of request.segments) {
       if (seg.kind === "output" && seg.text) return seg.text;
-    }
-    return "";
-  }
-
-  function latestPayloadPreview(request) {
-    const events = request.events || [];
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (!e || !e.payload_preview) continue;
-      if (e.kind === "upstream_request" || e.kind === "request_payload") return e.payload_preview;
     }
     return "";
   }
@@ -1780,7 +1760,7 @@
             toggleAttr(block, "streaming", false);
             block.setText(grp.text);
             const groupKey = String(grp.groupStart);
-            const autoClosed = (request.reasoningAutoClosed ??= new Set());
+            const autoClosed = request.reasoningAutoClosed;
             if (!autoClosed.has(groupKey)) {
               autoClosed.add(groupKey);
               request.reasoningUserToggles.delete(groupKey);
@@ -1810,7 +1790,7 @@
           toggleAttr(block, "streaming", isStreaming);
           block.setText(grp.text);
           const groupKey = String(grp.groupStart);
-          const autoClosed = (request.reasoningAutoClosed ??= new Set());
+          const autoClosed = request.reasoningAutoClosed;
           if (!isStreaming && !autoClosed.has(groupKey)) {
             autoClosed.add(groupKey);
             request.reasoningUserToggles.delete(groupKey);
@@ -1853,7 +1833,7 @@
           }
           block.setText(grp.text);
 
-          const autoClosed = (request.reasoningAutoClosed ??= new Set());
+          const autoClosed = request.reasoningAutoClosed;
           if (!isStreaming && !autoClosed.has(groupKey)) {
             autoClosed.add(groupKey);
             request.reasoningUserToggles.delete(groupKey);
@@ -2092,6 +2072,52 @@
     return btn;
   }
 
+  // A stored image, linked to its full-size view. The server releases the
+  // bytes with the last payload that references them, so a load can fail: a
+  // note takes the image's place.
+  function extractedImage(hash, className) {
+    const link = document.createElement("a");
+    link.className = "image-open";
+    link.href = imageUrl(hash);
+    link.target = "_blank";
+    link.rel = "noopener";
+    const img = document.createElement("img");
+    if (className) img.className = className;
+    img.loading = "lazy";
+    img.alt = "image";
+    img.src = imageUrl(hash);
+    img.addEventListener("error", () => {
+      const missing = document.createElement("span");
+      missing.className = "image-missing";
+      missing.textContent = "[image no longer retained]";
+      link.replaceWith(missing);
+    });
+    link.appendChild(img);
+    return link;
+  }
+
+  // Fill a message body from its parts, in order: text, stored images, and
+  // links to remote images. Parts are separated by a line break; a stored
+  // image is a block of its own and needs none.
+  function appendMessageParts(body, parts) {
+    parts.forEach((part, index) => {
+      if (index && !part.image && !parts[index - 1].image) body.append("\n");
+      if (part.image) {
+        body.appendChild(extractedImage(part.image, "inline-image"));
+      } else if (part.link) {
+        const link = document.createElement("a");
+        link.className = "image-link";
+        link.href = part.link;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = part.link;
+        body.appendChild(link);
+      } else {
+        body.append(part.text);
+      }
+    });
+  }
+
   function eventDotClass(kind) {
     if (kind === "failed") return "k-red";
     if (kind === "completed") return "k-green";
@@ -2226,8 +2252,6 @@
 
     _resetPane() {
       this._paneState = null;
-      this._convoCacheKey = null;
-      this._convoCache = null;
       this._stick = false;
       if (this._pane) {
         this._pane.className = "pane";
@@ -2246,6 +2270,7 @@
           this._pane.textContent = "Waiting for requests";
           this._paneState = null;
         }
+        this._renderedRequest = null;
         return;
       }
       if (this._waiting) {
@@ -2253,14 +2278,18 @@
         this._headEl.hidden = false;
         this._resetPane();
       }
-      // Pane first: it derives the parsed conversation, whose truncation flag
-      // the head chips display.
+      // A snapshot rebuilds every record as a new object. The pane's rendered
+      // counts and nodes describe the object they were built from, so start
+      // over when it is not this one.
+      if (this._renderedRequest && this._renderedRequest !== request) this._resetPane();
+      this._renderedRequest = request;
+      const view = conversationView(request);
       switch (this._tab) {
         case "raw": this._renderRaw(request); break;
         case "events": this._renderEvents(request); break;
-        default: this._renderMessages(request); break;
+        default: this._renderMessages(request, view); break;
       }
-      this._renderHead(request);
+      this._renderHead(request, view);
       this._maybeStick();
     }
 
@@ -2279,7 +2308,7 @@
       if (el.textContent !== text) el.textContent = text;
     }
 
-    _renderHead(request) {
+    _renderHead(request, view) {
       const status = request.status || "running";
       const badge = this._statusEl;
       const wantClass = `badge status-icon ${status}`;
@@ -2298,64 +2327,76 @@
       this._errorEl.hidden = !error;
       if (error) this._setText(this._errorEl, error);
 
-      // Tab counts (all cheap: conversation parse is cached per payload
-      // event). Parsed before the chips so the truncation flag is current.
-      const convo = this._conversationFor(request);
-      this._renderChips(request);
-      const events = request.events || [];
+      this._renderChips(request, view);
+      const events = request.events;
       let payloadCount = 0;
       for (const event of events) {
-        if (event.payload_preview
-                && (event.kind === "upstream_request" || event.kind === "request_payload")) {
-          payloadCount++;
-        }
+        if (event.payload_preview && isPayloadEvent(event)) payloadCount++;
       }
       let liveRuns = 0;
       const from = Math.min(request.liveSegmentsFrom ?? 0, request.segments.length);
       for (let i = from; i < request.segments.length; i++) {
         if (request.segments[i].text && request.segments[i].text.trim()) liveRuns++;
       }
-      const messageCount = (convo ? convo.items.length + (convo.system ? 1 : 0) : 0) + liveRuns;
+      const messageCount = view.items.length + liveRuns;
       this._setText(this.querySelector('[data-role="count-messages"]'), messageCount ? String(messageCount) : "");
       this._setText(this.querySelector('[data-role="count-raw"]'), payloadCount ? String(payloadCount) : "");
       this._setText(this.querySelector('[data-role="count-events"]'), events.length ? String(events.length) : "");
       this._renderJump();
     }
 
-    _renderChips(request) {
-      const parts = [];
+    _renderChips(request, view) {
+      const chips = [];
       const usage = request.usage;
       if (usage) {
-        const cached = usage.cached
-                ? ` <span class="chip-sub">(${escapeHtml(formatCount(usage.cached))} cached)</span>` : "";
-        parts.push(`<span class="chip" title="Prompt tokens (cumulative)">↑ ${escapeHtml(formatCount(usage.prompt))}${cached}</span>`);
-        parts.push(`<span class="chip" title="Completion tokens (cumulative)">↓ ${escapeHtml(formatCount(usage.completion))}</span>`);
+        chips.push({
+          text: `↑ ${formatCount(usage.prompt)}`,
+          sub: usage.cached ? `(${formatCount(usage.cached)} cached)` : "",
+          title: "Prompt tokens (cumulative)",
+        });
+        chips.push({ text: `↓ ${formatCount(usage.completion)}`, title: "Completion tokens (cumulative)" });
         if (usage.reasoning) {
-          parts.push(`<span class="chip" title="Reasoning tokens (cumulative)">∴ ${escapeHtml(formatCount(usage.reasoning))}</span>`);
+          chips.push({ text: `∴ ${formatCount(usage.reasoning)}`, title: "Reasoning tokens (cumulative)" });
         }
       }
       if (typeof request.temperature === "number") {
-        parts.push(`<span class="chip">T=${request.temperature.toFixed(2)}</span>`);
+        chips.push({ text: `T=${request.temperature.toFixed(2)}` });
       }
-      if (this._incompletePreview) {
-        parts.push(`<span class="chip warn" title="No structurally complete payload preview was retained; displayed entries are an explicitly partial fallback.">incomplete preview</span>`);
-      } else if (this._truncatedPreview) {
-        parts.push(`<span class="chip warn" title="Large string values were elided, but the complete turn structure was retained.">payload text elided</span>`);
+      if (view.notice) {
+        chips.push({ text: "incomplete preview", title: view.notice, warn: true });
+      } else if (view.truncated) {
+        chips.push({
+          text: "payload text elided",
+          title: "Large string values were elided, but the complete turn structure was retained.",
+          warn: true,
+        });
       }
-      const omittedSegments = Number(request.segments_omitted_chars || 0)
-              + Number(request.local_segments_omitted_chars || 0);
+      const omittedSegments = Number(request.segments_omitted_chars || 0) + request.local_segments_omitted_chars;
       const omittedEvents = Number(request.events_omitted || 0);
-      const omittedPayloads = Number(request.payload_previews_omitted || 0)
-              + Number(request.local_payload_previews_omitted || 0);
+      const omittedPayloads = Number(request.payload_previews_omitted || 0) + request.local_payload_previews_omitted;
       if (omittedSegments || omittedEvents || omittedPayloads) {
-        const detail = `${formatCount(omittedSegments)} streamed chars, ${formatCount(omittedEvents)} events, ${formatCount(omittedPayloads)} payload previews omitted from retained history`;
-        parts.push(`<span class="chip warn" title="${escapeHtml(detail)}">retention loss</span>`);
+        chips.push({
+          text: "retention loss",
+          title: `${formatCount(omittedSegments)} streamed chars, ${formatCount(omittedEvents)} events, ${formatCount(omittedPayloads)} payload previews omitted from retained history`,
+          warn: true,
+        });
       }
-      const html = parts.join("");
-      if (this._chipsHtml !== html) {
-        this._chipsHtml = html;
-        this._chipsEl.innerHTML = html;
-      }
+      const signature = JSON.stringify(chips);
+      if (this._chipsSignature === signature) return;
+      this._chipsSignature = signature;
+      this._chipsEl.replaceChildren(...chips.map((chip) => {
+        const el = document.createElement("span");
+        el.className = chip.warn ? "chip warn" : "chip";
+        if (chip.title) el.title = chip.title;
+        el.textContent = chip.text;
+        if (chip.sub) {
+          const sub = document.createElement("span");
+          sub.className = "chip-sub";
+          sub.textContent = chip.sub;
+          el.append(" ", sub);
+        }
+        return el;
+      }));
     }
 
     _renderJump() {
@@ -2391,134 +2432,45 @@
       }
     }
 
-    // ---- conversation cache ------------------------------------------------
-
-    // Parse (and cache) the conversation from the best available payload
-    // event. Re-parses only when a NEW payload event arrives — never on
-    // streaming deltas.
-    _conversationFor(request) {
-      const candidates = payloadEventCandidates(request);
-      const newest = candidates[0];
-      const cacheKey = `${request.response_id}:${candidates.length}:${newest?.sequence || newest?.timestamp_ms || 0}:${newest?.payload_preview?.length || 0}:${request.payload_budget_version || 0}`;
-      if (this._convoCacheKey === cacheKey) return this._convoCache;
-      let convo = null;
-      let usedIndex = -1;
-      let partial = null;
-      let skippedIncompleteCandidate = false;
-      for (let i = 0; i < candidates.length; i++) {
-        const parsed = parseConversationEvent(candidates[i]);
-        if (parsed && (parsed.items.length || parsed.system)) {
-          if (parsed.structurallyComplete) {
-            convo = parsed;
-            usedIndex = i;
-            convo.skippedNewerIncomplete = skippedIncompleteCandidate;
-            break;
-          }
-          if (!partial) partial = { convo: parsed, index: i };
-          skippedIncompleteCandidate = true;
-        } else if (candidates[i].payload_truncated || candidates[i].payload_retention_omitted) {
-          skippedIncompleteCandidate = true;
-        }
-      }
-      if (!convo && partial) {
-        convo = partial.convo;
-        usedIndex = partial.index;
-      }
-      if (!convo) {
-        const unavailable = [...(request.events || [])].reverse().find(event =>
-          event && (event.kind === "upstream_request" || event.kind === "request_payload")
-                  && (event.payload_truncated || event.payload_retention_omitted)
-        );
-        if (unavailable) {
-          const expected = Number(unavailable.payload_entry_count);
-          convo = {
-            system: "",
-            items: [],
-            sourceEntryCount: 0,
-            expectedEntries: Number.isFinite(expected) ? expected : null,
-            structurallyComplete: false,
-            truncated: Boolean(unavailable.payload_truncated),
-            unavailable: true,
-            event: unavailable,
-          };
-        }
-      }
-      // Item count of the PREVIOUS same-kind payload: items below it are
-      // carry-over from the prior round and default to collapsed.
-      let prevCount = 0;
-      if (convo) {
-        for (let i = usedIndex + 1; i < candidates.length; i++) {
-          if (candidates[i].kind !== convo.event.kind) continue;
-          const prev = parseConversationEvent(candidates[i]);
-          if (prev) {
-            prevCount = prev.items.length;
-            break;
-          }
-        }
-      }
-      this._convoCacheKey = cacheKey;
-      this._convoCache = convo;
-      this._prevItemCount = prevCount;
-      this._truncatedPreview = !!convo?.truncated;
-      this._incompletePreview = !!convo
-              && (!convo.structurallyComplete || convo.skippedNewerIncomplete);
-      return convo;
-    }
-
     // ---- messages tab ------------------------------------------------------
 
-    _messageSections(request, convo) {
+    _messageSections(request, view) {
       const sections = [];
-      if (convo) {
-        if (!convo.structurallyComplete || convo.skippedNewerIncomplete) {
-          const expected = convo.expectedEntries === null ? "unknown" : formatCount(convo.expectedEntries);
-          const body = convo.unavailable
-                  ? "No structurally complete payload body remains in retained debug history. Raw and Events show the explicit omission record."
-                  : convo.skippedNewerIncomplete
-                  ? "A newer payload preview was unavailable or structurally incomplete. This is the newest complete retained payload; subsequent live segments are shown below."
-                  : `The retained payload could not be reconstructed completely (expected entries: ${expected}, recovered: ${formatCount(convo.sourceEntryCount)}).`;
-          sections.push({
-            key: "preview-incomplete", type: "message", label: "Incomplete payload preview", role: "meta",
-            body,
-            stale: false, defaultOpen: true,
-          });
-        }
-        if (convo.system) {
-          sections.push({
-            key: "sys", type: "message", label: "System", role: "system",
-            body: convo.system, stale: true, defaultOpen: false,
-          });
-        }
-        const prevCount = this._prevItemCount || 0;
-        convo.items.forEach((item, idx) => {
-          const stale = idx < prevCount;
-          const key = `c${idx}`;
-          if (item.kind === "tool_call") {
-            sections.push({
-              key, type: "tool_call", label: `Tool call → ${item.name || "unknown"}`,
-              role: "tool", item, stale, defaultOpen: !stale,
-            });
-          } else if (item.kind === "tool_result") {
-            sections.push({
-              key, type: "tool_result", label: "Tool result",
-              role: "tool", item, stale, defaultOpen: !stale,
-            });
-          } else {
-            sections.push({
-              key, type: "message", label: roleLabel(item.role), role: item.role,
-              body: item.content, stale,
-              defaultOpen: !stale && item.role !== "reasoning" && item.role !== "meta",
-            });
-          }
+      if (view.notice) {
+        sections.push({
+          key: "preview-incomplete", type: "message", label: "Incomplete payload preview", role: "meta",
+          body: view.notice, stale: false, defaultOpen: true,
         });
       }
+      view.items.forEach((item, idx) => {
+        // Items the previous round's payload already carried start collapsed.
+        const stale = idx < view.carriedItems;
+        const key = `c${idx}`;
+        if (item.kind === "tool_call") {
+          sections.push({
+            key, type: "tool_call", label: `Tool call → ${item.name || "unknown"}`,
+            role: "tool", item, stale, defaultOpen: !stale,
+          });
+        } else if (item.kind === "tool_result") {
+          sections.push({
+            key, type: "tool_result", label: "Tool result",
+            role: "tool", item, stale, defaultOpen: !stale,
+          });
+        } else {
+          sections.push({
+            key, type: "message", label: roleLabel(item.role), role: item.role,
+            body: item.content, parts: item.parts, stale,
+            defaultOpen: !stale && item.role !== "reasoning" && item.role !== "meta",
+          });
+        }
+      });
 
       // Live stream of the current round, in arrival order — one section per
       // consecutive same-kind run, NOT merged across the whole request.
       // Earlier rounds already appear structurally above (they're in the
       // latest upstream payload), so start at the live watermark.
-      const segs = request.segments || [];
-      const from = Math.min(request.liveSegmentsFrom ?? 0, segs.length);
+      const segs = request.segments;
+      const from = Math.min(request.liveSegmentsFrom, segs.length);
       const running = (request.status || "running") === "running";
       const live = [];
       for (let i = from; i < segs.length; i++) {
@@ -2541,16 +2493,15 @@
       return sections;
     }
 
-    _renderMessages(request) {
-      const convo = this._conversationFor(request);
-      const state = (this._paneState ||= { kind: "messages", convoKey: null, nodes: new Map(), emptyNode: null });
-      const sections = this._messageSections(request, convo);
+    _renderMessages(request, view) {
+      const state = (this._paneState ||= { kind: "messages", convoKey: view.key, nodes: new Map(), emptyNode: null });
+      const sections = this._messageSections(request, view);
 
-      // The parsed conversation changed (a new payload round arrived):
-      // rebuild wholesale. Section keys are stable across rounds, so the
-      // user's recorded open/close choices re-apply.
-      if (state.convoKey !== this._convoCacheKey) {
-        state.convoKey = this._convoCacheKey;
+      // The conversation changed (a new payload round arrived): rebuild
+      // wholesale. Section keys are stable across rounds, so the user's
+      // recorded open/close choices re-apply.
+      if (state.convoKey !== view.key) {
+        state.convoKey = view.key;
         state.nodes = new Map();
         state.emptyNode = null;
         this._pane.replaceChildren();
@@ -2626,17 +2577,34 @@
 
       const body = document.createElement("pre");
       let mutable = false;
+      // Images a tool call or result refers to, shown below its JSON.
+      let toolImages = [];
       if (section.type === "tool_call" || section.type === "tool_result") {
+        const value = section.type === "tool_call" ? section.item.arguments : section.item.output;
         body.className = "segment tool-payload";
-        body.textContent = prettyJson(section.type === "tool_call" ? section.item.arguments : section.item.output);
+        body.textContent = prettyJson(value);
+        toolImages = collectImageHashes(value);
       } else {
         body.className = `segment ${section.role === "reasoning" ? "reasoning" : section.role === "tool" ? "tool" : "output"}`;
-        body.textContent = section.body || "";
+        if (section.parts) appendMessageParts(body, section.parts);
+        else body.textContent = section.body || "";
         mutable = section.type === "live";
       }
-      summary.appendChild(makeCopyButton(() => body.textContent));
+      // A message with images copies as its text, one `[image]` per image.
+      summary.appendChild(makeCopyButton(() => (section.parts ? section.body : body.textContent)));
       details.appendChild(summary);
       details.appendChild(body);
+      if (toolImages.length) {
+        const list = document.createElement("div");
+        list.className = "image-list";
+        for (const hash of toolImages) {
+          const item = document.createElement("figure");
+          item.className = "event-image";
+          item.appendChild(extractedImage(hash, ""));
+          list.appendChild(item);
+        }
+        details.appendChild(list);
+      }
 
       // Initial open state: the user's recorded choice wins over the default.
       const pref = request.detailToggles.get(section.key);
@@ -2668,7 +2636,7 @@
 
     _renderRaw(request) {
       let state = (this._paneState ||= { kind: "raw" });
-      const payloadBudgetVersion = Number(request.payload_budget_version || 0);
+      const payloadBudgetVersion = request.payload_budget_version;
       if (state.built && state.payloadBudgetVersion !== payloadBudgetVersion) {
         this._paneState = { kind: "raw" };
         state = this._paneState;
@@ -2694,13 +2662,13 @@
         state.receivedPre = null;
         state.receivedLen = -1;
       }
-      const events = request.events || [];
+      const events = request.events;
       const client = events.filter(e => e.kind === "request_payload");
       const upstream = events.filter(e => e.kind === "upstream_request");
       state.clientCount = this._appendPayloadBlocks(state.clientWrap, client, state.clientCount, "No client payload captured");
       state.upstreamCount = this._appendPayloadBlocks(state.upstreamWrap, upstream, state.upstreamCount, "No upstream request yet");
 
-      const segs = request.segments || [];
+      const segs = request.segments;
       if (!segs.length) {
         if (!state.receivedWrap.firstChild) {
           const empty = document.createElement("div");
@@ -2766,7 +2734,7 @@
 
     _renderEvents(request) {
       const state = (this._paneState ||= { kind: "events", eventCount: 0, emptyNode: null });
-      const events = request.events || [];
+      const events = request.events;
       if (!events.length) {
         if (!state.emptyNode) {
           state.emptyNode = document.createElement("div");
@@ -2830,12 +2798,7 @@
       for (const image of event.images) {
         const item = document.createElement("figure");
         item.className = "event-image";
-        // Raw image bytes/URLs are NEVER broadcast over /debug/ws (server-side
-        // redaction); render a metadata-only placeholder card, not the image.
-        const placeholder = document.createElement("div");
-        placeholder.className = "image-redacted";
-        placeholder.textContent = "[image redacted]";
-        item.appendChild(placeholder);
+        item.appendChild(extractedImage(image.hash, ""));
         const caption = document.createElement("figcaption");
         caption.className = "image-caption";
         caption.textContent = `${image.label || "image"} | ${image.mime_type || "image"} | ${formatBytes(image.size_bytes)} | ${image.path || ""}`;

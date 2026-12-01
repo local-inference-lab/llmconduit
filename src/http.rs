@@ -6,6 +6,7 @@ use crate::adapters::responses_to_anthropic::AnthropicStreamCollector;
 use crate::adapters::responses_to_anthropic::AnthropicStreamConverter;
 use crate::adapters::responses_to_chat;
 use crate::debug_ui::debug_app_js;
+use crate::debug_ui::debug_image;
 use crate::debug_ui::debug_index;
 use crate::debug_ui::debug_ws;
 use crate::engine::Gateway;
@@ -103,6 +104,7 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         router
             .route("/debug", get(debug_index))
             .route("/debug/app.js", get(debug_app_js))
+            .route("/debug/images/{hash}", get(debug_image))
             .route("/debug/ws", get(debug_ws))
     } else {
         router

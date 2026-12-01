@@ -8,10 +8,11 @@
 
 use super::sse::SseEvent;
 use super::sse::SseEventReader;
+use crate::monitor::DebugRequestStats;
 use crate::monitor::MonitorEventKind;
 use crate::monitor::MonitorHub;
 use crate::monitor::PAYLOAD_PREVIEW_CHAR_LIMIT;
-use crate::monitor::preview_json_limited_with_images;
+use crate::monitor::PayloadPreview;
 use crate::upstream::ProxyBody;
 use crate::upstream::ProxySurface;
 use futures::StreamExt;
@@ -38,15 +39,9 @@ fn int(value: Option<&Value>) -> i64 {
 /// Report the client's request: its shape and its payload.
 pub(crate) fn emit_request(monitor: &MonitorHub, response_id: &str, body: &JsonMap<String, Value>) {
     monitor.emit_with(response_id, || request_started(body));
-    monitor.emit_with(response_id, || {
-        let preview = preview_json_limited_with_images(body, PAYLOAD_PREVIEW_CHAR_LIMIT);
-        MonitorEventKind::RequestPayload {
-            payload_preview: preview.text,
-            payload_truncated: preview.truncated,
-            payload_original_chars: preview.original_chars,
-            payload_entry_count: entries(body).len(),
-            images: preview.images,
-        }
+    monitor.emit_with(response_id, || MonitorEventKind::RequestPayload {
+        payload: PayloadPreview::of(body),
+        entry_count: entries(body).len(),
     });
 }
 
@@ -104,34 +99,36 @@ fn request_started(body: &JsonMap<String, Value>) -> MonitorEventKind {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        input_items: entries.len(),
-        tool_count: body
-            .get("tools")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len),
-        turn_count: user_messages,
-        user_messages,
-        assistant_messages: with_role("assistant"),
-        system_messages: with_role("system"),
-        developer_messages: with_role("developer"),
-        reasoning_items: with_type(&["reasoning"]) + blocks_of_type("thinking"),
-        function_calls,
-        function_outputs,
-        tool_items: function_calls
-            + function_outputs
-            + with_type(&["custom_tool_call", "custom_tool_call_output"]),
-        input_chars: match body.get("input") {
-            Some(Value::String(text)) => text.chars().count(),
-            _ => entries
-                .iter()
-                .filter_map(|entry| entry.get("content").or_else(|| entry.get("output")))
-                .map(text_chars)
-                .sum(),
+        stats: DebugRequestStats {
+            input_items: entries.len(),
+            tool_count: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            turn_count: user_messages,
+            user_messages,
+            assistant_messages: with_role("assistant"),
+            system_messages: with_role("system"),
+            developer_messages: with_role("developer"),
+            reasoning_items: with_type(&["reasoning"]) + blocks_of_type("thinking"),
+            function_calls,
+            function_outputs,
+            tool_items: function_calls
+                + function_outputs
+                + with_type(&["custom_tool_call", "custom_tool_call_output"]),
+            input_chars: match body.get("input") {
+                Some(Value::String(text)) => text.chars().count(),
+                _ => entries
+                    .iter()
+                    .filter_map(|entry| entry.get("content").or_else(|| entry.get("output")))
+                    .map(text_chars)
+                    .sum(),
+            },
+            instructions_chars: body
+                .get("instructions")
+                .or_else(|| body.get("system"))
+                .map_or(0, text_chars),
         },
-        instructions_chars: body
-            .get("instructions")
-            .or_else(|| body.get("system"))
-            .map_or(0, text_chars),
     }
 }
 
@@ -275,20 +272,16 @@ impl ResponseObserver {
         } else {
             self.error = error_message(&payload);
         }
-        let preview = preview_json_limited_with_images(&payload, PAYLOAD_PREVIEW_CHAR_LIMIT);
         self.emit(MonitorEventKind::FinalResponse {
             status: payload
                 .get("status")
                 .and_then(Value::as_str)
                 .map_or_else(|| self.status.as_u16().to_string(), str::to_string),
-            payload_preview: preview.text,
-            payload_truncated: preview.truncated,
-            payload_original_chars: preview.original_chars,
-            payload_entry_count: ["output", "choices", "content"]
+            entry_count: ["output", "choices", "content"]
                 .iter()
                 .find_map(|key| payload.get(*key).and_then(Value::as_array))
                 .map_or(0, Vec::len),
-            images: preview.images,
+            payload: PayloadPreview::of(&payload),
         });
     }
 
