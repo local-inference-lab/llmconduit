@@ -159,10 +159,10 @@ async fn hides_web_search_loop_and_sends_tool_result_to_next_round() {
 
 #[tokio::test]
 async fn web_search_emits_structured_results_event_for_anthropic_clients() {
-    // Regression: resp2chat ran Brave server-side but never told the client a
-    // search happened, so Claude Code reported "Did 0 searches" with no source
-    // chips. The engine must emit a `response.web_search_results` event the
-    // Anthropic converter turns into server_tool_use + web_search_tool_result.
+    // A client learns that a server-side search ran from the
+    // `response.web_search_results` event, which the Anthropic converter turns
+    // into `server_tool_use` and `web_search_tool_result` blocks. Claude Code
+    // counts searches and shows sources from those blocks.
     let upstream = MockUpstream::default();
     upstream
         .push_response(tool_call_response(
@@ -211,11 +211,11 @@ async fn web_search_emits_structured_results_event_for_anthropic_clients() {
 
 #[tokio::test]
 async fn web_search_continuation_round_relaxes_forced_tool_choice() {
-    // Regression: Claude Code forces `tool_choice` to the web_search server
-    // tool. The first upstream round must keep that forced choice, but the
-    // continuation round (after Brave results are injected) must relax to
-    // `auto` — otherwise vLLM/Kimi emits the final answer text into
-    // `function.arguments` and the turn fails with a JSON parse error.
+    // Claude Code forces `tool_choice` to the web-search server tool. The first
+    // upstream round keeps the forced choice, and the round after the search
+    // results relaxes it to `auto`. A forced choice in that round makes a vLLM
+    // Kimi backend write the answer text into `function.arguments`, which fails
+    // the turn with a JSON parse error.
     let upstream = MockUpstream::default();
     upstream
         .push_response(tool_call_response(

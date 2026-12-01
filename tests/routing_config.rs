@@ -1,11 +1,11 @@
-//! HTTP routing behaviors for gap G7 (claude-relay `test_config.py`), the
-//! gateway-driving half of the config port. The pure config/TOML resolution
-//! tests live in the sibling `tests/port_config.rs`; this file drives the full
-//! gateway with wiremock upstreams and asserts which upstream received the
-//! routed request and with what rewritten model.
+//! Requests sent through `strict_routing` and `model_routes` configurations,
+//! against wiremock upstreams. Each test asserts which upstream received the
+//! request and which model name it carried.
 //!
-//! See `tests/port_config.rs` for the precedence model these tests exercise:
-//! exact id > exact route > glob route > canonical key > default.
+//! Model resolution prefers an exact catalog id, then an exact route name,
+//! then a glob route, then a canonical-key match, then the default model.
+//! Parsing and resolution of the same configuration without a gateway is
+//! covered in `config_loading.rs`.
 
 mod common;
 
@@ -28,11 +28,6 @@ use wiremock::matchers::path;
 use axum::body::Body;
 use http::Request;
 
-// ---------------------------------------------------------------------------
-// Small route-target helpers: the repeated wiremock `/v1/models` + streaming
-// `/v1/chat/completions` setup, factored so each test states only what differs.
-// ---------------------------------------------------------------------------
-
 /// Mount a `/v1/models` catalog on `server` exposing exactly `ids`.
 async fn mount_models_catalog(server: &MockServer, ids: &[&str]) {
     let data: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
@@ -43,9 +38,9 @@ async fn mount_models_catalog(server: &MockServer, ids: &[&str]) {
         .await;
 }
 
-/// Mount an UNCONDITIONAL streaming `/v1/chat/completions` target that always
-/// answers with `chat_text_sse_body("chat", label)`. Used where the test asserts on
-/// hit COUNT (a target that must, or must not, be reached) rather than the body.
+/// Mount a streaming `/v1/chat/completions` target that answers every request
+/// with `chat_text_sse_body("chat", label)`. For tests that count whether a
+/// target was reached.
 async fn mount_chat_target(server: &MockServer, label: &str) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -58,9 +53,9 @@ async fn mount_chat_target(server: &MockServer, label: &str) {
         .await;
 }
 
-/// Mount a streaming `/v1/chat/completions` target that only matches when the
-/// request body carries `{"model": model}` — proving the leaf rewrote the model
-/// to `model` before dispatch. Replies with `chat_text_sse_body(id, label)`.
+/// Mount a streaming `/v1/chat/completions` target that matches only a request
+/// body carrying `{"model": model}`, the model name after rewriting. Replies
+/// with `chat_text_sse_body(id, label)`.
 async fn mount_chat_target_for_model(server: &MockServer, model: &str, id: &str, label: &str) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -119,10 +114,6 @@ async fn chat_post_hits(server: &MockServer) -> usize {
         })
         .count()
 }
-
-// ---------------------------------------------------------------------------
-// HTTP routing tests: glob match, exact-beats-glob, no-match -> default
-// ---------------------------------------------------------------------------
 
 fn strict_config(primary: &MockServer, secondary: Option<&MockServer>) -> Config {
     let mut config = common::test_config();
@@ -396,12 +387,11 @@ async fn strict_routing_blank_selects_first_nonempty_catalog() {
 
 /// A glob route (`claude-opus-*`) matches a request model and routes to the
 /// configured upstream, rewriting the model to the route's `upstream_model`.
-/// (claude-relay `test_resolve_backend_supports_glob_routes`.)
 #[tokio::test]
 async fn glob_route_matches_and_routes_to_configured_upstream() {
     let opus = MockServer::start().await;
-    // Route providers are NOT catalog providers, so no `/v1/models` mock is
-    // needed; only the dispatch endpoint matters. Match on the REWRITTEN model.
+    // A route's upstream is not asked for a model catalog, so only the chat
+    // endpoint is mounted. It matches on the rewritten model.
     mount_chat_target_for_model(&opus, "Kimi-K2.6", "chat-opus", "from-opus").await;
 
     let config = config_from_yaml(&format!(
@@ -423,14 +413,12 @@ model_routes:
     assert_eq!(chat_content(&body), Some("from-opus"));
 }
 
-/// T1: a routed model gets ITS OWN `template_family` override, not the request
-/// alias's. A route maps alias "glm-alias" to an opaque target "opaque-target".
-/// The alias's profile sets `template_family: kimi`; the TARGET's profile sets
-/// `template_family: deepseek`. Pre-T1 the engine resolved the family from the
-/// alias PRE-routing, so the alias's `kimi` bled onto the target (wrong family
-/// kwargs). Post-T1 the leaf resolves family from the FINAL provider model, so
-/// the target's `deepseek` wins — DeepSeek `enable_thinking` is injected and the
-/// Kimi `thinking` knob is absent.
+/// A routed model gets the `template_family` of the route's target, not of
+/// the request alias. A route maps the alias "glm-alias" to the target
+/// "opaque-target"; the alias's profile sets `template_family: kimi` and the
+/// target's profile sets `template_family: deepseek`. The family is resolved
+/// from the model the upstream receives, so DeepSeek `enable_thinking` is
+/// injected and the Kimi `thinking` knob is absent.
 #[tokio::test]
 async fn route_target_family_wins_over_alias_family_override() {
     let target = MockServer::start().await;
@@ -483,24 +471,23 @@ model_profiles:
     assert_eq!(posted.len(), 1, "exactly one upstream POST");
     let body: serde_json::Value = posted[0].body_json().expect("chat request json");
     assert_eq!(body["model"].as_str(), Some("opaque-target"));
-    // The TARGET's `deepseek` family applies (leaf resolved from the FINAL model).
+    // The target's `deepseek` family applies.
     assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     assert!(
         body["chat_template_kwargs"].get("thinking").is_none(),
-        "Kimi `thinking` from the alias's family override must NOT bleed onto the deepseek target (T1): {:?}",
+        "Kimi `thinking` from the alias's family override must NOT bleed onto the deepseek target: {:?}",
         body["chat_template_kwargs"]
     );
 }
 
 /// An exact catalog model id beats an overlapping glob route: the request goes
-/// to the catalog upstream, NOT the glob route target. (AGENTS.md "Exact model
-/// id wins"; claude-relay exact-before-glob.)
+/// to the catalog upstream, not to the glob route's target.
 #[tokio::test]
 async fn exact_catalog_id_beats_overlapping_glob_route() {
     let catalog = MockServer::start().await;
     let glob_target = MockServer::start().await;
 
-    // The catalog upstream exposes an exact model id that ALSO matches the glob.
+    // The catalog upstream lists an exact model id that also matches the glob.
     mount_models_catalog(&catalog, &["claude-opus-exact"]).await;
     mount_chat_target_for_model(
         &catalog,
@@ -510,7 +497,7 @@ async fn exact_catalog_id_beats_overlapping_glob_route() {
     )
     .await;
 
-    // The glob target must NEVER be hit for the exact id.
+    // The glob target is never reached for the exact id.
     mount_chat_target(&glob_target, "from-glob").await;
 
     let config = config_from_yaml(&format!(
@@ -543,15 +530,15 @@ model_routes:
 }
 
 /// A request model that matches no route and no catalog id falls back to the
-/// default (first model of the first non-empty provider catalog), NOT a glob
-/// route. (claude-relay `test_resolve_backend_falls_back_to_default_backend`.)
+/// default, the first model of the first non-empty provider catalog, and not
+/// to a glob route.
 #[tokio::test]
 async fn no_route_match_falls_back_to_default_catalog_model() {
     let catalog = MockServer::start().await;
     let glob_target = MockServer::start().await;
 
     mount_models_catalog(&catalog, &["default-model"]).await;
-    // Default model is the catalog's first id; the request model is rewritten to it.
+    // The default model is the catalog's first id; the request model is rewritten to it.
     mount_chat_target_for_model(&catalog, "default-model", "chat-default", "from-default").await;
     mount_chat_target(&glob_target, "from-glob").await;
 
@@ -711,8 +698,8 @@ model_routes:
     assert_eq!(chat_post_hits(&top_level).await, 1);
 }
 
-/// A `--model-route` CLI spec injects a route that successfully dispatches a
-/// matching request through the full gateway (parse + route end-to-end).
+/// A `--model-route` spec adds a route, and a matching request is dispatched
+/// to the route's upstream.
 #[tokio::test]
 async fn cli_model_route_injects_and_routes_request() {
     let target = MockServer::start().await;
@@ -733,14 +720,8 @@ async fn cli_model_route_injects_and_routes_request() {
     assert_eq!(chat_content(&body), Some("from-cli-route"));
 }
 
-// ---------------------------------------------------------------------------
-// Declaration-order regression (overlapping globs) through the routing path
-// ---------------------------------------------------------------------------
-
-/// End-to-end: with two OVERLAPPING globs, the FIRST declared glob wins for an
-/// ambiguous request model — and reversing the declaration flips the winner.
-/// This locks first-match-by-declaration-order through the real routing path,
-/// not alphabetical key order.
+/// Of two overlapping globs, the one declared first wins for a request model
+/// that matches both, and reversing the declaration reverses the winner.
 #[tokio::test]
 async fn overlapping_glob_first_declared_wins_through_routing() {
     async fn route_target(label: &'static str) -> MockServer {
@@ -772,14 +753,13 @@ async fn overlapping_glob_first_declared_wins_through_routing() {
         chat_content(&body).expect("content").to_string()
     }
 
-    // `claude-opus-*` declared first => it wins for `claude-opus-x`.
+    // `claude-opus-*` is declared first, so it wins for `claude-opus-x`.
     assert_eq!(
         winner_for_declaration(true).await,
         "from-opus",
         "first-declared overlapping glob must win"
     );
-    // Reverse the declaration => the broader `claude-*` now wins, proving order
-    // (not alphabetical sorting) decides.
+    // With the declaration reversed, the broader `claude-*` wins.
     assert_eq!(
         winner_for_declaration(false).await,
         "from-star",
@@ -787,23 +767,17 @@ async fn overlapping_glob_first_declared_wins_through_routing() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// MIXED mode: `upstreams` catalog AND `model_routes` configured together. The
-// engine must NOT pre-normalize a route-bound request model to the catalog
-// default before the routing client can dispatch the route.
-// ---------------------------------------------------------------------------
-
-/// (a) With BOTH a catalog upstream and a glob route, a request matching ONLY
-/// the glob (not any catalog id) routes to the glob target, NOT the catalog
-/// default. Without the engine route-aware normalization fix this would collapse
-/// to `default-model` and hit the catalog.
+/// With both a catalog upstream and a glob route configured, a request that
+/// matches the glob and no catalog id goes to the glob's target. The engine
+/// does not rewrite a route-bound model name to the catalog default before the
+/// routing client dispatches it.
 #[tokio::test]
 async fn mixed_mode_glob_route_beats_catalog_default() {
     let catalog = MockServer::start().await;
     let glob_target = MockServer::start().await;
 
     mount_models_catalog(&catalog, &["default-model"]).await;
-    // Catalog must NOT receive the routed chat request.
+    // The catalog upstream does not receive the routed chat request.
     mount_chat_target(&catalog, "from-catalog").await;
     mount_chat_target_for_model(&glob_target, "Kimi-K2.6", "chat-glob", "from-glob").await;
 
@@ -836,11 +810,10 @@ model_routes:
     );
 }
 
-/// (b) An EXACT route name beats a canonical-alias catalog match. The request
-/// model's canonical key (`kimik2`) matches the catalog id `kimi-k2`, but its
-/// exact name is a route — and exact-route precedence sits ABOVE canonical-key,
-/// so the route wins. Without the fix the engine would canonicalize to the
-/// catalog id and bypass the route.
+/// With both a catalog upstream and a route configured, an exact route name
+/// beats a canonical-key match in the catalog. The request model's canonical
+/// key (`kimik2`) matches the catalog id `kimi-k2`, but its exact name is a
+/// route name, so the request goes to the route's target.
 #[tokio::test]
 async fn mixed_mode_exact_route_name_beats_canonical_alias() {
     let catalog = MockServer::start().await;
@@ -850,7 +823,7 @@ async fn mixed_mode_exact_route_name_beats_canonical_alias() {
     mount_chat_target(&catalog, "from-catalog").await;
     mount_chat_target_for_model(&route_target, "routed-kimi", "chat-route", "from-route").await;
 
-    // Route name "Kimi K2" canonicalizes to `kimik2` == catalog `kimi-k2`.
+    // The route name "Kimi K2" has the canonical key `kimik2`, as the catalog id `kimi-k2` does.
     let config = config_from_yaml(&format!(
         r#"
 upstream_base_url: "http://unused.invalid/v1"
@@ -880,15 +853,11 @@ model_routes:
     );
 }
 
-// ---------------------------------------------------------------------------
-// Per-request model-resolution headers (debug aid for model mismatches)
-// ---------------------------------------------------------------------------
-
-/// A request for a model the backend does not serve falls back to the loaded
-/// model, and the response is tagged with `x-llmconduit-model` (served) plus
-/// `x-llmconduit-requested` (the original) so the mismatch is visible per
-/// request — un-throttled, unlike the engine WARN. An exact match tags only the
-/// served model and omits `x-llmconduit-requested`.
+/// A request for a model the backend does not serve falls back to the served
+/// model. The response carries `x-llmconduit-model` with the served model and
+/// `x-llmconduit-requested` with the requested one, so the mismatch is visible
+/// on every such response. A response for an exact match carries only
+/// `x-llmconduit-model`.
 #[tokio::test]
 async fn response_headers_expose_model_fallback() {
     let backend = MockServer::start().await;
@@ -923,7 +892,7 @@ async fn response_headers_expose_model_fallback() {
             .expect("request")
     };
 
-    // Mismatch: requested model is not served -> fallback + BOTH headers.
+    // The requested model is not served: fallback, and both headers.
     let mismatch = llmconduit::build_app(config.clone())
         .await
         .oneshot(request("claude-opus-4"))
@@ -939,7 +908,7 @@ async fn response_headers_expose_model_fallback() {
         Some("claude-opus-4")
     );
 
-    // Exact match: served model requested -> served tag only, no `requested`.
+    // The served model is requested: only `x-llmconduit-model`.
     let exact = llmconduit::build_app(config)
         .await
         .oneshot(request("served-model"))
@@ -953,21 +922,17 @@ async fn response_headers_expose_model_fallback() {
     assert_eq!(header(&exact, "x-llmconduit-requested"), None);
 }
 
-// ---------------------------------------------------------------------------
-// Per-model reasoning-effort map (applied at the upstream leaf)
-// ---------------------------------------------------------------------------
-
-/// End-to-end through the REAL upstream leaf: a request whose effort maps via a
-/// model profile's `reasoning_effort_map` reaches the backend as
-/// `chat_template_kwargs.reasoning_effort`, against the FINAL resolved model.
-/// The POST mock only fires when the body carries the mapped knob, so a 200 (vs
-/// wiremock's 404 on no-match) proves the map was applied at the leaf.
+/// A request whose effort is mapped by a model profile's
+/// `reasoning_effort_map` reaches the backend with
+/// `chat_template_kwargs.reasoning_effort` set, for the model the request
+/// resolves to. The chat mock matches only a body carrying the mapped value,
+/// and wiremock answers 404 otherwise, so a 200 shows that the map was applied.
 #[tokio::test]
 async fn reasoning_effort_map_reaches_backend_chat_template_kwargs() {
     let backend = MockServer::start().await;
     mount_models_catalog(&backend, &["GLM-test"]).await;
-    // Only matches when the leaf placed the mapped effort in chat_template_kwargs
-    // AND resolved the request model to the served backend model.
+    // Matches only when the mapped effort is in `chat_template_kwargs` and the
+    // request model was resolved to the served backend model.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_partial_json(json!({
@@ -997,8 +962,9 @@ model_profiles:
         backend.uri()
     ));
 
-    // Anthropic request with Claude Code's adaptive-thinking + output_config.effort=high,
-    // model unserved by the backend so it falls back to GLM-test.
+    // An Anthropic request with adaptive thinking and `output_config.effort:
+    // high`, for a model the backend does not serve, so it falls back to
+    // `GLM-test`.
     let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(

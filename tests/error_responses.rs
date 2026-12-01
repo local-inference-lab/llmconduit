@@ -134,13 +134,12 @@ async fn internal_error_detail_never_reaches_a_client_body() {
     }
 }
 
-/// E2a AC-1 + AC-3 (Anthropic surface), full HTTP fidelity: an image reaching a
-/// text-only vLLM backend is rejected with a 400 "not a multimodal model". The
-/// rejection surfaces as a structured Anthropic error event and leaves no state
-/// on the upstream, so the next, unrelated request is served. This drives the
-/// REAL leaf (`ReqwestUpstreamClient`) over wiremock via
-/// `build_app_with_gateway_and_options`, so it exercises the leaf's own status
-/// classification in `dispatch_chat_stream`, not a hand-built `AppError`.
+/// An image sent to a text-only vLLM backend is rejected by the upstream with
+/// a 400 "not a multimodal model". The Anthropic client receives a structured
+/// error event, and the upstream stays in service: the next, unrelated request
+/// is served. The test runs the network-backed upstream client against
+/// wiremock through `build_app_with_gateway_and_options`, so the status is
+/// classified by `dispatch_chat_stream`.
 #[tokio::test]
 async fn request_intrinsic_400_leaves_no_state_structured_anthropic_error() {
     let server = MockServer::start().await;
@@ -224,8 +223,8 @@ async fn request_intrinsic_400_leaves_no_state_structured_anthropic_error() {
     let anthropic_events = parse_anthropic_sse_events(&text);
     assert_sse_conformant(&anthropic_events, Surface::Error);
 
-    // AC-1 capstone: a SECOND, unrelated request must be served normally — the
-    // 400 was the request's fault and must leave the upstream in service.
+    // A second, unrelated request is served: the 400 was caused by the request
+    // and left the upstream in service.
     let second_body = json!({
         "model": "claude-3-5-sonnet-20241022",
         "max_tokens": 1024,
@@ -265,15 +264,12 @@ async fn request_intrinsic_400_leaves_no_state_structured_anthropic_error() {
     );
 }
 
-/// E2a AC-3 (Chat inbound format, streaming): a request-intrinsic 4xx must render as a
-/// structured SSE `error` data frame, never a raw abort or a masked 502 status on the
-/// overall (already-200) streaming response. The canonical `response.failed` -> Chat
-/// SSE `error` rendering (`adapters/chat_completions.rs`) never reads the error's
-/// upstream-failure kind (only `upstream.rs` does), so a plain
-/// `AppError::upstream(...)` shaped exactly like the real leaf's message reproduces
-/// the SAME rendering path a real request-intrinsic 4xx flows through — the
-/// wiremock-backed Anthropic test above covers the real leaf end-to-end; this covers
-/// the Chat egress converter.
+/// On a streaming Chat Completions response, an upstream 4xx caused by the
+/// request is rendered as an SSE `error` data frame on the response, whose
+/// status is already 200. The Chat converter renders `response.failed` without
+/// regard to the kind of upstream failure, so an `AppError::upstream(...)`
+/// with the message the upstream client produces takes the same rendering
+/// path as a real 4xx.
 #[tokio::test]
 async fn request_intrinsic_4xx_structured_terminal_chat_stream() {
     let upstream = MockUpstream::default();
@@ -329,11 +325,9 @@ async fn request_intrinsic_4xx_structured_terminal_chat_stream() {
     );
 }
 
-/// E2a AC-3 (Responses inbound format, streaming): canonical Responses IS the wire
-/// format here — a request-intrinsic 4xx must surface as `response.failed`, never a
-/// raw stream abort. Same kind-agnostic rendering argument as the Chat test above
-/// (canonical `response.failed` construction, `engine::failure_event`, never reads
-/// the error's upstream-failure kind either).
+/// On a streaming Responses response, an upstream 4xx caused by the request
+/// is reported as `response.failed`. `engine::failure_event` builds the event
+/// without regard to the kind of upstream failure.
 #[tokio::test]
 async fn request_intrinsic_4xx_structured_terminal_responses_stream() {
     let upstream = MockUpstream::default();

@@ -1,30 +1,19 @@
-//! Ported surface: config-loading (gap G7, claude-relay `test_config.py`).
+//! Configuration loading: `model_routes`, the `--model-route` flag, TOML
+//! files, and the resolved order of routes.
 //!
-//! claude-relay routed requests through a `model_routes` map (name -> backend
-//! URL + upstream model), supported glob route keys (`claude-opus-*`), a
-//! `--model-route NAME=URL[,UPSTREAM_MODEL]` CLI flag, and a TOML config file.
-//! llmconduit's native routing is catalog-driven (`canonical_model_key` over a
-//! YAML `upstreams` catalog), so these behaviors are adapted rather than
-//! transliterated:
+//! - A `model_routes` entry maps a request-model name, literal or glob, to an
+//!   upstream URL and an optional upstream model. Model resolution prefers an
+//!   exact catalog id, then an exact route name, then a glob route, then a
+//!   canonical-key match, then the default model.
+//! - `--model-route NAME=URL[,UPSTREAM_MODEL]` is merged after the file and
+//!   the environment and wins on a name conflict. A malformed spec is a startup
+//!   error.
+//! - A `.toml` file loads to the same `PersistedConfig` as the equivalent
+//!   YAML. Configuration is written as YAML only.
+//! - `template_family` resolves through the model-profile chain.
 //!
-//! - A `model_routes` entry becomes a synthetic routing upstream matched by
-//!   request-model NAME (possibly a glob), slotted in `RoutingModelCatalog::resolve`
-//!   strictly between an exact catalog model id and the canonical-key/default
-//!   fallbacks. PRECEDENCE: exact id > exact route > glob route > canonical key >
-//!   default — so an exact model id always beats an overlapping glob, matching
-//!   AGENTS.md "Exact model id wins" and claude-relay's exact-before-glob-before-
-//!   default.
-//! - `--model-route` parses to a persisted route merged AFTER the file and env
-//!   (CLI wins); a malformed spec is a clean startup `Err`, never a panic.
-//! - `.toml` config loads with identical semantics to the equivalent YAML
-//!   (`PersistedConfig` round-trips through both deserializers).
-//! - `template_family` (G2) still resolves through the profile chain — a
-//!   regression guard, since G7 touches the same config-resolution code.
-//!
-//! These are the PURE config-resolution tests (route parsing, precedence, TOML
-//! loading, serde round-trips). The gateway-driving HTTP routing tests — which
-//! mount wiremock upstreams and assert which one received the routed request —
-//! live in the sibling `tests/port_config_routing.rs`.
+//! These tests resolve configuration without starting a gateway. The tests
+//! that send requests through configured routes are in `routing_config.rs`.
 
 mod common;
 
@@ -37,10 +26,6 @@ use llmconduit::config::PersistedModelRoute;
 use llmconduit::config::load_persisted_config;
 use llmconduit::config::parse_model_route_spec;
 use llmconduit::config::write_persisted_config;
-
-// ---------------------------------------------------------------------------
-// Unit tests: route parsing + precedence + CLI + TOML + template_family guard
-// ---------------------------------------------------------------------------
 
 #[test]
 fn strict_routing_defaults_off_and_round_trips() {
@@ -62,8 +47,8 @@ fn strict_routing_defaults_off_and_round_trips() {
     }
 }
 
-/// claude-relay `test_parse_model_route_cli_spec`: `NAME=URL,UPSTREAM_MODEL`
-/// parses into a route with the URL and upstream model.
+/// `NAME=URL,UPSTREAM_MODEL` parses into a route with the URL and the upstream
+/// model.
 #[test]
 fn parses_model_route_cli_spec() {
     let (name, route) = parse_model_route_spec("claude-haiku=http://haiku:8000,Qwen2.5")
@@ -86,8 +71,8 @@ fn parses_model_route_cli_spec_without_upstream_model() {
     assert_eq!(route.upstream_model, None);
 }
 
-/// A malformed `--model-route` spec is a clean `Err` (no `=`, blank name, blank
-/// URL, or an unparseable URL) rather than a panic.
+/// A malformed `--model-route` spec is an `Err`: no `=`, a blank name, a blank
+/// URL, or a URL that does not parse.
 #[test]
 fn malformed_model_route_specs_return_clean_errors() {
     // Missing `=`.
@@ -100,8 +85,8 @@ fn malformed_model_route_specs_return_clean_errors() {
     assert!(parse_model_route_spec("claude-haiku=not a url").is_err());
 }
 
-/// A malformed CLI route surfaces from `Config::from_env_file_and_routes` as a
-/// startup `Err`, never a panic — the wiring path used by `main`.
+/// A malformed CLI route makes `Config::from_env_file_and_routes`, which
+/// `main` calls at startup, return an `Err`.
 #[test]
 fn malformed_cli_route_fails_config_resolution_cleanly() {
     let path = std::env::temp_dir().join(format!(
@@ -115,14 +100,14 @@ fn malformed_cli_route_fails_config_resolution_cleanly() {
     );
 }
 
-/// A `model_routes` table entry with a missing `upstream_base_url` is a clean
-/// config error, not a panic.
+/// A `model_routes` table entry without `upstream_base_url` is a configuration
+/// error.
 #[test]
 fn route_missing_base_url_is_config_error() {
     let persisted = PersistedConfig {
         model_routes: OrderedModelRoutes(vec![(
             "claude-x".to_string(),
-            // Table with no URL => missing upstream_base_url.
+            // A table without a URL.
             serde_yaml::from_str("upstream_model: Kimi-K2.6").expect("route table"),
         )]),
         ..PersistedConfig::default()
@@ -130,8 +115,8 @@ fn route_missing_base_url_is_config_error() {
     assert!(Config::from_persisted(&persisted).is_err());
 }
 
-/// Glob routes compile and are flagged; literal names are not. (Internal shape
-/// check that mirrors claude-relay `_is_glob_pattern` classification.)
+/// A route whose name is a glob pattern carries a compiled matcher; a literal
+/// name does not.
 #[test]
 fn resolves_glob_and_literal_routes() {
     let config = config_from_yaml(
@@ -161,8 +146,8 @@ model_routes:
     assert!(literal.glob.is_none(), "literal route has no glob matcher");
 }
 
-/// A bare-string route value is coerced to a URL-only route, mirroring
-/// claude-relay's str-or-table `_coerce_model_route`.
+/// A route given as a bare string is a route with that URL and no upstream
+/// model.
 #[test]
 fn route_bare_string_value_coerces_to_url() {
     let config = config_from_yaml(
@@ -178,8 +163,8 @@ model_routes:
     assert_eq!(route.upstream_model, None);
 }
 
-/// CLI `--model-route` merges AFTER the file and wins on a NAME conflict
-/// (documented resolution order: env/file < CLI).
+/// A `--model-route` is merged after the file and wins when the names
+/// conflict.
 #[test]
 fn cli_route_overrides_file_route_with_same_name() {
     let yaml = r#"
@@ -209,11 +194,9 @@ model_routes:
     assert_eq!(route.upstream_model.as_deref(), Some("CliModel"));
 }
 
-/// A CLI `--model-route` overrides a file route whose name differs ONLY in case,
-/// IN PLACE (position preserved) — `upsert` must compare names case-insensitively
-/// (trim + ASCII-case-insensitive), identical to route dispatch. Without this a
-/// `Claude-*` file route would shadow a `claude-*` CLI route, contradicting
-/// CLI-wins semantics.
+/// A `--model-route` replaces a file route whose name differs only in case,
+/// and the route keeps its position. Route names are compared the way routes
+/// are matched: trimmed and ASCII-case-insensitively.
 #[test]
 fn cli_route_overrides_file_route_case_insensitively_in_place() {
     let yaml = r#"
@@ -229,7 +212,7 @@ model_routes:
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&path, yaml).expect("write yaml");
-    // CLI route name differs only in case from the file route.
+    // The CLI route's name differs from the file route's only in case.
     let config = Config::from_env_file_and_routes(
         Some(&path),
         &["claude-*=http://from-cli:8000/v1,CliModel".to_string()],
@@ -237,30 +220,28 @@ model_routes:
     .expect("config");
     let _ = std::fs::remove_file(&path);
 
-    // The case-variant CLI route must REPLACE the file route, not add a second
-    // entry: still exactly two routes total.
+    // The CLI route replaces the file route, so there are still two routes.
     assert_eq!(
         config.model_routes.len(),
         2,
         "a case-only-different CLI route must override in place, not duplicate"
     );
-    // Position preserved: `alpha-model` first, the overridden glob second.
+    // Positions are kept: `alpha-model` first, the replaced glob second.
     let names: Vec<&str> = config
         .model_routes
         .iter()
         .map(|route| route.name.as_str())
         .collect();
     assert_eq!(names, vec!["alpha-model", "claude-*"]);
-    // The overridden route resolves to the CLI value.
+    // The replaced route carries the CLI value.
     let glob = &config.model_routes[1];
     assert!(glob.glob.is_some(), "still a glob route");
     assert_eq!(glob.upstream_base_url.as_str(), "http://from-cli:8000/v1");
     assert_eq!(glob.upstream_model.as_deref(), Some("CliModel"));
 }
 
-/// A `.toml` config deserializes into the SAME `PersistedConfig` as the
-/// equivalent YAML (claude-relay `test_load_proxy_config_reads_toml_routes`,
-/// adapted to llmconduit's schema).
+/// A `.toml` file deserializes into the same `PersistedConfig` as the
+/// equivalent YAML.
 #[test]
 fn toml_config_loads_identically_to_yaml() {
     let yaml = r#"
@@ -299,8 +280,8 @@ upstream_model = "Kimi-K2.6"
     );
 }
 
-/// The `.toml` extension is detected by `load_persisted_config` (byte-identical
-/// to loading the equivalent YAML through the file path).
+/// `load_persisted_config` reads a file with the `.toml` extension as TOML,
+/// and the result equals loading the equivalent YAML file.
 #[test]
 fn toml_file_extension_is_detected_on_load() {
     let toml = r#"
@@ -327,13 +308,12 @@ upstream_model = "Kimi-K2.6"
     );
 }
 
-/// Regression guard for G2: `template_family` still resolves through the profile
-/// chain after the G7 config changes. Exercised through the PUBLIC upstream-leaf
-/// seam (`finalize_request_for_backend`) — the path production runs — since the
-/// per-request resolution lives at the leaf, not on `Config`. The per-model
-/// `template_family` policy wins over the global override; an unmatched model
-/// falls back to the global value. The profiled model carries a NON-family name
-/// so the per-model `kimi` override (not name sniffing) is what drives injection.
+/// `template_family` resolves through the model-profile chain. A profile's
+/// `template_family` wins over the global one, and a model without a profile
+/// gets the global value. The profiled model's name matches no known family,
+/// so the injected kwargs come from the profile and not from the name. The
+/// result is observed through `finalize_request_for_backend`, where the
+/// resolution is applied to each request.
 #[test]
 fn template_family_still_resolves_through_profile_chain() {
     let config = config_from_yaml(
@@ -344,24 +324,22 @@ model_profiles:
     template_family: kimi
 "#,
     );
-    // Per-model `kimi` override -> Kimi `chat_template_kwargs` injected on the
-    // wire for `Router-X`, despite its non-Kimi name.
+    // The profile's `kimi` family injects Kimi `chat_template_kwargs` for
+    // `Router-X`, whose name is not a Kimi name.
     assert_eq!(
         leaf_family_chat_template_kwargs(&config, "Router-X"),
         serde_json::json!({"thinking": true, "preserve_thinking": true})
     );
-    // No per-model policy -> global `deepseek` override applies (`enable_thinking`).
+    // Without a profile, the global `deepseek` family applies (`enable_thinking`).
     assert_eq!(
         leaf_family_chat_template_kwargs(&config, "plain-model"),
         serde_json::json!({"enable_thinking": true})
     );
 }
 
-/// Resolve the family `chat_template_kwargs` the upstream LEAF injects for
-/// `backend_model`, via the PUBLIC seam: build the SAME finalization policies
-/// production builds (`BackendFinalizationPolicies::from_config`) and apply them
-/// through `finalize_request_for_backend` to an empty wire request. Returns the
-/// injected `chat_template_kwargs` object.
+/// The `chat_template_kwargs` that `finalize_request_for_backend` adds to an
+/// empty request for `backend_model`, under the policies
+/// `BackendFinalizationPolicies::from_config` builds from `config`.
 fn leaf_family_chat_template_kwargs(config: &Config, backend_model: &str) -> serde_json::Value {
     use llmconduit::models::chat::ChatCompletionRequest;
     use llmconduit::upstream::BackendChatRequest;
@@ -397,8 +375,8 @@ fn leaf_family_chat_template_kwargs(config: &Config, backend_model: &str) -> ser
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// `test_config` (no routes) still behaves as a non-routing gateway: this proves
-/// the routing-mode trigger does not engage without `upstreams`/`model_routes`.
+/// A configuration with neither `upstreams` nor `model_routes` is a single
+/// provider, not a routing configuration.
 #[test]
 fn empty_model_routes_does_not_engage_routing_mode() {
     let config = test_config();
@@ -406,17 +384,12 @@ fn empty_model_routes_does_not_engage_routing_mode() {
     assert!(config.upstreams.is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Declaration-order regression (overlapping globs): order, not sorting, decides
-// ---------------------------------------------------------------------------
-
-/// Resolved `model_routes` preserve DECLARATION order, not alphabetical order.
-/// `claude-opus-*` sorts AFTER `claude-*` alphabetically, so a `BTreeMap` would
-/// reorder them; the ordered structure keeps file order. Reversing the YAML
-/// flips the resolved order, proving declaration order (not sorting) decides.
+/// Resolved `model_routes` keep their declaration order. `claude-opus-*`
+/// sorts after `claude-*` alphabetically, and reversing the YAML reverses the
+/// resolved order.
 #[test]
 fn overlapping_glob_routes_preserve_declaration_order_not_alphabetical() {
-    // `claude-opus-*` declared FIRST, even though it sorts after `claude-*`.
+    // `claude-opus-*` is declared first although it sorts after `claude-*`.
     let opus_first = config_from_yaml(
         r#"
 model_routes:
@@ -437,7 +410,7 @@ model_routes:
         "declaration order must be preserved (a BTreeMap would sort claude-* first)"
     );
 
-    // Reversed declaration => reversed resolved order.
+    // The reversed declaration gives the reversed resolved order.
     let star_first = config_from_yaml(
         r#"
 model_routes:
@@ -455,18 +428,13 @@ model_routes:
     assert_eq!(names, vec!["claude-*", "claude-opus-*"]);
 }
 
-// ---------------------------------------------------------------------------
-// serde round-trip + duplicate-key handling for OrderedModelRoutes
-// ---------------------------------------------------------------------------
-
-/// `model_routes` written by `write_persisted_config` reload through
-/// `load_persisted_config` as a MAP, preserving values AND declaration order.
-/// Guards against the round-trip break where the routes serialized as a YAML
-/// sequence but only a map deserializes.
+/// `model_routes` written by `write_persisted_config` are read back by
+/// `load_persisted_config` with the same values in the same order. They are
+/// serialized as a map, the only form the deserializer accepts.
 #[test]
 fn model_routes_round_trip_through_write_and_reload_as_map() {
     let config = PersistedConfig {
-        // Declared in non-alphabetical order to also lock order across the trip.
+        // Declared in non-alphabetical order, to show that order survives the trip.
         model_routes: OrderedModelRoutes(vec![
             (
                 "claude-opus-*".to_string(),
@@ -490,7 +458,7 @@ fn model_routes_round_trip_through_write_and_reload_as_map() {
         ..PersistedConfig::default()
     };
 
-    // The serialized form must be a MAP (`name: route`), not a sequence.
+    // The serialized form is a map (`name: route`), not a sequence.
     let yaml = serde_yaml::to_string(&config).expect("serialize config");
     let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parse yaml");
     assert!(
@@ -523,9 +491,8 @@ fn model_routes_round_trip_through_write_and_reload_as_map() {
     );
 }
 
-/// Duplicate route keys collapse to last-wins (later value replaces the first,
-/// preserving the first position), matching CLI-override and claude-relay dict
-/// semantics — not silently keeping a shadowed first entry.
+/// When a route key appears twice, the later value replaces the first and
+/// keeps the first position.
 #[test]
 fn duplicate_route_keys_collapse_to_last_wins() {
     let config = config_from_yaml(
@@ -555,12 +522,7 @@ model_routes:
     assert_eq!(route.upstream_model.as_deref(), Some("SecondModel"));
 }
 
-// ---------------------------------------------------------------------------
-// `.toml` is read-only: `configure` writes YAML, `.toml` is never written
-// ---------------------------------------------------------------------------
-
-/// Writing a config to a `.toml` path is rejected cleanly (not a panic) and
-/// never produces a file — `configure` writes YAML, `.toml` is read-only.
+/// Writing a configuration to a `.toml` path is an error and creates no file.
 #[test]
 fn writing_config_to_toml_path_errors_and_creates_no_file() {
     let path = std::env::temp_dir().join(format!(

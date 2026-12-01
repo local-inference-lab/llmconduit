@@ -1,22 +1,19 @@
-//! Acceptance tests for the upstream SSE per-frame DoS guard (gap G6), exercised
-//! through the real `ReqwestUpstreamClient` upstream-read path.
+//! The per-frame size limit on an upstream SSE response, through
+//! `ReqwestUpstreamClient`.
 //!
-//! llmconduit reads the UPSTREAM SSE response via
-//! `response.bytes_stream().eventsource()` in `upstream::stream_success_response`.
-//! The `eventsource-stream` parser accumulates every byte it receives into an
-//! internal buffer and only flushes on an SSE event boundary (a blank line); it
-//! does NOT cap that buffer, so a hostile/buggy upstream streaming an oversized
-//! or never-terminated frame would grow memory without bound. The configured inbound cap in
-//! `http.rs` is the INBOUND request-body limit and does not cover this
-//! response-read path. We therefore wrap the byte stream in a configurable
-//! per-frame ceiling (`sse_guard::SseFrameGuard`, default 8 MiB, env
-//! `LLMCONDUIT_MAX_SSE_FRAME_BYTES`) that rejects an over-cap frame as a clean
-//! `AppError` before the parser over-accumulates.
+//! The gateway reads an upstream response with
+//! `response.bytes_stream().eventsource()` in
+//! `upstream::stream_success_response`. The `eventsource-stream` parser
+//! buffers every byte until an event boundary (a blank line) and has no limit
+//! of its own, so the byte stream is wrapped in `sse_guard::SseFrameGuard`,
+//! which fails the stream with an `AppError` when one frame exceeds
+//! `max_sse_frame_bytes` (8 MiB by default, `LLMCONDUIT_MAX_SSE_FRAME_BYTES`).
+//! The limit on inbound request bodies in `http.rs` does not apply to this
+//! path.
 //!
-//! The guard's byte-accounting state machine is unit-tested white-box in
-//! `src/sse_guard.rs`; these tests prove the guard is WIRED into the real client
-//! end-to-end through `eventsource()` — normal streaming is unaffected and an
-//! oversized frame surfaces as an error rather than a silent truncation.
+//! The guard's byte accounting is unit-tested in `src/sse_guard`. These tests
+//! show that the guard is part of the client's read path: a normal stream is
+//! unaffected, and an oversized frame is an error and not a truncated stream.
 
 use futures::StreamExt;
 use llmconduit::models::chat::ChatCompletionRequest;
@@ -123,11 +120,9 @@ async fn real_upstream_normal_stream_is_unaffected() {
     assert_eq!(contents, vec!["hello".to_string(), " world".to_string()]);
 }
 
-/// An oversized SINGLE upstream SSE frame surfaces as an `AppError` through the
-/// real client's `eventsource()` chain — proving the `SseFrameGuard` is wired
-/// into `stream_success_response`, not merely tested in isolation. The frame is
-/// well-formed SSE but its single data line exceeds the configured cap, so it is
-/// rejected before the parser can buffer the whole thing.
+/// A single upstream SSE frame over the limit is an `AppError` from the
+/// client's stream. The frame is well-formed SSE, but its one data line is
+/// longer than the configured limit.
 #[tokio::test]
 async fn real_upstream_oversized_frame_is_rejected_as_error() {
     let server = MockServer::start().await;

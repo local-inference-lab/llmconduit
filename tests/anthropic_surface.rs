@@ -22,12 +22,10 @@ use serde_json::Map as JsonMap;
 use serde_json::json;
 use tower::ServiceExt;
 
-/// Task 0B1: prove the conformance harness is reachable from THIS integration
-/// crate at the public path `llmconduit::adapters::responses_to_anthropic::
-/// conformance` -- the same path later phases (C1-T5) will use together with
-/// `parse_anthropic_sse_events` to assert real `/v1/messages` SSE output.
-/// Hand-built JSON, NOT real converter output (the converter is not wired to
-/// the harness yet).
+/// The conformance harness at
+/// `llmconduit::adapters::responses_to_anthropic::conformance` accepts a
+/// hand-built sequence of SSE event payloads, the form
+/// `parse_anthropic_sse_events` returns for a `/v1/messages` stream.
 #[test]
 fn conformance_harness_accepts_hand_built_sse_events() {
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
@@ -127,7 +125,7 @@ async fn anthropic_messages_streams_text_response() {
     assert!(body_text.contains("Hello"), "missing text content");
     assert!(body_text.contains(" there"), "missing second text delta");
     let anthropic_events = parse_anthropic_sse_events(&body_text);
-    // C1: exactly ONE terminal message_delta, never a progressive one.
+    // The stream has exactly one `message_delta`, the terminal one.
     let message_deltas: Vec<&serde_json::Value> = anthropic_events
         .iter()
         .filter(|event| event["type"] == "message_delta")
@@ -142,7 +140,7 @@ async fn anthropic_messages_streams_text_response() {
     assert_eq!(message_delta["usage"]["input_tokens"], 12);
     assert_eq!(message_delta["usage"]["output_tokens"], 5);
 
-    // T5: full harness proof, real gateway/HTTP output, TextOnly surface.
+    // The stream satisfies the conformance invariants of a text-only message.
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
     use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
     assert_sse_conformant(&anthropic_events, Surface::TextOnly);
@@ -213,8 +211,8 @@ async fn anthropic_messages_streams_nested_thinking_response() {
             && event["delta"]["type"] == "text_delta"
             && event["delta"]["text"] == "Answer"
     }));
-    // C1: exactly ONE terminal message_delta, never a progressive one --
-    // including while thinking deltas were streaming.
+    // The stream has exactly one `message_delta`, the terminal one, also when
+    // thinking deltas were streamed.
     let message_deltas: Vec<&serde_json::Value> = anthropic_events
         .iter()
         .filter(|event| event["type"] == "message_delta")
@@ -237,7 +235,8 @@ async fn anthropic_messages_streams_nested_thinking_response() {
         message_deltas[0]
     );
 
-    // T5: full harness proof, real gateway/HTTP output, ReasoningText surface.
+    // The stream satisfies the conformance invariants of a message with
+    // reasoning and text.
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
     use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
     assert_sse_conformant(&anthropic_events, Surface::ReasoningText);
@@ -517,8 +516,7 @@ async fn anthropic_messages_streams_tool_use_response() {
         .collect();
     assert_eq!(json_deltas, vec![r#"{"loc"#, r#"ation":"Seattle"}"#]);
 
-    // T5: full harness proof, real gateway/HTTP output, ClientToolUse surface
-    // (deliberately not web_search -- see `conformance::Surface::ClientToolUse`).
+    // The stream satisfies the conformance invariants of a client tool call.
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
     use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
     assert_sse_conformant(&anthropic_events, Surface::ClientToolUse);
@@ -526,14 +524,11 @@ async fn anthropic_messages_streams_tool_use_response() {
 
 #[tokio::test]
 async fn anthropic_messages_streams_web_search_response() {
-    // T5: WebSearch surface, full gateway/HTTP path -- a real server-side
-    // web-search round-trip (round 1: model calls `web_search`; the gateway
-    // executes it via `MockSearch` and re-invokes upstream; round 2: the text
-    // answer) through the actual `/v1/messages` streaming endpoint. Proves the
-    // Anthropic converter's `server_tool_use` + `web_search_tool_result` blocks
-    // are wire-conformant end to end, not just at the unit level (mirrors the
-    // engine-level `web_search_emits_structured_results_event_for_anthropic_clients`
-    // above, but through the HTTP/Anthropic-egress layer).
+    // A server-side web search through the streaming `/v1/messages` endpoint. In
+    // round 1 the model calls `web_search`; the gateway runs the search with
+    // `MockSearch` and calls the upstream again; round 2 is the text answer. The
+    // `server_tool_use` and `web_search_tool_result` blocks of the Anthropic
+    // stream are checked on the wire.
     let upstream = MockUpstream::default();
     upstream
         .push_response(tool_call_response(
@@ -604,7 +599,7 @@ async fn anthropic_messages_streams_web_search_response() {
         "missing the post-search text answer: {anthropic_events:?}"
     );
 
-    // T5: full harness proof, real gateway/HTTP output, WebSearch surface.
+    // The stream satisfies the conformance invariants of a web-search message.
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
     use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
     assert_sse_conformant(&anthropic_events, Surface::WebSearch);

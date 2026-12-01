@@ -1,27 +1,22 @@
-//! Ported surface: pre-flight context budgeting (gap G3, claude-relay
-//! `_completion_token_margin` / `_cap_max_completion_tokens` / `ContextWindowError`).
+//! Context budgeting before a request is sent upstream.
 //!
-//! claude-relay capped an EXPLICITLY-requested completion budget down to
-//! `(context_limit - input_tokens - 128)` before calling upstream, and rejected
-//! requests whose input already exhausts the context window. llmconduit mirrors
-//! this in `Gateway::stream_responses` as a single pre-spawn seam: when the
-//! upstream catalog reports a context length for the resolved model, an explicit
-//! `max_output_tokens` is capped down (never raised, never synthesized), and a
-//! clear input overflow returns a 400 before any upstream chat POST is made.
+//! When the upstream reports a context length for the resolved model,
+//! `Gateway::stream_responses` caps an explicit `max_output_tokens` to
+//! `context_limit - estimated_input_tokens - 128`. The cap only lowers a
+//! requested value: it never raises one and never adds one to a request that
+//! has none. A request whose estimated input alone exceeds the window is still
+//! sent, because the estimate is approximate.
 //!
-//! G3 is deliberately the proactive complement to G1 (reactive shrink-and-retry,
-//! covered in `port_errors.rs`). Option B: the pre-flight estimate is computed
-//! over the LOWERED upstream payload (`LoweredTurn`), not the canonical request,
-//! so no canonical field can inflate it. These tests therefore compute the
-//! expected budget from the `ChatCompletionRequest` the mock upstream ACTUALLY
-//! RECEIVED — `available = context − ceil(bytes(recorded messages+tools+lowered
-//! scalars)/4) − 128` — so they track the real payload and survive future
-//! lowering changes rather than hard-mirroring the estimator.
+//! The input estimate is computed over the lowered upstream payload, not over
+//! the Responses request, so fields that lowering drops cost nothing. The
+//! tests compute the expected budget from the `ChatCompletionRequest` the mock
+//! upstream received: `available = context - ceil(bytes(messages + tools +
+//! response_format) / 4) - 128`.
 //!
-//! Tests 1-3 drive the in-process gateway with `MockUpstream` and inspect the
-//! recorded upstream request. The reject test goes through the full HTTP layer
-//! (wiremock upstream) to prove the overflow 400 is surfaced and ZERO chat POSTs
-//! are issued.
+//! The first tests drive the in-process gateway with `MockUpstream` and inspect
+//! the recorded request. The last three go through the HTTP layer with a
+//! wiremock upstream. Shrinking a budget after an upstream overflow error is
+//! covered in `context_overflow_retry.rs`.
 
 mod common;
 
@@ -56,21 +51,18 @@ use llmconduit::models::responses::ToolSpec;
 
 const MARGIN: i64 = 128;
 
-/// INDEPENDENT oracle for `engine::estimate_input_tokens` (T9: no longer calls
-/// the production `estimate_request_from_lowered`). It builds the SAME common
-/// base the estimator counts: the recorded `messages`/`tools`/`response_format`,
-/// the run_turn seam's default `tool_choice:"auto"`, and lower-bound-safe EMPTY
-/// additives (no `model`/`reasoning_effort`/`max_output_tokens`/scalars/
-/// `extra_body` — matching the estimator's lower-bound omissions). It runs that
-/// through `sanitize_chat_request` (the terminal leaf transform, the one shared
-/// seam) and counts `ceil(bytes/4)`. Constructing the request literal here
-/// (rather than calling the production builder) makes the oracle INDEPENDENT:
-/// if the estimator's construction drifts, the expected budget diverges and the
-/// test fails, so the self-referential loop (G3 MEDIUM #19) is broken.
+/// An estimate of the input tokens of `recorded` that does not call
+/// `engine::estimate_input_tokens`. It builds the request the estimator counts:
+/// the recorded `messages`, `tools` and `response_format`, `tool_choice:
+/// "auto"`, and nothing else besides the model. It passes that through
+/// `sanitize_chat_request`, the last transform before a request is sent, and
+/// counts `ceil(bytes / 4)`. Because the request is constructed here, a change
+/// in what the estimator counts makes the expected budget differ and the tests
+/// fail.
 fn estimate_from_recorded(recorded: &ChatCompletionRequest, flatten_content: bool) -> i64 {
     let request = ChatCompletionRequest {
-        // Lower-bound-safe additives, matching the estimator: the real `model`
-        // (on the wire, so counting it is safe), everything else empty/None.
+        // Only the model is carried over. The estimator omits every other scalar,
+        // which can only make its estimate smaller.
         model: recorded.model.clone(),
         reasoning_effort: None,
         max_output_tokens: None,
@@ -80,16 +72,16 @@ fn estimate_from_recorded(recorded: &ChatCompletionRequest, flatten_content: boo
         presence_penalty: None,
         stop: None,
         extra_body: std::collections::BTreeMap::new(),
-        // Common base from the recorded (lowered + sanitized) request:
+        // The parts of the recorded request that the estimator counts.
         messages: recorded.messages.clone(),
         tools: recorded.tools.clone(),
         response_format: recorded.response_format.clone(),
-        // Mirror the run_turn seam's default; `sanitize_chat_request` clears it
-        // when there are no tools.
+        // The engine's default. `sanitize_chat_request` clears it when there are no
+        // tools.
         tool_choice: Some(json!("auto")),
         stream: true,
-        // The estimator omits this request/config-dependent typed field; it is
-        // an additive leaf concern and cannot make the estimate smaller.
+        // The estimator omits this field, which depends on the request and the
+        // configuration.
         parallel_tool_calls: None,
         stream_options: Some(llmconduit::models::chat::StreamOptions {
             include_usage: true,
@@ -102,9 +94,8 @@ fn estimate_from_recorded(recorded: &ChatCompletionRequest, flatten_content: boo
     bytes.div_ceil(4) as i64
 }
 
-/// Minimal valid chat-completion SSE body for wiremock upstreams in the routing
-/// G3 test: one content chunk + a usage chunk + `[DONE]`. Just enough for the
-/// non-streaming `/v1/responses` path to complete without an upstream-error 502.
+/// A chat-completion SSE body for a wiremock upstream: one content chunk that
+/// carries the finish reason and usage, then `[DONE]`.
 fn minimal_chat_sse_body() -> String {
     let chunk = json!({
         "id": "chat-1",
@@ -118,15 +109,16 @@ fn minimal_chat_sse_body() -> String {
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
-/// Run a single non-tool turn through the gateway with a known per-model context
-/// limit, and return the `ChatCompletionRequest` the upstream actually received.
+/// Run a single turn without tools through the gateway with a known context
+/// limit for the model, and return the `ChatCompletionRequest` the upstream
+/// received.
 async fn recorded_upstream_request(
     request: ResponsesRequest,
     context_limit: i64,
 ) -> ChatCompletionRequest {
     let upstream = MockUpstream::default();
-    // Register the model in the catalog so it resolves to itself and carries the
-    // context limit (ids + limits come from one snapshot in production).
+    // The model is listed in the catalog so that it resolves to itself and
+    // carries the context limit.
     upstream.set_supported_models([request.model.clone()]).await;
     upstream
         .set_context_limits([(request.model.clone(), context_limit)])
@@ -151,7 +143,7 @@ async fn recorded_upstream_request(
     requests.remove(0)
 }
 
-/// Convenience: the capped `max_output_tokens` the upstream received.
+/// The `max_output_tokens` the upstream received for `request`.
 async fn recorded_max_output_tokens(request: ResponsesRequest, context_limit: i64) -> Option<i64> {
     recorded_upstream_request(request, context_limit)
         .await
@@ -160,23 +152,21 @@ async fn recorded_max_output_tokens(request: ResponsesRequest, context_limit: i6
 
 #[tokio::test]
 async fn preflight_margin_is_fixed_128() {
-    // Known context, explicit budget far above what fits: the sent budget must
-    // equal context - estimated_input - 128 (estimate taken from the recorded
-    // lowered payload), proving the reserve is exactly 128.
+    // With a known context and a requested budget far above what fits, the sent
+    // budget equals context - estimated input - 128.
     let mut request = base_request(vec![user_message("hello world")]);
     request.max_output_tokens = Some(1_000_000);
     let context_limit = 65_536;
 
     let recorded = recorded_upstream_request(request, context_limit).await;
-    // test_config has flatten_content = true.
+    // `test_config` has `flatten_content` set.
     let expected = context_limit - estimate_from_recorded(&recorded, true) - MARGIN;
     assert_eq!(recorded.max_output_tokens, Some(expected));
 }
 
 #[tokio::test]
 async fn preflight_keeps_lower_explicit_max_tokens() {
-    // Requested budget is BELOW the available budget => left unchanged (G3 only
-    // caps down, never raises).
+    // A requested budget below the available budget is left unchanged.
     let mut request = base_request(vec![user_message("hello world")]);
     request.max_output_tokens = Some(256);
     let context_limit = 65_536;
@@ -192,10 +182,9 @@ async fn preflight_keeps_lower_explicit_max_tokens() {
 
 #[tokio::test]
 async fn preflight_caps_explicit_max_tokens_to_available() {
-    // Requested budget is ABOVE the available budget => reduced to exactly the
-    // available budget. We size the request first, run it, then re-derive the
-    // expected available from the recorded payload (the request's own
-    // max_output_tokens does not enter the estimate).
+    // A requested budget above the available budget is reduced to exactly the
+    // available budget. The expected value is derived from the recorded payload;
+    // the request's own `max_output_tokens` is not part of the estimate.
     let mut request = base_request(vec![user_message("hello world")]);
     request.max_output_tokens = Some(1_000_000);
     let context_limit = 2_048;
@@ -203,19 +192,15 @@ async fn preflight_caps_explicit_max_tokens_to_available() {
     let recorded = recorded_upstream_request(request, context_limit).await;
     let available = context_limit - estimate_from_recorded(&recorded, true) - MARGIN;
     assert!(available > 0, "test precondition: some budget remains");
-    // 1_000_000 is far above `available`, so the cap must reduce it to exactly
-    // `available`.
+    // 1_000_000 is far above `available`, so the cap reduces it to `available`.
     assert_eq!(recorded.max_output_tokens, Some(available));
 }
 
 #[tokio::test]
 async fn preflight_image_generation_tool_does_not_change_budget() {
-    // Class guard for the recurring "phantom stripped-tool bytes" finding: the
-    // estimator counts the LOWERED upstream tool set, and `lower_tools` strips
-    // `image_generation` to nothing. So an image_generation tool must charge
-    // ZERO budget bytes — the cap must be identical with and without it, and it
-    // must never trip a false pre-flight 400. Counting the raw `ToolSpec` would
-    // inflate the estimate and break this.
+    // The estimator counts the lowered tool set, and lowering drops an
+    // `image_generation` tool. The tool therefore costs nothing: the cap is the
+    // same with and without it, and it never causes a rejection.
     let context_limit = 4_096;
 
     let without_tool = {
@@ -241,11 +226,9 @@ async fn preflight_image_generation_tool_does_not_change_budget() {
 
 #[tokio::test]
 async fn preflight_image_generation_call_in_input_does_not_change_budget() {
-    // Class guard for the INPUT side: `lower_request` drops
-    // `ResponseItem::ImageGenerationCall` (the only `=> {}` arm), so the
-    // conservative estimator excludes it. Its presence in input must charge ZERO
-    // budget bytes — identical cap with and without it, and never a false 400.
-    // This would fail under an estimator that serialized the raw `request.input`.
+    // Lowering drops `ResponseItem::ImageGenerationCall`, so an image-generation
+    // call in the input costs nothing: the cap is the same with and without it,
+    // and it never causes a rejection.
     let context_limit = 4_096;
     let big_result = "x".repeat(50_000); // large field that, if counted, would shrink the cap
 
@@ -277,11 +260,9 @@ async fn preflight_image_generation_call_in_input_does_not_change_budget() {
 
 #[tokio::test]
 async fn preflight_reasoning_summary_does_not_change_budget() {
-    // Field-level class guard: lowering keeps only `reasoning_effort`, dropping
-    // `reasoning.summary`. Because the estimate is computed over the LOWERED
-    // payload, a large `reasoning.summary` must charge ZERO budget bytes —
-    // identical cap with and without it, never a false 400. A canonical-request
-    // estimator (serializing `request.reasoning`) would over-count here.
+    // Lowering keeps `reasoning.effort` and drops `reasoning.summary`, so a large
+    // summary costs nothing: the cap is the same with and without it, and it
+    // never causes a rejection.
     let context_limit = 4_096;
 
     let without_summary = {
@@ -308,17 +289,15 @@ async fn preflight_reasoning_summary_does_not_change_budget() {
 
 #[tokio::test]
 async fn preflight_multipart_text_budgets_like_flattened_string() {
-    // Terminal-layer guard: the leaf's `sanitize_chat_request` flattens a
-    // text-only multi-part `Message.content` array to a bare "a\nb" string
-    // before POSTing. The estimate counts the POST-sanitize body, so a multi-part
-    // message must budget IDENTICALLY to its already-flattened-string equivalent
-    // and must not trip a false 400. A pre-sanitize estimate would count the
-    // `{"type":"text",...}` array-wrapper bytes and diverge near the boundary.
+    // `sanitize_chat_request` flattens a content array of text parts to a single
+    // "a\nb" string before the request is sent. The estimate counts the flattened
+    // body, so a message of several text parts gets the same budget as the
+    // equivalent single string.
     let context_limit = 8_192;
     let part_a = "A".repeat(2_000);
     let part_b = "B".repeat(2_000);
 
-    // Multi-part: two InputText parts -> lowered to a content array -> flattened.
+    // Two `InputText` parts, lowered to a content array and then flattened.
     let multipart_budget = {
         let mut request = base_request(vec![ResponseItem::Message {
             id: None,
@@ -337,7 +316,7 @@ async fn preflight_multipart_text_budgets_like_flattened_string() {
         recorded_max_output_tokens(request, context_limit).await
     };
 
-    // Flattened-string equivalent: one InputText whose text is the join.
+    // One `InputText` whose text is the two parts joined.
     let flattened_budget = {
         let mut request = base_request(vec![user_message(&format!("{part_a}\n{part_b}"))]);
         request.max_output_tokens = Some(1_000_000);
@@ -354,7 +333,7 @@ async fn preflight_multipart_text_budgets_like_flattened_string() {
     );
 }
 
-/// Non-streaming `/v1/responses` config pointed at a wiremock upstream.
+/// A configuration whose upstream is the wiremock server at `server_uri`.
 fn config_for(server_uri: &str) -> Config {
     Config {
         upstream_base_url: v1_url(server_uri),
@@ -365,11 +344,9 @@ fn config_for(server_uri: &str) -> Config {
 
 #[tokio::test]
 async fn preflight_defers_estimated_context_exhaustion_to_upstream() {
-    // The model reports a small context window, and the input is sized so the
-    // LOWERED payload + the fixed 128 margin exceeds it. The non-streaming
-    // request must get a 400 and the upstream must see ZERO chat POSTs. Using a
-    // context (256) larger than the margin alone exercises the INPUT-size path,
-    // not just margin > context.
+    // The model reports a context window of 256 tokens, and the estimated input
+    // plus the 128-token margin exceeds it. The estimate is approximate, so the
+    // request is still sent and the upstream decides whether the prompt fits.
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -380,8 +357,7 @@ async fn preflight_defers_estimated_context_exhaustion_to_upstream() {
         .mount(&server)
         .await;
 
-    // Mounted so the approximate local estimate can defer to the provider's
-    // tokenizer instead of rejecting a potentially compressible prompt.
+    // The upstream accepts the request.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(
@@ -392,8 +368,8 @@ async fn preflight_defers_estimated_context_exhaustion_to_upstream() {
         .mount(&server)
         .await;
 
-    // ~900-char input => lowered user message ~225+ est tokens; + 128 margin
-    // comfortably exceeds the 256 context window.
+    // An input of about 900 characters lowers to a user message of at least 225
+    // estimated tokens, which with the 128-token margin exceeds the window.
     let big_input = "overflow ".repeat(100);
     let app = llmconduit::build_app(config_for(&server.uri())).await;
     let response = app
@@ -432,11 +408,10 @@ async fn preflight_defers_estimated_context_exhaustion_to_upstream() {
     );
 }
 
-/// T9: in ROUTING mode, G3 budgeting reads the candidate's context limit from
-/// the routing layer's `BackendCandidatePlan` (per-provider `/v1/models`), not
-/// the pre-routing engine union catalog. A routing provider whose primary
-/// reports a context window must cap an explicit `max_output_tokens` to that
-/// window minus the estimated input and the fixed 128 margin.
+/// With `upstreams` configured, budgeting reads the context limit of the
+/// selected provider from the routing layer's `BackendCandidatePlan`, which is
+/// built from that provider's `/v1/models`. An explicit `max_output_tokens` is
+/// capped to the provider's window minus the estimated input and the margin.
 #[tokio::test]
 async fn preflight_routing_caps_against_provider_context_window() {
     let server = MockServer::start().await;
@@ -485,12 +460,10 @@ async fn preflight_routing_caps_against_provider_context_window() {
         200,
         "request within the routed window must succeed"
     );
-    // The upstream POST the wiremock received carries the CAPPED budget. The
-    // independent oracle (estimate from the recorded request) is not available
-    // here (no in-process mock), so assert the cap is bounded by the window:
-    // it must be < context (4_096) and > 0, proving budgeting fired against the
-    // routing provider's reported window rather than no-opping or using the
-    // huge request value.
+    // The request the wiremock upstream received carries the capped budget. No
+    // recorded `ChatCompletionRequest` is available here to compute the exact
+    // value from, so the cap is checked to lie between zero and the provider's
+    // window of 4_096.
     let chat_posts: Vec<_> = server
         .received_requests()
         .await
@@ -511,15 +484,11 @@ async fn preflight_routing_caps_against_provider_context_window() {
     );
 }
 
-/// T9 HIGH-fix guard: in top-level-failover mode (`fallback_upstreams` set, no
-/// `upstreams`/`model_routes`), `is_plain_single_provider()` is FALSE, so the
-/// engine-union catalog is NOT a budgeting fallback. The `FailoverUpstreamClient`
-/// candidate plan carries `None` limits (it does not load `/v1/models`), so
-/// budgeting must NO-OP — even though the primary's `/v1/models` reports a
-/// window (the engine union WOULD have it). This distinguishes the candidate-
-/// plan path from the pre-T9 engine-union path: pre-T9 budgeted against the
-/// engine union for `resolved_model` and would CAP here; post-T9 it no-ops
-/// (G1 reactive retry stays the net for the failover chain).
+/// With top-level `fallback_upstreams` and no `upstreams` or `model_routes`,
+/// `is_plain_single_provider()` is false and the candidate plan of
+/// `FailoverUpstreamClient` carries no context limits. Budgeting then does
+/// nothing, even though the primary's `/v1/models` reports a window, and an
+/// upstream overflow error is left to the shrink-and-retry path.
 #[tokio::test]
 async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
     let server = MockServer::start().await;
@@ -545,8 +514,8 @@ async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
         upstream_model: Some("fallback-model".to_string()),
         ..fallback_upstream_config("fallback", v1_url(&server.uri()))
     }];
-    // The primary also serves (top-level fallback_upstreams ⇒ FailoverUpstreamClient
-    // with the primary as provider 0 + the fallback as provider 1).
+    // Top-level `fallback_upstreams` make the primary the first provider of a
+    // `FailoverUpstreamClient` and the fallback the second.
     assert!(!config.is_plain_single_provider());
 
     let app = llmconduit::build_app(config).await;
@@ -586,8 +555,7 @@ async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
     assert_eq!(chat_posts.len(), 1, "exactly one upstream chat POST");
     let posted: serde_json::Value =
         serde_json::from_slice(&chat_posts[0].body).expect("posted json");
-    // Budgeting no-op'd: the huge request value flows through UNCAPPED. (G3
-    // never synthesizes a cap; G1 reactive retry handles overflow downstream.)
+    // Budgeting did nothing: the requested value is sent uncapped.
     assert_eq!(
         posted["max_tokens"].as_i64(),
         Some(1_000_000),

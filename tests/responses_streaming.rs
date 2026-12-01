@@ -494,20 +494,14 @@ async fn responses_returns_non_streaming_json_while_streaming_upstream() {
     assert_eq!(requests[0].stream, true);
 }
 
-/// CR1.1 (code review, Round 1): `engine.rs::created_event` stamps
-/// `estimated_input_tokens` onto the CANONICAL `response.created` event as an
-/// internal transport hint solely for the Anthropic streaming egress
-/// (`AnthropicStreamConverter::handle_created` seeds `message_start` from
-/// it). `http.rs::stream_responses_response` is a RAW byte-forward of
-/// `event.data` for `/v1/responses` streaming clients, so without stripping
-/// the hint at that boundary it would leak a non-standard field onto the
-/// OpenAI-compatible wire, breaking the "Responses wire shape unchanged"
-/// contract (a `deny_unknown_fields` consumer or exact-bytes snapshot would
-/// fail). Drives a REAL streaming `/v1/responses` turn through the actual
-/// HTTP router (not a hand-built `SseEvent`) and asserts the wire-level
-/// `response.created` frame carries no `estimated_input_tokens` key at all —
-/// proving `responses_wire_event_data`'s strip is actually wired into the
-/// egress, not just unit-tested in isolation.
+/// `engine.rs::created_event` puts `estimated_input_tokens` on the canonical
+/// `response.created` event for the Anthropic stream converter, which seeds
+/// `message_start` from it. `http.rs::stream_responses_response` forwards
+/// `event.data` to `/v1/responses` streaming clients and removes that field
+/// through `responses_wire_event_data`, because it is not part of the
+/// Responses wire format. The test streams a `/v1/responses` turn through the
+/// router and asserts that the `response.created` frame has no
+/// `estimated_input_tokens` key.
 #[tokio::test]
 async fn responses_streaming_response_created_omits_internal_estimate_hint() {
     let upstream = MockUpstream::default();

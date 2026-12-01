@@ -64,11 +64,11 @@ fn exhausted_count(gateway: &Gateway) -> u64 {
 
 #[tokio::test]
 async fn unknown_tool_self_corrects_via_repair_round_responses() {
-    // The incident, recovered: the model emits a tool NOT in the offered set
-    // (`Grep`), the gateway soft-rejects it (no `?` abort), runs ONE in-gateway
-    // repair round, and the model self-corrects with a text answer. The client
-    // stream COMPLETES (never `response.failed`), never sees the hallucinated tool
-    // or its argument deltas, and the `Repaired` outcome is counted.
+    // The model calls `Grep`, a tool the request did not offer. The gateway
+    // rejects the call without failing the turn and runs one repair round, in
+    // which the model answers with text. The client stream completes, never
+    // contains the tool name or its argument deltas, and the `Repaired` outcome
+    // is counted.
     let upstream = MockUpstream::default();
     upstream
         .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
@@ -104,7 +104,7 @@ async fn unknown_tool_self_corrects_via_repair_round_responses() {
     );
     // Exactly two upstream rounds: the original + one bounded repair round.
     assert_eq!(upstream.requests().await.len(), 2, "one repair round ran");
-    // The hallucinated tool and its arguments are NEVER in the client stream.
+    // Neither the unknown tool nor its arguments appear in the client stream.
     let blob = events_blob(&events);
     assert!(
         !blob.contains("Grep"),
@@ -127,13 +127,11 @@ async fn unknown_tool_self_corrects_via_repair_round_responses() {
 
 #[tokio::test]
 async fn repair_note_honors_role_mapping_and_keeps_single_leading_system() {
-    // Regression: a DeepSeek-style role policy passes a LEADING system message
-    // through but rewrites INLINE system messages to `developer`. The E1 repair
-    // round injects a closed-tool-set note authored as `system`; it must ride the
-    // SAME mapping (a tail append is inline) and land as `developer`, so the
-    // upstream request the backend sees keeps EXACTLY ONE leading system message.
-    // A trailing raw `system` message is what provoked the original DeepSeek
-    // content leak (regurgitated guidance + a stray tool-markup fragment).
+    // A DeepSeek-style role policy passes a leading system message through and
+    // rewrites inline system messages to `developer`. The repair round appends a
+    // note about the closed tool set, authored as `system`. The note follows the
+    // same mapping and becomes `developer`, so the upstream request keeps exactly
+    // one leading system message.
     let roles: llmconduit::config::RolesConfig = serde_json::from_value(json!({
         "merge_adjacent": ["developer"],
         "*": { "action": "reject" },
@@ -173,7 +171,8 @@ async fn repair_note_honors_role_mapping_and_keeps_single_leading_system() {
         .await;
     let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
 
-    // `instructions` -> leading system; an INLINE system reminder -> developer.
+    // `instructions` become the leading system message; an inline system
+    // reminder becomes `developer`.
     let mut request = base_request(vec![
         ResponseItem::Message {
             id: None,
@@ -232,8 +231,8 @@ async fn repair_note_honors_role_mapping_and_keeps_single_leading_system() {
             .any(|m| role(m) == "developer" && text(m).contains("inline reminder")),
         "inline system reminder must be rewritten to developer; roles {roles_seq:?}"
     );
-    // ...and the closed-tool-set note rode the SAME mapping -> developer, never a
-    // trailing system message.
+    // The note about the closed tool set followed the same mapping and is a
+    // `developer` message, not a trailing system message.
     assert!(
         msgs.iter().any(|m| role(m) == "developer"
             && text(m).contains("You may only call tools that are explicitly provided")),
@@ -249,9 +248,9 @@ async fn repair_note_honors_role_mapping_and_keeps_single_leading_system() {
 
 #[tokio::test]
 async fn malformed_unknown_tool_args_do_not_error_the_stream() {
-    // E1: unknown-tool arguments are NEVER JSON-parsed. Even syntactically broken
-    // args must NOT surface a parse error / abort — the call is soft-rejected and
-    // the turn recovers.
+    // The arguments of an unknown tool are never parsed as JSON. Syntactically
+    // broken arguments cause no parse error: the call is rejected and the turn
+    // recovers.
     let upstream = MockUpstream::default();
     upstream
         .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
@@ -282,8 +281,8 @@ async fn malformed_unknown_tool_args_do_not_error_the_stream() {
 
 #[tokio::test]
 async fn unknown_tool_deltas_hidden_chat_completions() {
-    // Deltas-hidden assertion on the CHAT inbound format: the hallucinated tool
-    // never appears in the chat response; the recovered text is returned.
+    // On the Chat Completions surface the unknown tool does not appear in the
+    // response, and the text of the repair round is returned.
     let upstream = MockUpstream::default();
     upstream
         .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
@@ -330,9 +329,8 @@ async fn unknown_tool_deltas_hidden_chat_completions() {
 
 #[tokio::test]
 async fn unknown_tool_deltas_hidden_anthropic_stream() {
-    // Deltas-hidden assertion on the ANTHROPIC inbound format (streaming): the
-    // hallucinated tool never appears; the stream ends cleanly with the recovered
-    // text.
+    // On the streaming Messages surface the unknown tool does not appear, and the
+    // stream ends with the text of the repair round.
     let upstream = MockUpstream::default();
     upstream
         .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
@@ -384,11 +382,12 @@ async fn unknown_tool_deltas_hidden_anthropic_stream() {
 
 #[tokio::test]
 async fn mixed_batch_is_tainted_no_handoff_and_injects_repair_context() {
-    // Mixed valid+hallucinated in ONE batch: the whole batch is TAINTED. The
-    // valid `echo` (here streamed name-LAST so it is buffered) is NOT handed off,
-    // a synthetic `not_executed` result is supplied for it, a `tool_unavailable`
-    // result for the unknown `Grep`, and the closed-tool-set prevention note is
-    // added to the repair-round upstream request.
+    // One batch holds a valid call and a call to an unknown tool. No call of the
+    // batch is handed to the client, including the valid `echo`, which is
+    // streamed with its name last and therefore buffered. The repair round's
+    // upstream request carries a `not_executed` result for `echo`, a
+    // `tool_unavailable` result for `Grep`, and the note about the closed tool
+    // set.
     let upstream = MockUpstream::default();
     upstream
         .push_response(
@@ -440,8 +439,8 @@ async fn mixed_batch_is_tainted_no_handoff_and_injects_repair_context() {
     // The turn recovered.
     assert!(names.contains(&"response.completed"), "{names:?}");
     assert!(!names.contains(&"response.failed"), "{names:?}");
-    // NEITHER tool in the tainted batch was handed off / surfaced: no function
-    // call output item, and no hidden tool name leaked.
+    // Neither call of the batch reached the client: there is no function call
+    // output item, and the unknown tool's name does not appear.
     let done = done_items(&events);
     assert!(
         !done
@@ -456,8 +455,8 @@ async fn mixed_batch_is_tainted_no_handoff_and_injects_repair_context() {
         "buffered valid-tool args leaked on taint: {blob}"
     );
 
-    // The repair round (second upstream request) carries: a synthetic tool result
-    // for BOTH calls + the closed-tool-set prevention note.
+    // The repair round, the second upstream request, carries a tool result for
+    // both calls and the note about the closed tool set.
     let repair = &upstream.requests().await[1];
     let tool_results: Vec<&str> = repair
         .messages
@@ -488,10 +487,11 @@ async fn mixed_batch_is_tainted_no_handoff_and_injects_repair_context() {
 
 #[tokio::test]
 async fn repair_ceiling_emits_structured_terminal_responses_with_observability() {
-    // A model that emits the bad tool EVERY round hits the repair ceiling and the
-    // turn ends with a STRUCTURED `response.failed` (code `invalid_tool_call`) —
-    // NOT a raw mid-stream abort. Bounded: original + ceiling(=1) repair = 2
-    // upstream rounds. Observability: Exhausted counted + both monitor phases.
+    // A model that calls the unknown tool in every round reaches the repair limit,
+    // and the turn ends with a structured `response.failed` with the code
+    // `invalid_tool_call`. There are two upstream rounds: the original and one
+    // repair. The `Exhausted` outcome is counted and both monitor phases are
+    // emitted.
     let upstream = MockUpstream::default();
     for n in 0..6 {
         upstream
@@ -543,7 +543,7 @@ async fn repair_ceiling_emits_structured_terminal_responses_with_observability()
     // Observability: Exhausted counted, no Repaired.
     assert_eq!(exhausted_count(&gateway), 1);
     assert_eq!(repaired_count(&gateway), 0);
-    // Monitor phases emitted via emit_with.
+    // The monitor phases.
     let mut monitor_blob = String::new();
     while let Ok(update) = monitor.try_recv() {
         monitor_blob.push_str(&serde_json::to_string(&update).expect("serialize update"));
@@ -558,15 +558,14 @@ async fn repair_ceiling_emits_structured_terminal_responses_with_observability()
     );
 }
 
-/// The engine's `UNKNOWN_TOOL_REPAIR_CEILING` (default 1) mirrored for test
-/// arithmetic — the engine const is private, so a drift here is caught by the
-/// bounded-round-count assertion above.
+/// The value of the engine's private `UNKNOWN_TOOL_REPAIR_CEILING`, for
+/// computing the expected number of upstream rounds.
 const UNKNOWN_TOOL_REPAIR_CEILING_FOR_TEST: usize = 1;
 
 #[tokio::test]
 async fn repair_ceiling_preserves_already_streamed_text() {
-    // Text the model emitted BEFORE the bad tool, across rounds, is preserved
-    // (never retracted) even though the turn ends in a terminal failure.
+    // Text the model emitted before the unknown tool call, in each round, stays
+    // in the stream although the turn ends in failure.
     let upstream = MockUpstream::default();
     upstream
         .push_response(
@@ -606,8 +605,8 @@ async fn repair_ceiling_preserves_already_streamed_text() {
 
 #[tokio::test]
 async fn repair_ceiling_structured_terminal_chat_stream() {
-    // Ceiling terminal on the CHAT inbound format (streaming): a structured SSE
-    // error frame, not a raw abort, and no leaked tool name.
+    // At the repair limit a streaming Chat Completions response ends with a
+    // structured SSE error frame and does not contain the tool name.
     let upstream = MockUpstream::default();
     for n in 0..4 {
         upstream
@@ -646,10 +645,8 @@ async fn repair_ceiling_structured_terminal_chat_stream() {
         .await
         .expect("body");
     let text = String::from_utf8(bytes.to_vec()).expect("utf8");
-    // Parse the SSE error frame and assert it carries the STRUCTURED code
-    // (acceptance #5) — the OpenAI Chat error object has a `code` field, so the
-    // canonical terminal's `invalid_tool_call` must reach the chat client, not
-    // just the human message.
+    // The SSE error frame carries the structured code: the Chat error object has
+    // a `code` field, and `invalid_tool_call` reaches the client in it.
     let error_frame = text
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -677,8 +674,8 @@ async fn repair_ceiling_structured_terminal_chat_stream() {
 
 #[tokio::test]
 async fn repair_ceiling_structured_terminal_anthropic_stream() {
-    // Ceiling terminal on the ANTHROPIC inbound format (streaming): a structured
-    // `error` event, not a raw abort, and no leaked tool name.
+    // At the repair limit a streaming Messages response ends with a structured
+    // `error` event and does not contain the tool name.
     let upstream = MockUpstream::default();
     for n in 0..4 {
         upstream
@@ -727,18 +724,18 @@ async fn repair_ceiling_structured_terminal_anthropic_stream() {
         "tool name leaked to anthropic client: {text}"
     );
 
-    // T5: full harness proof, real gateway/HTTP output, Error surface (C4:
-    // the stream ends AT `error`, no trailing message_delta/message_stop).
+    // The stream satisfies the conformance invariants of an error stream: it ends
+    // at `error`, with no `message_delta` or `message_stop` after it.
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
     use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
     let anthropic_events = parse_anthropic_sse_events(&text);
     assert_sse_conformant(&anthropic_events, Surface::Error);
 }
 
-/// E1 cancellation harness: the FIRST upstream call yields a hallucinated tool
-/// call then ENDS (so the engine soft-rejects and starts a repair round); EVERY
-/// later call (the repair round) PARKS forever, so a client drop DURING the
-/// repair round must cancel the parked upstream stream.
+/// An upstream whose first call yields a call to an unknown tool and ends, so
+/// that the engine starts a repair round, and whose later calls never yield.
+/// A client that disconnects during the repair round must cause the pending
+/// stream to be dropped.
 #[derive(Clone)]
 struct RepairRoundPendingUpstream {
     calls: Arc<Mutex<usize>>,
@@ -767,8 +764,8 @@ impl UpstreamClient for RepairRoundPendingUpstream {
         *calls += 1;
         drop(calls);
         if call_index == 0 {
-            // Round 0: a single hallucinated tool call, then the stream ENDS so
-            // the engine finalizes, soft-rejects, and begins a repair round.
+            // Round 0: one call to an unknown tool, then the stream ends, so the engine
+            // rejects the call and starts a repair round.
             let stream = async_stream::stream! {
                 yield Ok(tool_call_delta_chunk("chat-0", 0, Some("call_bad"), Some("Grep"), Some("{}")));
                 yield Ok(finish_chunk("chat-0", "tool_calls"));
@@ -804,11 +801,10 @@ impl UpstreamClient for RepairRoundPendingUpstream {
 
 #[tokio::test]
 async fn repair_round_is_cancellable_on_client_hangup() {
-    // Cancellation is preserved ACROSS the repair round: while the repair round's
-    // upstream is parked, a client hang-up (dropping the stream) cancels it — the
-    // parked upstream stream is dropped, exactly like the main loop.
+    // While the repair round's upstream is pending, a client disconnect cancels
+    // the turn and the upstream stream is dropped.
     let upstream = RepairRoundPendingUpstream::new();
-    // Clone the signal handles BEFORE moving the upstream into the gateway.
+    // The notification handles are cloned before the upstream moves into the gateway.
     let repair_polled = Arc::clone(&upstream.repair_polled);
     let repair_dropped = Arc::clone(&upstream.repair_dropped);
     let gateway = gateway().build_with_client(Arc::new(upstream));

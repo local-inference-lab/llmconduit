@@ -159,8 +159,8 @@ async fn upstream_request_log_redacts_image_data() {
     let _ = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("body");
-    // Await the spawn_blocking JSONL writer flushing via a bounded poll, so a
-    // real regression fails fast instead of relying on elapsed real time.
+    // The request log is written by a blocking task. The file is polled, with a
+    // timeout, until the line appears.
     let contents = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             let mut contents = String::new();

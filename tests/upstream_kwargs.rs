@@ -1,28 +1,21 @@
-//! Ported surface: backend-routing (claude-relay test_backend.py).
+//! Kwargs on the request sent upstream: configured defaults against explicit
+//! request values, and the `chat_template_kwargs` of a template family.
 //!
-//! claude-relay injected per-model `model_sampling` defaults and let client
-//! params override them. llmconduit's equivalent contract (AGENTS.md): explicit
-//! request fields WIN over configured `upstream_chat_kwargs`, and typed fields
-//! remove the conflicting default key rather than double-sending it.
+//! An explicit request field wins over a configured `upstream_chat_kwargs`
+//! default, and the default's key is removed instead of being sent twice.
 //!
-//! The model-family reshaping behaviors (Kimi/DeepSeek) are gap G2: family is
-//! detected from the FINAL per-provider model in the UPSTREAM CLIENT (not the
-//! engine) — routing/failover/exposed-alias paths rewrite the real provider
-//! model there — and family-specific `chat_template_kwargs` are injected (Kimi
-//! `thinking`/`preserve_thinking`, DeepSeek `enable_thinking`), composing with
-//! configured/provider kwargs while request `extra_body` still wins. Detection
-//! honors a case-insensitive model id or a `template_family` override. The mock
-//! upstream mirrors the production leaf, so the recorded request reflects the
-//! injected kwargs. Output-side nested-`thinking` reshape is already handled in
-//! `chat_to_responses.rs`; this composes with it rather than duplicating it.
+//! The template family is detected from the model the upstream receives, by a
+//! case-insensitive match on the model id or from a `template_family`
+//! setting. A Kimi model gets `thinking` and `preserve_thinking`, a DeepSeek
+//! model gets `enable_thinking`. These merge with configured kwargs, and a
+//! request's own `extra_body.chat_template_kwargs` wins over both.
 //!
-//! Reasoning emitted by an upstream is preserved by the Chat output converter,
-//! including when family defaults force Kimi thinking on without an explicit
-//! client-side `reasoning_effort` field.
+//! Reasoning an upstream emits reaches a Chat Completions client as
+//! `reasoning_content` whether or not the request asked for reasoning.
 //!
-//! These tests drive the full gateway with `MockUpstream` and inspect the
-//! serialized upstream request body, so the effective wire value is asserted
-//! regardless of whether it lands in a typed field or flattened `extra_body`.
+//! The tests drive the gateway with `MockUpstream` and inspect the serialized
+//! upstream request, so a value is found whether it is a typed field or part
+//! of the flattened `extra_body`.
 
 mod common;
 
@@ -43,7 +36,7 @@ use llmconduit::models::chat::ChatCompletionRequest;
 use llmconduit::models::responses::ResponseItem;
 use serde_json::json;
 
-/// Build a config whose configured upstream default sets temperature = 0.1.
+/// A configuration whose `upstream_chat_kwargs` set `temperature` to 0.1.
 fn config_with_default_temperature() -> llmconduit::config::Config {
     let mut config = test_config();
     let mut kwargs = serde_json::Map::new();
@@ -52,11 +45,9 @@ fn config_with_default_temperature() -> llmconduit::config::Config {
     config
 }
 
-/// A request whose resolved upstream model is `model` (no `upstream_model`
-/// remap in `test_config`, and the mock catalog is empty, so the request model
-/// flows through unchanged as the resolved model). `reasoning` is `None`, i.e.
-/// the client did NOT request reasoning — the "inactive" case that Kimi must
-/// still force `thinking:true` on to stop reasoning leakage.
+/// A request for `model` without `reasoning`. `test_config` has no
+/// `upstream_model` and the mock catalog is empty, so the upstream receives
+/// `model` unchanged.
 fn inactive_request_for_model(model: &str) -> llmconduit::models::responses::ResponsesRequest {
     let mut request = base_request(vec![user_message("hello")]);
     request.model = model.to_string();
@@ -79,8 +70,7 @@ async fn run_and_capture_upstream_body(
     serde_json::to_value(&requests[0]).expect("serialize upstream request")
 }
 
-/// test_send_to_backend_client_params_beat_sampling_defaults:
-/// an explicit request temperature overrides the configured default.
+/// An explicit request temperature overrides the configured default.
 #[tokio::test]
 async fn explicit_request_temperature_beats_configured_default() {
     let mut request = base_request(vec![user_message("hello")]);
@@ -95,8 +85,7 @@ async fn explicit_request_temperature_beats_configured_default() {
     );
 }
 
-/// test_send_to_backend_injects_sampling_from_detected_model:
-/// when the request omits temperature, the configured default is applied.
+/// When the request omits temperature, the configured default is applied.
 #[tokio::test]
 async fn configured_default_temperature_applies_when_request_omits_it() {
     let mut request = base_request(vec![user_message("hello")]);
@@ -111,16 +100,8 @@ async fn configured_default_temperature_applies_when_request_omits_it() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// GAP G2 — backend model-family reshaping (Kimi / DeepSeek). The gateway
-// detects the resolved backend family and injects family-specific
-// chat_template_kwargs, composing with the existing partial Kimi handling
-// (sentinel cleanup + nested-thinking parsing in chat_to_responses.rs).
-// ---------------------------------------------------------------------------
-
-/// test_kimi_thinking_always_enabled_even_when_client_inactive:
-/// a Kimi-family backend always sends thinking=true to stop reasoning leakage,
-/// EVEN when the client did not request reasoning (`reasoning: None`).
+/// A Kimi-family backend is always sent `thinking: true`, also when the
+/// request has no `reasoning`, so that its reasoning stays out of the text.
 #[tokio::test]
 async fn kimi_backend_forces_thinking_kwargs() {
     let request = inactive_request_for_model("kimi-k2-instruct");
@@ -132,24 +113,23 @@ async fn kimi_backend_forces_thinking_kwargs() {
     );
 }
 
-/// test_deepseek_thinking_active_regression:
-/// a DeepSeek-family backend injects enable_thinking + reasoning_effort.
+/// A DeepSeek-family backend is sent `enable_thinking` and `reasoning_effort`.
 #[tokio::test]
 async fn deepseek_backend_injects_enable_thinking() {
     let mut request = base_request(vec![user_message("hello")]);
     request.model = "deepseek-v3".to_string();
     let body = run_and_capture_upstream_body(test_config(), request).await;
     assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
-    // base_request asks for `medium` effort, normalized to `high` upstream and
-    // mirrored into the DeepSeek chat_template_kwargs.
+    // `base_request` asks for `medium` effort, which is sent upstream as `high`
+    // and repeated in the DeepSeek `chat_template_kwargs`.
     assert_eq!(
         body["chat_template_kwargs"]["reasoning_effort"],
         json!("high")
     );
 }
 
-/// Family is detected from the RESOLVED model id case-insensitively, not from
-/// stale config — an upper/mixed-case `Kimi` id still triggers Kimi kwargs.
+/// The family is detected from the resolved model id case-insensitively: an
+/// upper-case or mixed-case `Kimi` id gets the Kimi kwargs.
 #[tokio::test]
 async fn family_detection_is_case_insensitive_on_resolved_model() {
     let request = inactive_request_for_model("Moonshot-KIMI-K2");
@@ -157,8 +137,7 @@ async fn family_detection_is_case_insensitive_on_resolved_model() {
     assert_eq!(body["chat_template_kwargs"]["thinking"], json!(true));
 }
 
-/// A non-Kimi/non-DeepSeek model (e.g. glm) gets NO injected family kwargs:
-/// the gateway only reshapes families it positively recognizes.
+/// A model of no known family, such as glm, gets no family kwargs.
 #[tokio::test]
 async fn unrecognized_family_injects_no_chat_template_kwargs() {
     let request = inactive_request_for_model("glm-5.1");
@@ -186,15 +165,14 @@ async fn template_family_override_forces_family_regardless_of_name() {
     );
 }
 
-/// The resolved model beats a stale configured `upstream_model`: a `kimi`
-/// `upstream_model` that the backend does NOT serve normalizes to the served
-/// DeepSeek model, and the DeepSeek contract (not Kimi) is injected — the
-/// concretely resolved model is authoritative (claude-relay lesson).
+/// The resolved model decides the family, not the configured `upstream_model`.
+/// A `kimi` `upstream_model` that the backend does not serve resolves to the
+/// served DeepSeek model, and the DeepSeek kwargs are injected.
 #[tokio::test]
 async fn resolved_model_wins_over_stale_configured_upstream_model() {
     let upstream = MockUpstream::default();
-    // Backend serves only deepseek-v3; a stale kimi-k2 upstream_model in config
-    // does not match, so normalization falls back to the served model.
+    // The backend serves only `deepseek-v3`. The configured `kimi-k2` matches
+    // nothing, so resolution falls back to the served model.
     upstream.set_supported_models(["deepseek-v3"]).await;
     upstream
         .push_response(MockResponse::new("chat-1").text("hi").usage(5, 1, 6))
@@ -218,8 +196,8 @@ async fn resolved_model_wins_over_stale_configured_upstream_model() {
     );
 }
 
-/// Explicit request `extra_body.chat_template_kwargs` wins over injected family
-/// defaults on conflict (deep-merge, request-source-wins).
+/// A request's `extra_body.chat_template_kwargs` are merged over the family
+/// defaults, and the request's value wins where both set a key.
 #[tokio::test]
 async fn request_chat_template_kwargs_override_family_default() {
     let mut request = inactive_request_for_model("kimi-k2");
@@ -239,9 +217,8 @@ async fn request_chat_template_kwargs_override_family_default() {
     );
 }
 
-/// Family kwargs DEEP-MERGE with configured upstream_chat_kwargs rather than
-/// clobbering them: a configured non-conflicting kwarg coexists with the
-/// injected Kimi keys.
+/// Family kwargs are merged into the configured `upstream_chat_kwargs`: a
+/// configured key the family does not set is kept beside the Kimi keys.
 #[tokio::test]
 async fn family_kwargs_deep_merge_with_configured_upstream_kwargs() {
     let mut config = test_config();
@@ -251,21 +228,20 @@ async fn family_kwargs_deep_merge_with_configured_upstream_kwargs() {
     );
     let request = inactive_request_for_model("kimi-k2");
     let body = run_and_capture_upstream_body(config, request).await;
-    // Kimi forces thinking=true and OVERRIDES the configured preserve_thinking
-    // (a stale configured default must not re-enable leakage).
+    // Kimi forces `thinking: true` and overrides the configured
+    // `preserve_thinking`.
     assert_eq!(body["chat_template_kwargs"]["thinking"], json!(true));
     assert_eq!(
         body["chat_template_kwargs"]["preserve_thinking"],
         json!(true)
     );
-    // The configured non-conflicting key is preserved (deep-merge, not clobber).
+    // The configured key that the family does not set is kept.
     assert_eq!(body["chat_template_kwargs"]["configured_only"], json!(true));
 }
 
-/// Compose with the existing OUTPUT-side reshape: a Kimi backend that emits a
-/// nested assistant `thinking{}` chunk is reshaped to a flat reasoning item by
-/// `chat_to_responses.rs`. G2 (kwargs injection) does not duplicate or break
-/// that path — the canonical output still carries flat reasoning text.
+/// A Kimi backend that emits reasoning as a nested `thinking` object gets the
+/// Kimi kwargs on its request, and the nested object is converted to a
+/// reasoning item with its text and signature.
 #[tokio::test]
 async fn kimi_nested_thinking_chunk_reshaped_to_flat_reasoning() {
     let upstream = MockUpstream::default();
@@ -281,12 +257,12 @@ async fn kimi_nested_thinking_chunk_reshaped_to_flat_reasoning() {
     let request = inactive_request_for_model("kimi-k2");
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
 
-    // The upstream request carried the injected Kimi kwargs...
+    // The upstream request carried the Kimi kwargs.
     let sent = serde_json::to_value(&upstream.requests().await[0]).expect("serialize");
     assert_eq!(sent["chat_template_kwargs"]["thinking"], json!(true));
 
-    // ...and the nested thinking{} was reshaped into a flat reasoning item with
-    // its content and signature (composed with the existing parser).
+    // The nested `thinking` object became a reasoning item with its content and
+    // signature.
     let items = done_items(&events);
     let reasoning = items
         .iter()
@@ -311,14 +287,8 @@ async fn kimi_nested_thinking_chunk_reshaped_to_flat_reasoning() {
     assert_eq!(signature.as_deref(), Some("sig_xyz"));
 }
 
-// ---------------------------------------------------------------------------
-// GAP G2 Finding 1 — Chat output is a lossless protocol conversion for reasoning.
-// If any backend emits reasoning, it reaches the client as `reasoning_content`
-// regardless of model family or whether the request selected a reasoning level.
-// ---------------------------------------------------------------------------
-
-/// Build a Chat-Completions inbound request for `model`. `reasoning_effort`
-/// None means the client did NOT request reasoning.
+/// A Chat Completions request for `model`. Without `reasoning_effort` the
+/// client does not ask for reasoning.
 fn chat_request(model: &str, reasoning_effort: Option<&str>) -> ChatCompletionRequest {
     ChatCompletionRequest {
         model: model.to_string(),
@@ -348,10 +318,10 @@ fn chat_request(model: &str, reasoning_effort: Option<&str>) -> ChatCompletionRe
     }
 }
 
-/// Run the full Chat-Completions path the way `post_chat_completions` does:
-/// convert to Responses, stream through the gateway, then re-encode with the
-/// Chat stream converter.
-/// Returns (upstream request body, collected Chat `reasoning_content` strings).
+/// Run a Chat Completions request the way `post_chat_completions` does:
+/// convert it to a Responses request, stream it through the gateway, and
+/// encode the events with the Chat stream converter. Returns the upstream
+/// request body and the `reasoning_content` strings of the Chat stream.
 async fn run_chat_path(request: ChatCompletionRequest) -> (serde_json::Value, Vec<String>) {
     let upstream = MockUpstream::default();
     upstream
@@ -388,8 +358,8 @@ async fn run_chat_path(request: ChatCompletionRequest) -> (serde_json::Value, Ve
     (body, reasoning)
 }
 
-/// A Chat client need not repeat Kimi's server-side thinking default: if Kimi
-/// emits reasoning, the Chat response streams it as `reasoning_content`.
+/// A Chat request without `reasoning_effort` to a Kimi backend, whose family
+/// default turns thinking on, receives the reasoning as `reasoning_content`.
 #[tokio::test]
 async fn chat_kimi_reasoning_surfaces_without_client_reasoning_flag() {
     let (body, reasoning) = run_chat_path(chat_request("kimi-k2-instruct", None)).await;
@@ -401,9 +371,8 @@ async fn chat_kimi_reasoning_surfaces_without_client_reasoning_flag() {
     );
 }
 
-/// A Chat client that DID request reasoning (`reasoning_effort`) against the
-/// same Kimi backend still receives reasoning_content — normal Chat behavior
-/// is unchanged.
+/// A Chat request with `reasoning_effort` to the same Kimi backend receives
+/// the reasoning as `reasoning_content`.
 #[tokio::test]
 async fn chat_kimi_reasoning_surfaces_when_client_requested() {
     let (body, reasoning) = run_chat_path(chat_request("kimi-k2-instruct", Some("high"))).await;
@@ -415,8 +384,8 @@ async fn chat_kimi_reasoning_surfaces_when_client_requested() {
     );
 }
 
-/// Passthrough is family-independent: an unrecognized backend's reasoning is
-/// preserved even without an explicit client reasoning flag.
+/// A Chat request without `reasoning_effort` to a backend of no known family
+/// receives the reasoning the backend emits as `reasoning_content`.
 #[tokio::test]
 async fn chat_non_family_reasoning_surfaces_without_client_reasoning_flag() {
     let (_body, reasoning) = run_chat_path(chat_request("glm-5.1", None)).await;
@@ -427,8 +396,8 @@ async fn chat_non_family_reasoning_surfaces_without_client_reasoning_flag() {
     );
 }
 
-/// The same NON-family backend, but the Chat client DID request reasoning via
-/// `reasoning_effort`: reasoning_content surfaces unchanged.
+/// A Chat request with `reasoning_effort` to a backend of no known family
+/// receives the reasoning as `reasoning_content`.
 #[tokio::test]
 async fn chat_non_family_reasoning_surfaces_when_client_requested() {
     let (_body, reasoning) = run_chat_path(chat_request("glm-5.1", Some("high"))).await;

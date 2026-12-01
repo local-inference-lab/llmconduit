@@ -23,9 +23,9 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn midstream_client_hangup_drops_upstream_and_keeps_last_usage() {
-    // A client hang-up AFTER a usage chunk, while the engine is parked waiting
-    // for the next upstream chunk: the upstream stream is dropped, and the debug
-    // hub records the disconnect and RETAINS the last reported cumulative usage.
+    // The client disconnects after a usage chunk, while the engine waits for the
+    // next upstream chunk. The upstream stream is dropped, and the debug hub
+    // records the disconnect and keeps the last reported cumulative usage.
     let upstream = ChunkThenPendingUpstream::new(vec![
         content_chunk("chat-1", "Hel"),
         usage_chunk_with_details("chat-1", 100, 20, 120, Some(5), None),
@@ -76,12 +76,12 @@ async fn midstream_client_hangup_drops_upstream_and_keeps_last_usage() {
 
 #[tokio::test]
 async fn client_hangup_during_blocked_send_drops_upstream() {
-    // A client that drops the SSE receiver while the engine is BLOCKED inside
-    // `send_event`'s `tx.send().await` (the channel is full because the client
-    // never drained it) cancels the turn: the upstream stream is dropped. This
-    // is the MID-SEND cancel path, distinct from
-    // `midstream_client_hangup_drops_upstream_and_keeps_last_usage`, whose
-    // cancel lands while parked in `next_upstream_chunk`.
+    // A client drops the SSE receiver while the engine is blocked in
+    // `send_event`'s `tx.send().await`, the channel being full because the
+    // client never read from it. The turn is cancelled and the upstream stream is
+    // dropped. In `midstream_client_hangup_drops_upstream_and_keeps_last_usage`
+    // the disconnect arrives while the engine waits in `next_upstream_chunk`
+    // instead.
     use std::sync::atomic::Ordering;
 
     let flood = 300; // » the 128-slot channel, so the engine blocks on send.
@@ -97,11 +97,11 @@ async fn client_hangup_during_blocked_send_drops_upstream() {
         .await
         .expect("stream");
 
-    // On the current-thread test runtime the spawned `run_turn` can only run while
-    // we await. Yield until the upstream's yield-count goes quiescent: that happens
-    // EXACTLY when the engine is blocked on a full channel (it cannot pull the next
-    // chunk until a send completes, and no send can complete while we never drain).
-    // A stable count across a long streak ⇒ the engine is parked mid-send.
+    // On the current-thread test runtime the spawned `run_turn` runs only while
+    // this task awaits. The loop yields until the upstream's count of yielded
+    // chunks stops changing, which happens exactly when the engine is blocked on
+    // the full channel: it cannot take the next chunk until a send completes, and
+    // no send completes while nothing reads.
     let mut last = usize::MAX;
     let mut stable = 0;
     let mut guard = 0;

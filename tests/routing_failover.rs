@@ -544,12 +544,12 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
                 "allow_fallbacks": true
             })
         );
-        // T1: profile `upstream_chat_kwargs` resolve at the LEAF against the FINAL
-        // provider model ("fallback-model"), not the request alias ("client-model").
-        // The failover target has no profile of its own, so the request-alias
-        // profile's `chat_template_kwargs` ({model_default, shared:"model"}) do
-        // NOT bleed onto the fallback — only the fallback PROVIDER's own kwargs
-        // ({fallback_default, shared:"fallback"}) reach the backend.
+        // A profile's `upstream_chat_kwargs` are resolved for the model the upstream
+        // receives ("fallback-model"), not for the request alias ("client-model").
+        // The fallback's model has no profile, so the alias profile's
+        // `chat_template_kwargs` ({model_default, shared: "model"}) are not sent to
+        // it. Only the fallback provider's own kwargs ({fallback_default, shared:
+        // "fallback"}) reach the backend.
         assert_eq!(
             body["chat_template_kwargs"],
             json!({
@@ -559,7 +559,7 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
         );
         assert!(
             body["chat_template_kwargs"]["model_default"].is_null(),
-            "request-alias profile kwargs must not apply to a failover target (T1)"
+            "request-alias profile kwargs must not apply to a failover target"
         );
     }
 }

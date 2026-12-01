@@ -1,26 +1,21 @@
-//! Ported surface: reasoning promotion / suppression (claude-relay
-//! test_convert_stream.py::test_reasoning_* / ::test_*_promoted* /
-//! ::test_signature_* / ::test_late_reasoning_*).
+//! How upstream reasoning is rendered on the Anthropic Messages stream.
 //!
-//! claude-relay buffered upstream reasoning in its Chat->Anthropic converter and
-//! decided its final shape only once the stream's shape was known. llmconduit's
-//! egress converter (`responses_to_anthropic.rs`) carries the same heuristics on
-//! the canonical-Responses -> Anthropic path:
-//!   - reasoning-only ending cleanly (`finish_reason:stop`) is PROMOTED to a
-//!     `text` block (the backend put its answer in the reasoning channel),
-//!   - reasoning-only truncated (`finish_reason:length` -> `max_tokens`) stays a
-//!     `thinking` block (genuine, truncated chain-of-thought),
-//!   - reasoning carrying a signature stays a `thinking` block even at stop
-//!     (never promoted),
-//!   - reasoning arriving AFTER text has started is "late" and dropped,
-//!   - normal reasoning-then-text flushes the reasoning as a `thinking` block
-//!     before the text.
+//! The Responses-to-Anthropic converter (`responses_to_anthropic.rs`) decides
+//! the shape of reasoning once the shape of the turn is known:
+//!   - reasoning that is the only output of a turn ending with `stop` becomes
+//!     a `text` block, because the backend put its answer in the reasoning
+//!     channel;
+//!   - reasoning that is the only output of a turn ending with any other
+//!     finish reason stays a `thinking` block;
+//!   - reasoning that carries a signature stays a `thinking` block, also at
+//!     `stop`;
+//!   - reasoning that arrives after text has started is dropped;
+//!   - reasoning followed by text is emitted as a `thinking` block before the
+//!     `text` block.
 //!
-//! These drive the full gateway through the Anthropic `/v1/messages` surface
-//! (mirroring `gateway.rs`) so the heuristics are proven end-to-end across the
-//! chat -> responses -> anthropic pipeline, then assert on the Anthropic block
-//! sequence via the shared `parse_anthropic_sse_events` collector. Assertions
-//! are on the event/block sequence, never on timing.
+//! Most tests drive `/v1/messages` through the full gateway and assert on the
+//! sequence of Anthropic content blocks. The last two feed events directly to
+//! `AnthropicStreamConverter` and to the conformance harness.
 
 mod common;
 
@@ -52,8 +47,8 @@ async fn run_anthropic_stream(response: MockResponse) -> Vec<Value> {
         "model": "claude-3-7-sonnet-20250219",
         "max_tokens": 1024,
         "stream": true,
-        // Enabled thinking so the request asks the backend for reasoning; the
-        // egress converter still decides promotion vs. suppression per turn.
+        // Thinking is enabled so that the request asks the backend for reasoning.
+        // The converter still decides per turn how the reasoning is rendered.
         "thinking": { "type": "enabled", "budget_tokens": 1024 },
         "messages": [{ "role": "user", "content": "Think then answer." }]
     });
@@ -123,8 +118,8 @@ fn terminal_stop_reason(events: &[Value]) -> String {
         .to_string()
 }
 
-/// content_block_start/stop must be balanced and the stream must end with
-/// `message_stop` (no client left hanging).
+/// Every `content_block_start` has a matching `content_block_stop`, and the
+/// stream ends with `message_stop`.
 fn assert_well_formed(events: &[Value]) {
     let starts = events
         .iter()
@@ -142,8 +137,8 @@ fn assert_well_formed(events: &[Value]) {
     );
 }
 
-/// reasoning-only + `finish_reason:stop` => the backend put the answer in the
-/// reasoning channel, so it is promoted to a single `text` block (no thinking).
+/// Reasoning that is the only output of a turn ending with `stop` is emitted
+/// as a single `text` block and no `thinking` block.
 #[tokio::test]
 async fn reasoning_only_at_stop_is_promoted_to_text() {
     let events = run_anthropic_stream(
@@ -167,8 +162,8 @@ async fn reasoning_only_at_stop_is_promoted_to_text() {
     assert_well_formed(&events);
 }
 
-/// reasoning-only + `finish_reason:length` => truncated genuine CoT. It is NOT
-/// promoted; it stays a `thinking` block and the turn ends with `max_tokens`.
+/// Reasoning that is the only output of a turn ending with `length` stays a
+/// `thinking` block, and the turn ends with `max_tokens`.
 #[tokio::test]
 async fn reasoning_only_at_length_stays_thinking() {
     let events = run_anthropic_stream(
@@ -192,13 +187,10 @@ async fn reasoning_only_at_length_stays_thinking() {
     assert_well_formed(&events);
 }
 
-/// T7: a NON-STOP terminal reason (`content_filter`) arriving as
-/// `response.completed` must NOT promote reasoning to text. Pre-T7 the converter
-/// gated promotion on `event_type == "response.completed"` and would have wrongly
-/// promoted; post-T7 it gates on the typed `terminal_reason` (`stop` only), so a
-/// `content_filter` completion stays a `thinking` block. The engine emits
-/// `response.completed` (not `incomplete`) for `content_filter`, so this proves
-/// the gate uses the typed reason, not the event type.
+/// A turn that ends with `content_filter` is reported as `response.completed`,
+/// not `response.incomplete`. Reasoning that is its only output stays a
+/// `thinking` block: promotion depends on the terminal reason being `stop`,
+/// not on the event type.
 #[tokio::test]
 async fn reasoning_only_at_content_filter_stays_thinking() {
     let events = run_anthropic_stream(
@@ -211,7 +203,7 @@ async fn reasoning_only_at_content_filter_stays_thinking() {
     assert_eq!(
         block_kinds(&events),
         vec!["thinking"],
-        "content_filter terminal must stay a thinking block, not promote (T7)"
+        "content_filter terminal must stay a thinking block, not promote"
     );
     assert_eq!(thinking_payload(&events), "filtered answer");
     assert!(
@@ -221,12 +213,9 @@ async fn reasoning_only_at_content_filter_stays_thinking() {
     assert_well_formed(&events);
 }
 
-/// T7 R1: a `tool_calls` finish reason emits `response.completed` (not
-/// `incomplete`) with `terminal_reason: tool_calls`. The converter must parse
-/// the `tool_calls` wire spelling (NOT `tool_call` — the serde rename) and gate
-/// promotion on it: reasoning prefacing a tool-call batch stays a `thinking`
-/// block, never promoted. Pre-T7 (and the R1 serde mismatch) would have
-/// promoted via the `response.completed` event-type fallback.
+/// A turn that ends with `tool_calls` is reported as `response.completed` with
+/// `terminal_reason: tool_calls`. Reasoning that is its only output stays a
+/// `thinking` block.
 #[tokio::test]
 async fn reasoning_only_at_tool_calls_stays_thinking() {
     let events = run_anthropic_stream(
@@ -239,7 +228,7 @@ async fn reasoning_only_at_tool_calls_stays_thinking() {
     assert_eq!(
         block_kinds(&events),
         vec!["thinking"],
-        "tool_calls terminal must stay a thinking block, not promote (T7 R1)"
+        "tool_calls terminal must stay a thinking block, not promote"
     );
     assert!(
         text_payload(&events).is_empty(),
@@ -248,8 +237,8 @@ async fn reasoning_only_at_tool_calls_stays_thinking() {
     assert_well_formed(&events);
 }
 
-/// reasoning carrying a signature is genuine CoT: it stays a `thinking` block
-/// (with its `signature_delta`) and is never promoted, even at `stop`.
+/// Reasoning that carries a signature stays a `thinking` block with its
+/// `signature_delta`, also when the turn ends with `stop`.
 #[tokio::test]
 async fn signed_reasoning_only_stays_thinking_at_stop() {
     let events = run_anthropic_stream(
@@ -291,10 +280,9 @@ fn signature_payload(events: &[Value]) -> String {
         .collect()
 }
 
-/// A thinking signature delivered across MULTIPLE upstream chunks (and thus
-/// multiple `signature_delta` events) must be accumulated in order: the emitted
-/// thinking block's signature is the full concatenation, not just the last
-/// fragment.
+/// A signature delivered across several upstream chunks produces several
+/// `signature_delta` events whose concatenation, in order, is the full
+/// signature.
 #[tokio::test]
 async fn multi_part_signature_is_accumulated() {
     let events = run_anthropic_stream(
@@ -324,8 +312,8 @@ async fn multi_part_signature_is_accumulated() {
     assert_well_formed(&events);
 }
 
-/// Reasoning arriving AFTER text has started is "late" / abnormal and dropped:
-/// only the text block survives, with no thinking block and no promotion.
+/// Reasoning that arrives after text has started is dropped: only the text
+/// block is emitted.
 #[tokio::test]
 async fn late_reasoning_after_text_is_dropped() {
     let events = run_anthropic_stream(
@@ -354,9 +342,8 @@ async fn late_reasoning_after_text_is_dropped() {
     assert_well_formed(&events);
 }
 
-/// Normal reasoning-then-text: the reasoning is a genuine preface, flushed as a
-/// `thinking` block (in order) before the `text` block. (Promotion only applies
-/// when reasoning is the *only* output.)
+/// Reasoning followed by text is emitted as a `thinking` block before the
+/// `text` block.
 #[tokio::test]
 async fn reasoning_then_text_flushes_thinking_before_text() {
     let events = run_anthropic_stream(
@@ -378,11 +365,10 @@ async fn reasoning_then_text_flushes_thinking_before_text() {
     assert_well_formed(&events);
 }
 
-/// Run an Anthropic streaming `/v1/messages` turn with the server-side
-/// `web_search` tool enabled across TWO upstream rounds (the search round and
-/// the post-results continuation round), returning the parsed Anthropic SSE
-/// events. Brave runs server-side, so the gateway injects the results between
-/// the two rounds and emits a `response.web_search_results` event.
+/// Run a streaming `/v1/messages` turn with the server-side `web_search` tool
+/// over two upstream rounds, the search round and the round after the results,
+/// and return the parsed Anthropic SSE events. The gateway runs the search
+/// between the rounds and emits a `response.web_search_results` event.
 async fn run_anthropic_web_search_stream(
     first_round: MockResponse,
     second_round: MockResponse,
@@ -422,11 +408,10 @@ async fn run_anthropic_web_search_stream(
     parse_anthropic_sse_events(&body_text)
 }
 
-/// A web-search turn is: reasoning -> web_search_call -> web_search_results ->
-/// CONTINUATION reasoning -> text answer. The additive `web_search_results`
-/// block must NOT trip the late-reasoning drop gate, so the post-search
-/// continuation reasoning (a genuine thinking block) AND the text answer must
-/// both survive -- nothing is dropped.
+/// A web-search turn is reasoning, a search call, the search results, more
+/// reasoning and then the text answer. The search results do not count as
+/// started text, so the reasoning after them is kept as a `thinking` block and
+/// the answer follows it.
 #[tokio::test]
 async fn post_web_search_reasoning_and_answer_are_preserved() {
     let events = run_anthropic_web_search_stream(
@@ -434,7 +419,7 @@ async fn post_web_search_reasoning_and_answer_are_preserved() {
         MockResponse::new("chat-1")
             .reasoning("Pre-search thought.")
             .tool_call("call_ws_1", "web_search", "{\"query\":\"weather\"}"),
-        // Round 2 (after Brave results are injected): more reasoning, then the
+        // Round 2, after the search results are injected: more reasoning, then the
         // text answer.
         MockResponse::new("chat-2")
             .reasoning("Post-search thought.")
@@ -443,8 +428,7 @@ async fn post_web_search_reasoning_and_answer_are_preserved() {
     )
     .await;
 
-    // The server-side web search must be surfaced (proves we took the
-    // web_search_results path that previously tripped the gate).
+    // The server-side web search is surfaced to the client.
     assert!(
         block_kinds(&events)
             .iter()
@@ -453,10 +437,9 @@ async fn post_web_search_reasoning_and_answer_are_preserved() {
         block_kinds(&events)
     );
 
-    // Both reasoning segments must surface as thinking: the pre-search reasoning
-    // flushed at the search boundary, the post-search continuation reasoning
-    // flushed when the answer begins. Pre-fix, the post-search reasoning was
-    // dropped because web_search_results set `content_started`.
+    // Both reasoning segments surface as thinking: the reasoning before the
+    // search is flushed at the search boundary, and the reasoning after it when
+    // the answer begins.
     let thinking = thinking_payload(&events);
     assert!(
         thinking.contains("Pre-search thought."),
@@ -467,7 +450,7 @@ async fn post_web_search_reasoning_and_answer_are_preserved() {
         "post-search continuation reasoning must NOT be dropped, got {thinking:?}"
     );
 
-    // The text answer must survive intact.
+    // The text answer is intact.
     assert_eq!(
         text_payload(&events),
         "It is sunny.",
@@ -522,26 +505,18 @@ fn completed_event() -> SseEvent {
     }
 }
 
-/// G3 contract (Anthropic egress only) — reasoning-only@`stop` is DEFERRED then
-/// PROMOTED. Feed the canonical Responses SSE for a reasoning-only turn ending
-/// at a clean completion straight into `AnthropicStreamConverter` and assert,
-/// event by event:
-///   - NO `content_block_start` (text, thinking, or otherwise) is emitted while
-///     only reasoning has arrived — i.e. before the terminal — proving the
-///     reasoning is BUFFERED, not streamed; and
-///   - the reasoning then appears as exactly one PROMOTED `text` block whose
-///     `content_block_start` arrives at/after the terminal `response.completed`,
-///     with NO `thinking` block.
-///
-/// FAILS IF the converter loses deferral: an impl that emitted reasoning as a
-/// text/thinking block mid-stream would produce a `content_block_start` before
-/// the completion event, tripping the "no content block before terminal" assert.
+/// Reasoning that is the only output of a turn ending with `stop` is buffered
+/// and then emitted as text. Feeding the Responses events of such a turn to
+/// `AnthropicStreamConverter` one at a time shows that:
+///   - no `content_block_start` is emitted before the terminal event; and
+///   - the terminal `response.completed` produces exactly one `text` block
+///     holding the reasoning, and no `thinking` block.
 #[test]
 fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
     let mut converter = AnthropicStreamConverter::new("claude-3-7-sonnet".to_string());
 
-    // Per-input emissions, kept separate so we can assert WHAT was emitted at
-    // each step (the ordering is the contract, not just the final set).
+    // The emissions of each input are kept apart, because the order in which
+    // they appear is what is asserted.
     let after_created = converter.convert(&created_event());
     let after_item_added = converter.convert(&reasoning_item_added_event());
     let after_reasoning_1 = converter.convert(&reasoning_delta_event("The answer "));
@@ -549,11 +524,9 @@ fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
     let after_item_done = converter.convert(&reasoning_item_done_event());
     let after_completed = converter.convert(&completed_event());
 
-    // While only reasoning has been seen, the converter must NOT open any content
-    // block — the reasoning is buffered/deferred. (message_start/ping are
-    // allowed; a `content_block_start` is NOT. Nor is a `message_delta`: C1
-    // made `record_output_delta` bookkeeping-only, so the only `message_delta`
-    // in the whole stream is the terminal one emitted at `response.completed`.)
+    // While only reasoning has arrived the converter opens no content block and
+    // emits no `message_delta`. The only `message_delta` of the stream is the
+    // terminal one.
     let pre_terminal = [
         ("created", &after_created),
         ("reasoning_item_added", &after_item_added),
@@ -580,13 +553,13 @@ fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
             !batch
                 .iter()
                 .any(|event| matches!(event, AnthropicStreamEvent::MessageDelta { .. })),
-            "no message_delta may appear before the terminal (C1: bookkeeping-only \
-             progress, no wire event); one was emitted at step `{label}`: {batch:?}"
+            "no message_delta may appear before the terminal; one was emitted at \
+             step `{label}`: {batch:?}"
         );
     }
 
-    // The promotion happens AT the terminal: the completed event is where the
-    // buffer is resolved into a single `text` block.
+    // The terminal event is where the buffered reasoning becomes a single `text`
+    // block.
     let block_starts: Vec<&AnthropicContentBlockStart> = after_completed
         .iter()
         .filter_map(|event| match event {
@@ -604,8 +577,8 @@ fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
         "reasoning-only@stop must promote to a TEXT block, not thinking/other: {after_completed:?}"
     );
 
-    // The promoted text carries the buffered reasoning, and NO thinking block or
-    // thinking delta is ever emitted across the whole stream.
+    // The text block carries the buffered reasoning, and the stream contains no
+    // thinking block and no thinking delta.
     let all: Vec<AnthropicStreamEvent> = [
         after_created,
         after_item_added,
@@ -651,28 +624,24 @@ fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
         "no thinking_delta may be emitted for a promoted reasoning-only turn: {all:?}"
     );
 
-    // The stream still terminates cleanly.
+    // The stream ends with `message_stop`.
     assert!(
         all.iter()
             .any(|event| matches!(event, AnthropicStreamEvent::MessageStop)),
         "stream must end with message_stop: {all:?}"
     );
 
-    // T5: full harness proof on this REAL converter run. `Surface::TextOnly`
-    // fits -- the promoted block is `text`, never `thinking`, so invariant 4
-    // (signature requirement) is irrelevant here.
+    // The whole stream satisfies the conformance invariants of a text-only
+    // message.
     llmconduit::adapters::responses_to_anthropic::conformance::assert_stream_conformant(
         &all,
         llmconduit::adapters::responses_to_anthropic::conformance::Surface::TextOnly,
     );
 }
 
-/// Task 0B1: prove the conformance harness is reachable from THIS integration
-/// crate at the public path `llmconduit::adapters::responses_to_anthropic::
-/// conformance`, operating on real `AnthropicStreamEvent`s the way the other
-/// tests in this file construct `AnthropicStreamConverter` output. Hand-built
-/// events, NOT real converter output (the converter is not wired to the
-/// harness yet).
+/// The conformance harness at
+/// `llmconduit::adapters::responses_to_anthropic::conformance` accepts a
+/// hand-built stream of typed `AnthropicStreamEvent`s.
 #[test]
 fn conformance_harness_accepts_a_hand_built_typed_event_stream() {
     use llmconduit::adapters::responses_to_anthropic::conformance::Surface;

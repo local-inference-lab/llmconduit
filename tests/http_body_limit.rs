@@ -1,11 +1,10 @@
-//! Inbound request-body size cap (`max_request_body_bytes`).
+//! The limit on inbound request-body size (`max_request_body_bytes`).
 //!
-//! llmconduit replaces axum's stock 2 MiB `DefaultBodyLimit` with a configurable
-//! cap (default 10 MiB). A body larger than the cap is rejected with HTTP 413 by
-//! the JSON extractor BEFORE model resolution or any upstream call; a body under
-//! the cap passes the size gate and is handled normally. These tests pin the
-//! default, the 413 rejection, and that the real-incident size (~3 MiB, which the
-//! 2 MiB default used to reject) now passes.
+//! The gateway sets a configurable body limit, 10 MiB by default, in place of
+//! axum's 2 MiB `DefaultBodyLimit`. A body over the limit is rejected with
+//! HTTP 413 before model resolution or any upstream call; a body under it is
+//! handled normally. The limit applies to the decoded size of a compressed
+//! body and to WebSocket frames on `/v1/responses`.
 
 mod common;
 

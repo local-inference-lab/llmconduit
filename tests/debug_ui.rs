@@ -1,5 +1,6 @@
-//! `/debug` over HTTP: images extracted from request payloads are served by
-//! `GET /debug/images/{hash}`.
+//! `/debug`: the page and its assets, the WebSocket snapshot, images
+//! extracted from request payloads and served by `GET /debug/images/{hash}`,
+//! and the usage the debug hub records for a turn.
 
 mod common;
 
@@ -278,8 +279,8 @@ async fn debug_app_js_is_served_with_strict_csp() {
         .await
         .expect("read body");
     let body = String::from_utf8(body_bytes.to_vec()).expect("utf8 body");
-    // The externalized client logic — including the WS connect that used to be
-    // inline — is here.
+    // The page's client logic, including the WebSocket connection, is in this
+    // script.
     assert!(body.contains("/debug/ws"));
     assert!(body.contains("new WebSocket"));
 }
@@ -363,9 +364,8 @@ async fn debug_usage_reports_chunk_totals() {
 
 #[tokio::test]
 async fn debug_usage_does_not_double_count_cumulative_chunks() {
-    // THE no-double-count test: a single turn emits MULTIPLE cumulative usage
-    // chunks. The usage reported to the debug hub must equal the FINAL chunk
-    // total, not the sum of the chunk totals.
+    // A single turn emits several cumulative usage chunks. The usage reported to
+    // the debug hub equals the last chunk's total, not the sum of the totals.
     let upstream = MockUpstream::default();
     upstream
         .push_response(

@@ -18,12 +18,10 @@ use common::ws_write_text_frame;
 use pretty_assertions::assert_eq;
 use tower::ServiceExt;
 
-/// The `/v1/responses` WebSocket beta path upgrades (101), accepts a single
-/// JSON request frame, and streams the SAME `response.*` events the HTTP SSE
-/// path emits — terminating on `response.completed` and closing the socket.
-/// This proves the upgrade + frame loop end-to-end against the real engine +
-/// `axum::serve` (the protocol-REVERSE-ENGINEERED frame shape — one JSON request
-/// frame in, `response.*` text frames out — is what codex-tui 0.145+ speaks).
+/// A WebSocket upgrade of `/v1/responses` is accepted with 101. The connection
+/// takes one JSON request frame and sends the `response.*` events of the HTTP
+/// SSE path as text frames, closing after `response.completed`. This is the
+/// frame shape codex-tui 0.145 and later speak.
 #[tokio::test]
 async fn responses_ws_upgrades_and_streams_response_events() {
     let upstream = MockUpstream::default();
@@ -35,15 +33,15 @@ async fn responses_ws_upgrades_and_streams_response_events() {
 
     let (mut stream, server) = ws_connect(app, "/v1/responses").await;
 
-    // Send the request as one masked text frame — a streaming `ResponsesRequest`
-    // identical to what `post_responses` accepts, so the WS path exercises the
-    // SAME engine entry point (`stream_responses`).
+    // The request is one masked text frame: a streaming `ResponsesRequest` as
+    // `post_responses` accepts it, so the WebSocket path also enters the engine
+    // through `stream_responses`.
     let request = base_request(vec![user_message("hello")]);
     let request_json = serde_json::to_string(&request).expect("serialize request");
     ws_write_text_frame(&mut stream, &request_json).await;
 
-    // Collect server text frames until Close/EOF. Expect at least
-    // `response.created` and a terminal `response.completed`.
+    // Server text frames are collected until a close frame or end of stream.
+    // They include `response.created` and a terminal `response.completed`.
     let mut types = Vec::new();
     for _ in 0..64 {
         match ws_try_read_frame(&mut stream).await {
@@ -71,10 +69,8 @@ async fn responses_ws_upgrades_and_streams_response_events() {
     );
 }
 
-/// A plain GET `/v1/responses` (no `Upgrade: websocket` header) returns 426
-/// Upgrade Required (codex's WS attempt always sends the upgrade header, so it
-/// takes the 101 branch; this guards the fallback the `Result<WebSocketUpgrade,
-/// _>` extractor rejection maps to).
+/// A GET `/v1/responses` without `Upgrade: websocket` is answered with 426
+/// Upgrade Required.
 #[tokio::test]
 async fn responses_ws_plain_get_returns_upgrade_required() {
     let app = llmconduit::build_app(test_config()).await;
@@ -91,11 +87,9 @@ async fn responses_ws_plain_get_returns_upgrade_required() {
     assert_eq!(response.status().as_u16(), 426);
 }
 
-/// The core codex-tui fix: a POST `/v1/responses` with `Content-Encoding: zstd`
-/// (codex-tui 0.145+ with `enable_request_compression`) is decompressed by the
-/// inbound middleware BEFORE the `Json` extractor runs, so the turn executes
-/// instead of 400-ing on zstd magic bytes. Before the decode layer this returned
-/// 400 "expected value at line 1 column 1".
+/// A POST `/v1/responses` with `Content-Encoding: zstd`, which codex-tui 0.145
+/// and later send with `enable_request_compression`, is decompressed before
+/// the `Json` extractor runs, and the turn executes.
 #[tokio::test]
 async fn responses_post_decodes_zstd_content_encoding() {
     let upstream = MockUpstream::default();
@@ -128,7 +122,7 @@ async fn responses_post_decodes_zstd_content_encoding() {
         "zstd body must decode and run"
     );
     let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
-    // The turn reached the upstream — proving the decoded body parsed + lowered.
+    // The turn reached the upstream, so the decoded body was parsed and lowered.
     let requests = upstream.requests().await;
     assert_eq!(requests.len(), 1);
     assert!(
@@ -140,9 +134,8 @@ async fn responses_post_decodes_zstd_content_encoding() {
     );
 }
 
-/// An unsupported `Content-Encoding` surfaces 415 (not a misleading 400 JSON
-/// parse error), so a client sending an encoding the gateway can't decode gets a
-/// precise, actionable status.
+/// An unsupported `Content-Encoding` is answered with 415, not with a 400
+/// from parsing the undecoded body as JSON.
 #[tokio::test]
 async fn responses_post_unknown_content_encoding_returns_415() {
     let gateway = test_gateway(MockUpstream::default(), MockSearch::default());

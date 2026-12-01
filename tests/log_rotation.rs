@@ -1,11 +1,9 @@
-//! Ported from claude-relay `tests/test_debug_rotation.py` (8 behaviors of
-//! `_cleanup_debug_files`), adapted to llmconduit's `cleanup_dump_files`.
+//! Age-based deletion of dump files by `log_rotation::cleanup_dump_files`.
 //!
-//! The core function takes an injected `now: SystemTime`, so most behaviors are
-//! exercised by passing a cutoff in the future to age out freshly-created files
-//! without backdating mtimes. The "mixed" and "race" cases need two files with
-//! different ages in one call, so those backdate one file via `std::fs::FileTimes`
-//! (no extra dev-dependency required).
+//! The function takes `now` as an argument, so most tests pass a time in the
+//! future to age out freshly created files. The tests that need two files of
+//! different ages in one call set one file's modification time back with
+//! `std::fs::FileTimes`.
 
 use llmconduit::log_rotation::cleanup_dump_files;
 use llmconduit::log_rotation::cleanup_dump_files_with_remover;
@@ -145,8 +143,8 @@ fn mixed_old_and_recent_files() {
     let old = dir.write("old.json");
     let recent = dir.write("recent.json");
 
-    // Backdate only `old` by 3h; with a 2h max_age and real `now`, only `old`
-    // ages out while `recent` (just written) is kept.
+    // Only `old` is set back, by 3 hours. With a maximum age of 2 hours and the
+    // real `now`, `old` is deleted and the freshly written `recent` is kept.
     backdate(&old, Duration::from_secs(3 * 3600));
 
     let deleted = cleanup_dump_files(dir.path(), MAX_AGE, SystemTime::now());
@@ -159,15 +157,12 @@ fn mixed_old_and_recent_files() {
 #[test]
 fn tolerates_removal_race_without_double_count() {
     let dir = TempDir::new();
-    // Two eligible old files. A concurrent deletion race is modeled by an
-    // injected remover that fails on its FIRST invocation (as if that file
-    // vanished between the directory read and the `remove_file` call) and really
-    // removes on every later invocation. This is ORDER-INDEPENDENT: `read_dir`
-    // yields the two files in an unspecified order, but whichever comes first
-    // gets the `Err`, so a successful removal PROVABLY follows a failed one —
-    // exercising the loop's continue-after-Err path regardless of filesystem
-    // ordering. (Pre-deleting a file, or failing a fixed filename, would not
-    // prove continuation if the successful removal happened to run first.)
+    // Two files are old enough to delete. A file that vanishes between the
+    // directory read and the removal is modeled by a remover that fails on its
+    // first call and removes on every later call. `read_dir` yields the two files
+    // in an unspecified order, and whichever comes first gets the error, so a
+    // successful removal always follows a failed one and the loop is shown to
+    // continue after an error.
     let a = dir.write("a.json");
     let b = dir.write("b.json");
     backdate(&a, Duration::from_secs(3 * 3600));
@@ -194,9 +189,9 @@ fn tolerates_removal_race_without_double_count() {
     );
     assert_eq!(deleted, 1, "only the successful removal is counted");
 
-    // The first-attempted file failed removal, so it still exists; the
-    // second-attempted file was really removed. Asserting via attempt ORDER (not
-    // a fixed name) keeps this independent of `read_dir` ordering.
+    // The file attempted first failed to be removed and still exists; the file
+    // attempted second was removed. The assertions follow the order of attempts,
+    // not file names, so they do not depend on the order `read_dir` yields.
     let failed = &remove_attempts[0];
     let removed = &remove_attempts[1];
     assert!(

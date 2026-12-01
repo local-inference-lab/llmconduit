@@ -1,49 +1,14 @@
-//! G3 keep-alive-peek contract (the *second half* of G3, separate from G3's
-//! pre-flight context budgeting). This file was promoted to a dedicated gap
-//! ("G3-peek") because the
-//! behavior is redundant with G8 + axum's SSE keep-alive — see the plan.
+//! SSE transport keep-alive on the three streaming routes.
 //!
-//! claude-relay's `_peek_with_keepalive` did two things for a streaming turn:
-//! it sent SSE keep-alive comment frames while the upstream was silent, and it
-//! buffered a reasoning-only stream until the first client-visible output (or
-//! `[DONE]`), promoting/holding the reasoning accordingly. After studying the
-//! llmconduit architecture, BOTH halves already exist here — built differently —
-//! so the contracted, testable behavior is to LOCK what exists, not to port a
-//! redundant peek (a re-implemented peek would duplicate the egress converter
-//! and add cancellation complexity to the engine for no observable gain).
+//! Every streaming response (`/v1/messages`, `/v1/chat/completions`,
+//! `/v1/responses`) is built with axum's `KeepAlive::new()`, which emits a
+//! `:` comment frame after each idle interval (15 seconds by default), and
+//! carries `Connection: keep-alive` and `X-Accel-Buffering: no`.
 //!
-//! SCOPE OF THIS FILE (deliberately narrow): the two surfaces that genuinely
-//! provide the G3 behavior in llmconduit —
-//!   1. SSE TRANSPORT KEEP-ALIVE — every streaming HTTP response is built with
-//!      axum's `KeepAlive::new()` (`http.rs` `stream_anthropic_response` /
-//!      `stream_chat_completions_response` / `stream_responses_response`),
-//!      whose `KeepAliveStream` emits a `:`-comment ping after each idle
-//!      interval (15s default). The test is PARAMETERIZED across all three
-//!      front-end streaming ingress routes (`/v1/messages`,
-//!      `/v1/chat/completions`, `/v1/responses`): for each it drives a real,
-//!      IDLE SSE response (a `PendingUpstream` that stalls after the engine's
-//!      prologue) through the http.rs path, advances the paused clock past the
-//!      interval, and asserts a keep-alive comment frame appears in the response
-//!      body — so deleting `.keep_alive(...)` from any of the three builders
-//!      makes the matching route fail (no ping is ever emitted).
-//!   2. ANTHROPIC-EGRESS reasoning-only deferral/promotion — the
-//!      `responses_to_anthropic::AnthropicStreamConverter` (gap G8) DEFERS
-//!      reasoning: it emits NO content block while only reasoning has arrived,
-//!      and resolves the buffer at the terminal (promote reasoning-only@`stop`
-//!      to a single `text` block). The test asserts event-by-event that no
-//!      content block is emitted before `response.completed`, then exactly one
-//!      promoted `text` block — so an impl that streamed reasoning as text
-//!      mid-stream (no deferral) fails.
-//!
-//! NOT claimed: this is Anthropic-EGRESS + SSE-transport only. The canonical
-//! Responses and Chat egress paths are NOT covered by the G8 reasoning-deferral
-//! behavior (they stream reasoning progressively), so nothing here asserts a
-//! reasoning-only buffering contract for them. The full reasoning-deferral
-//! matrix (length/signed/late/then-text) lives in
-//! `tests/port_response_translation.rs` and the `responses_to_anthropic.rs`
-//! unit tests; this file adds only the G3-specific ORDERING (deferral) lock and
-//! the transport keep-alive lock. Assertions are on the event sequence, never
-//! on wall-clock timing.
+//! The ping test serves each route from an upstream that never yields a chunk,
+//! advances the paused clock past the interval and reads the response body
+//! until the comment frame appears. Assertions are on the frame sequence, not
+//! on wall-clock time.
 
 mod common;
 
@@ -69,30 +34,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-/// Build a gateway over an arbitrary `UpstreamClient` (the shared
-/// `common::test_gateway` is fixed to `MockUpstream`), reusing the standard
-/// `common::test_config`.
+/// A gateway over any upstream client, with the debug hub disabled.
 fn gateway_with_upstream<U: UpstreamClient + 'static>(upstream: U) -> Arc<Gateway> {
     gateway()
         .monitor(MonitorHub::disabled())
         .build_with_client(Arc::new(upstream))
 }
 
-// --------------------------------------------------------------------------
-// (1) SSE transport keep-alive — observe the ACTUAL axum KeepAlive output
-// --------------------------------------------------------------------------
-
-/// The three front-end streaming ingress routes, each built with
+/// A streaming route. Each one is built with
 /// `.keep_alive(axum::response::sse::KeepAlive::new())` in its own `http.rs`
-/// builder (`stream_anthropic_response` / `stream_chat_completions_response` /
-/// `stream_responses_response`). A minimal STREAMING request body for each — the
-/// `PendingUpstream` makes every one of them go idle after the engine prologue.
+/// function: `stream_anthropic_response`, `stream_chat_completions_response`
+/// or `stream_responses_response`.
 struct IngressRoute {
-    /// Test label, also the human name in assertion messages.
+    /// The name used in assertion messages.
     name: &'static str,
-    /// Ingress path under test.
+    /// The route's path.
     uri: &'static str,
-    /// `http.rs` builder this route exercises (for the failure message).
+    /// The `http.rs` function that builds this route's streaming response.
     builder: &'static str,
 }
 
@@ -116,9 +74,8 @@ fn streaming_routes() -> [IngressRoute; 3] {
     ]
 }
 
-/// A minimal streaming request body for `route`, all asking for the same model
-/// the `PendingUpstream` serves. The wire shape differs per ingress but each
-/// reaches the engine and stalls on the pending upstream, going idle.
+/// A minimal streaming request body for the route at `uri`. Each one reaches
+/// the engine and stalls on the pending upstream, so the response goes idle.
 fn streaming_body(uri: &str) -> serde_json::Value {
     match uri {
         "/v1/messages" => json!({
@@ -141,25 +98,19 @@ fn streaming_body(uri: &str) -> serde_json::Value {
     }
 }
 
-/// Drive a real, IDLE SSE response through the `http.rs` streaming path for one
-/// ingress route and assert axum's keep-alive timer emits a `:`-comment ping
-/// once the idle interval elapses. Paused time (`start_paused`) keeps it
-/// deterministic and instant.
+/// Serve one route from an upstream that never yields a chunk and assert that
+/// axum's keep-alive timer emits a `:` comment frame once the idle interval
+/// has elapsed. The clock is paused, so the test takes no wall-clock time.
 ///
-/// Harness (no scheduler protocol): advance the paused clock PAST the 15s
-/// keep-alive interval FIRST, so its `Sleep` is already expired, then drain
-/// frames. Every frame is now wanted — the engine prologue, then the ping the
-/// expired timer produces the moment the inner stream is idle — so we read until
-/// the `:` comment.
+/// The clock is advanced past the 15-second interval before any frame is
+/// read, so the timer has already expired. Frames are then read until the
+/// comment appears: first the events the engine sends before the upstream
+/// answers, then the ping.
 ///
-/// Each read is wrapped in a paused-time `tokio::time::timeout`, so an ABSENT
-/// ping cannot hang the test: deleting `.keep_alive(...)` removes the
-/// `KeepAliveStream`, the body then stays pending on the permanently-pending
-/// upstream, and the timeout's own `Sleep` auto-advances to its deadline and
-/// fires `Elapsed` — a clean, deterministic failure naming the route, NOT a
-/// hang. (An unbounded `body.next().await` would never resolve, since the frame
-/// budget only counts completed reads.) The frame budget additionally guards
-/// against a stream that keeps emitting non-ping frames.
+/// Each read is bounded by a timeout on the paused clock. Without
+/// `.keep_alive(...)` the body stays pending on the upstream, the timeout
+/// fires, and the test fails naming the route instead of hanging. The frame
+/// budget bounds a stream that keeps emitting frames other than the ping.
 async fn assert_idle_stream_emits_keepalive_ping(route: &IngressRoute) {
     let app =
         llmconduit::build_app_from_gateway(gateway_with_upstream(PendingChunkUpstream::new()));
@@ -185,18 +136,16 @@ async fn assert_idle_stream_emits_keepalive_ping(route: &IngressRoute) {
 
     let mut body = response.into_body().into_data_stream();
 
-    // Expire the keep-alive interval up front. The builder's `KeepAlive::new()`
-    // started its `Sleep` when the response was constructed; advancing past it
-    // means the very next moment the inner stream is idle, `KeepAliveStream`
-    // yields the `:` ping.
+    // Expire the keep-alive interval before reading. `KeepAlive::new()` started
+    // its timer when the response was built, so the ping is due as soon as the
+    // inner stream is idle.
     tokio::time::advance(Duration::from_secs(16)).await;
 
-    // Each read is bounded by a paused-time timeout so an absent ping fails fast
-    // instead of hanging. The timeout is generous relative to the keep-alive
-    // interval; under paused time it only elapses if no frame is forthcoming.
+    // Each read is bounded by a timeout on the paused clock, which elapses only
+    // when no frame is forthcoming.
     const READ_TIMEOUT: Duration = Duration::from_secs(60);
-    // Defense against a stream that keeps emitting non-ping frames: the prologue
-    // is a handful of frames, so the ping must arrive well within this budget.
+    // The engine sends a handful of frames before the upstream answers, so the
+    // ping arrives well within this budget.
     const KEEPALIVE_FRAME_BUDGET: usize = 64;
     let mut saw_keepalive = false;
     for _ in 0..KEEPALIVE_FRAME_BUDGET {
@@ -214,7 +163,7 @@ async fn assert_idle_stream_emits_keepalive_ping(route: &IngressRoute) {
                     saw_keepalive = true;
                     break;
                 }
-                // Engine prologue / converter frame; keep draining.
+                // A frame the engine sent before the upstream answered. Keep reading.
             }
             Some(Err(err)) => panic!("{}: stream error draining frames: {err}", route.name),
             None => panic!(
@@ -234,10 +183,8 @@ async fn assert_idle_stream_emits_keepalive_ping(route: &IngressRoute) {
     );
 }
 
-/// G3-peek keep-alive, parameterized across ALL THREE streaming ingress routes
-/// (Anthropic, Chat, Responses): each must emit axum's `:` keep-alive comment on
-/// an idle stream once the interval elapses. Deleting `.keep_alive(...)` from any
-/// of the three `http.rs` builders fails the corresponding route here.
+/// Each of the three streaming routes emits axum's `:` keep-alive comment on
+/// an idle stream once the interval has elapsed.
 #[tokio::test(start_paused = true)]
 async fn idle_streams_emit_keepalive_ping_across_all_routes() {
     for route in streaming_routes() {
@@ -245,11 +192,9 @@ async fn idle_streams_emit_keepalive_ping_across_all_routes() {
     }
 }
 
-/// Companion sanity lock (the idle-ping test above is the STRONG behavioral
-/// lock): every streaming route also advertises the keep-alive transport headers
-/// set in the same `http.rs` builder block as `.keep_alive(...)`
-/// (`Connection: keep-alive`, `X-Accel-Buffering: no`). Cheap header coverage
-/// across all three routes; not a substitute for observing the ping.
+/// Every streaming route sends the keep-alive transport headers
+/// `Connection: keep-alive` and `X-Accel-Buffering: no`, which are set in the
+/// same `http.rs` functions as `.keep_alive(...)`.
 #[tokio::test]
 async fn streams_advertise_keep_alive_headers_across_all_routes() {
     for route in streaming_routes() {

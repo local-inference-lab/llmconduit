@@ -1,15 +1,10 @@
-//! Ported surface: request-translation (claude-relay test_convert_request.py).
+//! Conversion of inbound Anthropic and Chat Completions requests into the
+//! canonical Responses request, and the last transform applied to a request
+//! before it is sent upstream.
 //!
-//! claude-relay translated inbound requests into OpenAI **Chat** shape; llmconduit
-//! translates into the canonical **Responses** shape. So each behavior is ported
-//! at the contract level, not the literal output shape:
-//!   - "system merged into a system string"  ->  Anthropic: system lands in
-//!     `instructions`; Chat: system stays a system-role item in `input`.
-//!   - "tool_choice any -> required"          ->  asserted against llmconduit's
-//!     own tool_choice mapping (see port_tools coverage).
-//!
-//! Pure-function tests: they call the adapter `convert_request` directly -- no
-//! gateway/mock needed, so this file does not pull in the shared `common` lever.
+//! An Anthropic `system` becomes `instructions`; a Chat system message stays a
+//! system-role item in `input`. The tests call the adapters' `convert_request`
+//! and `finalize_request_for_backend` directly, without a gateway.
 
 use llmconduit::adapters::anthropic_to_responses;
 use llmconduit::adapters::chat_completions;
@@ -33,7 +28,7 @@ fn chat(value: serde_json::Value) -> ChatCompletionRequest {
 // Anthropic Messages -> Responses
 // ===========================================================================
 
-/// claude-relay rejected unsupported sampling knobs; llmconduit 400s on top_k.
+/// An Anthropic request with `top_k` is rejected with a 400.
 #[test]
 fn anthropic_top_k_is_rejected() {
     let err = anthropic_to_responses::convert_request(anthropic(json!({
@@ -64,8 +59,7 @@ fn anthropic_system_string_becomes_instructions() {
     );
 }
 
-/// test_system_message ... list content: system text blocks are joined into one
-/// instruction string (claude-relay collapsed list content to a string).
+/// The text blocks of a `system` list are joined into one instruction string.
 #[test]
 fn anthropic_system_blocks_join_into_instructions() {
     let result = anthropic_to_responses::convert_request(anthropic(json!({
@@ -100,8 +94,9 @@ fn anthropic_stop_sequences_map_to_typed_stop() {
     assert!(!result.extra_body.contains_key("stop"));
 }
 
-/// More than 4 stop_sequences must 400 at convert time
-/// (OPENAI_MAX_STOP_SEQUENCES=4), never silently truncate and never reach upstream.
+/// More than 4 `stop_sequences` (`OPENAI_MAX_STOP_SEQUENCES`) are rejected
+/// with a 400 at conversion. They are not truncated and nothing is sent
+/// upstream.
 #[test]
 fn anthropic_too_many_stop_sequences_are_rejected() {
     let err = anthropic_to_responses::convert_request(anthropic(json!({
@@ -128,15 +123,12 @@ fn anthropic_empty_stop_sequences_collapse_to_none() {
     assert!(!result.extra_body.contains_key("stop"));
 }
 
-// ===========================================================================
-// Leaf-finalize gap-fill wire path (U2): a typed client `stop` must beat a
-// configured `upstream_chat_kwargs.stop`, with exactly ONE `"stop"` on the wire
-// (the client value) and NO `extra_body["stop"]`. Drives the real
-// `finalize_request_for_backend` / `merge_chat_kwargs_gap_fill` leaf path and
-// inspects `serde_json::to_value(&request)` (mirroring `reqwest .json`).
-// ===========================================================================
+// The next two tests call `finalize_request_for_backend` and inspect
+// `serde_json::to_value(&request)`, the body as it is sent. A typed client
+// `stop` beats a configured `upstream_chat_kwargs.stop`: the body carries one
+// `stop`, the client's, and `extra_body` carries none.
 
-/// Build leaf policies whose GLOBAL `upstream_chat_kwargs` carries `kwargs`.
+/// Finalization policies whose global `upstream_chat_kwargs` are `kwargs`.
 fn policies_with_global_kwargs(
     kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> BackendFinalizationPolicies {
@@ -167,7 +159,7 @@ fn leaf_finalize_typed_stop_beats_configured_stop_single_wire_key() {
     finalize_request_for_backend(&mut backend, &policies);
     request = backend.request;
 
-    // Typed client value survives; the configured default never gap-fills.
+    // The client's typed value is kept, and the configured default is not added.
     assert_eq!(request.stop, Some(vec!["CLIENT".to_string()]));
     assert!(
         !request.extra_body.contains_key("stop"),
@@ -186,11 +178,10 @@ fn leaf_finalize_typed_stop_beats_configured_stop_single_wire_key() {
     assert_eq!(stop_keys, 1, "exactly one stop key on the wire");
 }
 
-/// Provider-fallback alias collision (U2): the collapsed gap-fill helper now
-/// ALWAYS applies the max-token-alias skip, so a configured/provider
-/// `max_tokens` default cannot land alongside a client `max_completion_tokens`
-/// surviving in `extra_body` (the `/v1/responses` shape). Driven through the
-/// leaf path, which shares the SAME helper as the provider-fallback call site.
+/// A configured `max_tokens` default is not added to a request that carries a
+/// client `max_completion_tokens` in `extra_body`, the form a `/v1/responses`
+/// request has. The max-token aliases count as one key when configured
+/// defaults fill the fields a request leaves unset.
 #[test]
 fn leaf_finalize_skips_provider_max_tokens_when_client_alias_present() {
     let mut request = chat(json!({
@@ -275,7 +266,7 @@ fn anthropic_output_config_json_schema_maps_to_text() {
     assert_eq!(text["format"]["name"], "answer");
 }
 
-/// Non-json_schema structured-output formats are not supported -> 400.
+/// An `output_config.format` other than `json_schema` is rejected with a 400.
 #[test]
 fn anthropic_output_config_non_json_schema_rejected() {
     let err = anthropic_to_responses::convert_request(anthropic(json!({
@@ -301,10 +292,9 @@ fn anthropic_output_config_without_format_is_noop() {
     assert!(result.text.is_none());
 }
 
-/// claude-relay mapped output_config.effort + adaptive thinking onto
-/// chat_template_kwargs.reasoning_effort. llmconduit derives baseline effort
-/// from `thinking`, then lets `output_config.effort` override it onto canonical
-/// `reasoning.effort` while thinking is adaptive (Claude Code's `/effort`).
+/// The effort of an Anthropic request is derived from `thinking`, and
+/// `output_config.effort` overrides it in `reasoning.effort` while thinking is
+/// adaptive. This is the request Claude Code's `/effort` sends.
 #[test]
 fn anthropic_output_config_effort_maps_to_reasoning_effort() {
     for level in ["low", "medium", "high", "max"] {
@@ -325,14 +315,12 @@ fn anthropic_output_config_effort_maps_to_reasoning_effort() {
     }
 }
 
-/// Effort normalization is split across two layers: `responses_to_chat::
-/// normalize_reasoning_effort` trims + lowercases only (it no longer
-/// clamps/maps), and the per-model clamp/map happens at the upstream leaf in
-/// `upstream::finalize_request_for_backend`. The adapter must NOT allow-list or
-/// clamp: case variants, surrounding whitespace, and otherwise
-/// unrecognized-but-non-empty values pass through to canonical
-/// `reasoning.effort` verbatim (trimmed) so the lowering step can normalize
-/// them. Dropping them here would silently divert to budget-derived effort.
+/// Effort normalization has two layers.
+/// `responses_to_chat::normalize_reasoning_effort` trims and lowercases, and
+/// the per-model clamp and map happen in
+/// `upstream::finalize_request_for_backend`. The Anthropic adapter passes case
+/// variants, surrounding whitespace and unrecognized non-empty values through
+/// to `reasoning.effort`, trimmed, for those layers to normalize.
 #[test]
 fn anthropic_output_config_effort_passes_through_raw_for_lowering() {
     for raw in ["HIGH", " high ", "xhigh", "ultra"] {
