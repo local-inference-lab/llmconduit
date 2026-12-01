@@ -7,6 +7,7 @@ mod common;
 use axum::Router;
 use axum::body::Body;
 use common::chat_text_sse_body;
+use common::responses_ws_turn;
 use http::Request;
 use llmconduit::AppOptions;
 use llmconduit::config::{Config, PersistedConfig};
@@ -973,76 +974,6 @@ async fn count_tokens_is_forwarded_to_an_upstream_that_speaks_messages() {
     assert_eq!(requests[0].headers["authorization"], "Bearer upstream-key");
     assert_eq!(requests[0].headers["anthropic-version"], "2023-06-01");
     assert!(!requests[0].headers.contains_key("x-api-key"));
-}
-
-/// Open a WebSocket to `/v1/responses` on a served `router`, send `payload` as
-/// one masked frame with `opcode`, and return the text frames the server sends
-/// before it closes.
-async fn responses_ws_turn(router: Router, opcode: u8, payload: &[u8]) -> Vec<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router.into_make_service()).await;
-    });
-    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(
-            b"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
-              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.unwrap());
-    }
-    assert!(
-        head.starts_with(b"HTTP/1.1 101"),
-        "{}",
-        String::from_utf8_lossy(&head)
-    );
-
-    let mask = [0x11u8, 0x22, 0x33, 0x44];
-    let mut frame = vec![0x80 | opcode];
-    match payload.len() {
-        len if len < 126 => frame.push(0x80 | len as u8),
-        len => {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        }
-    }
-    frame.extend_from_slice(&mask);
-    frame.extend(
-        payload
-            .iter()
-            .enumerate()
-            .map(|(i, byte)| byte ^ mask[i % 4]),
-    );
-    stream.write_all(&frame).await.unwrap();
-
-    let mut frames = Vec::new();
-    loop {
-        let mut header = [0u8; 2];
-        if stream.read_exact(&mut header).await.is_err() {
-            break;
-        }
-        let len = match header[1] & 0x7f {
-            126 => stream.read_u16().await.unwrap() as usize,
-            127 => stream.read_u64().await.unwrap() as usize,
-            len => len as usize,
-        };
-        let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).await.unwrap();
-        match header[0] & 0x0f {
-            0x1 => frames.push(String::from_utf8(payload).unwrap()),
-            0x8 => break,
-            _ => {}
-        }
-    }
-    server.abort();
-    frames
 }
 
 #[tokio::test]

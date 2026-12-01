@@ -7,9 +7,12 @@
 //! default, the 413 rejection, and that the real-incident size (~3 MiB, which the
 //! 2 MiB default used to reject) now passes.
 
+mod common;
+
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::http::Request;
+use common::responses_ws_turn;
 use llmconduit::config::Config;
 use llmconduit::config::PersistedConfig;
 use serde_json::json;
@@ -275,84 +278,6 @@ async fn corrupt_compressed_body_is_400_and_unsupported_encoding_is_415() {
         let status = post_encoded_chat_status(app, encoding, chat_body(16).into_bytes()).await;
         assert_eq!(status, 415, "{encoding}");
     }
-}
-
-/// Open a WebSocket to `/v1/responses` on a served `app`, send `payload` as
-/// one masked frame with `opcode`, and return the text frames the server sends
-/// before the connection ends.
-async fn responses_ws_turn(app: axum::Router, opcode: u8, payload: &[u8]) -> Vec<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service()).await;
-    });
-    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    stream
-        .write_all(
-            b"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
-              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.unwrap());
-    }
-    assert!(
-        head.starts_with(b"HTTP/1.1 101"),
-        "{}",
-        String::from_utf8_lossy(&head)
-    );
-
-    let mask = [0x11u8, 0x22, 0x33, 0x44];
-    let mut frame = vec![0x80 | opcode];
-    match payload.len() {
-        len if len < 126 => frame.push(0x80 | len as u8),
-        len if len < 65536 => {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        }
-        len => {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-    }
-    frame.extend_from_slice(&mask);
-    frame.extend(
-        payload
-            .iter()
-            .enumerate()
-            .map(|(i, byte)| byte ^ mask[i % 4]),
-    );
-    // The server may close the connection before it has read an oversized
-    // frame to its end.
-    let _ = stream.write_all(&frame).await;
-
-    let mut frames = Vec::new();
-    loop {
-        let mut header = [0u8; 2];
-        if stream.read_exact(&mut header).await.is_err() {
-            break;
-        }
-        let len = match header[1] & 0x7f {
-            126 => stream.read_u16().await.unwrap() as usize,
-            127 => stream.read_u64().await.unwrap() as usize,
-            len => len as usize,
-        };
-        let mut payload = vec![0u8; len];
-        if stream.read_exact(&mut payload).await.is_err() {
-            break;
-        }
-        match header[0] & 0x0f {
-            0x1 => frames.push(String::from_utf8(payload).unwrap()),
-            0x8 => break,
-            _ => {}
-        }
-    }
-    server.abort();
-    frames
 }
 
 fn responses_body(input_len: usize) -> String {

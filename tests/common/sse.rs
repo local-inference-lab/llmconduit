@@ -40,6 +40,16 @@ pub fn done_items(events: &[Value]) -> Vec<ResponseItem> {
         .collect()
 }
 
+/// Every collected payload as one newline-separated string, for asserting
+/// that some text appears nowhere in a stream.
+pub fn events_blob(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| event.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn sse_data_payloads(body: &str) -> impl Iterator<Item = &str> {
     body.split("\n\n")
         .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))

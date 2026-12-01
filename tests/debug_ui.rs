@@ -6,7 +6,15 @@ mod common;
 use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
+use common::base_request;
+use common::collect_stream;
+use common::debug_usage;
+use common::test_config;
 use common::test_gateway;
+use common::text_response;
+use common::user_message;
+use common::ws_connect;
+use common::ws_read_frame;
 
 use axum::Router;
 use axum::body::Body;
@@ -167,4 +175,242 @@ async fn images_are_not_served_without_the_debug_ui() {
     let app = llmconduit::build_app_from_gateway(gateway);
     let response = get(&app, &format!("/debug/images/{PNG_SHA256}")).await;
     assert_eq!(response.status().as_u16(), 404);
+}
+
+#[tokio::test]
+async fn debug_ui_is_disabled_by_default() {
+    let app = llmconduit::build_app(test_config()).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/debug")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status().as_u16(), 404);
+}
+
+#[tokio::test]
+async fn serves_embedded_debug_web_ui_when_enabled() {
+    // `/debug` serves without credentials. The client logic lives in
+    // `/debug/app.js` so `/debug` can ship a strict `script-src 'self'` CSP.
+    let app = llmconduit::build_app_with_options(
+        test_config(),
+        llmconduit::AppOptions {
+            with_debug_ui: true,
+        },
+    )
+    .await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/debug")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status().as_u16(), 200);
+    let csp = response
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("/debug carries a CSP")
+        .to_string();
+    // The inline module script was externalized → the CSP needs NO
+    // 'unsafe-inline' in script-src.
+    assert!(csp.contains("script-src 'self'"), "csp: {csp}");
+    assert!(
+        !csp.contains("script-src 'self' 'unsafe-inline'"),
+        "/debug script-src must not allow unsafe-inline: {csp}"
+    );
+    assert!(csp.contains("frame-ancestors 'none'"), "csp: {csp}");
+    assert_security_headers(response.headers());
+
+    let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let body = String::from_utf8(body_bytes.to_vec()).expect("utf8 body");
+    assert!(body.contains("llmconduit debug"));
+    // The script is now an external reference, not an inline module.
+    assert!(
+        body.contains("src=\"/debug/app.js\""),
+        "expected external script tag"
+    );
+    assert!(
+        !body.contains("new WebSocket"),
+        "client logic must live in /debug/app.js, not inline"
+    );
+}
+
+#[tokio::test]
+async fn debug_app_js_is_served_with_strict_csp() {
+    let app = llmconduit::build_app_with_options(
+        test_config(),
+        llmconduit::AppOptions {
+            with_debug_ui: true,
+        },
+    )
+    .await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/debug/app.js")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    let body_bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let body = String::from_utf8(body_bytes.to_vec()).expect("utf8 body");
+    // The externalized client logic — including the WS connect that used to be
+    // inline — is here.
+    assert!(body.contains("/debug/ws"));
+    assert!(body.contains("new WebSocket"));
+}
+
+fn assert_security_headers(headers: &axum::http::HeaderMap) {
+    assert_eq!(
+        headers
+            .get(axum::http::header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get(axum::http::header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
+async fn debug_ws_upgrades_without_credentials_and_sends_snapshot() {
+    let app = llmconduit::build_app_from_gateway_with_options(
+        test_gateway(MockUpstream::default(), MockSearch::default()),
+        llmconduit::AppOptions {
+            with_debug_ui: true,
+        },
+    );
+    let (mut stream, server) = ws_connect(app, "/debug/ws").await;
+
+    // The socket streams bare `DebugWsMessage` frames: the snapshot opens with
+    // `hello` and, with no retained requests, ends with `snapshot_done`.
+    let mut types = Vec::new();
+    for _ in 0..2 {
+        let (opcode, payload) = ws_read_frame(&mut stream).await;
+        assert_eq!(opcode, 0x1, "debug frames are text messages");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("frame is JSON");
+        types.push(value["type"].as_str().unwrap_or("").to_string());
+    }
+    assert_eq!(types, ["hello", "snapshot_done"]);
+
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test]
+async fn debug_usage_reports_chunk_totals() {
+    // A clean stream with a single cumulative usage chunk: the usage reported to
+    // the debug hub equals the chunk total.
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hello")
+                .usage_with_details(100, 40, 140, Some(10), Some(7)),
+        )
+        .await;
+    let gateway = test_gateway(upstream, MockSearch::default());
+
+    let request = base_request(vec![user_message("hi")]);
+    let stream = gateway
+        .clone()
+        .stream_responses(request)
+        .await
+        .expect("stream");
+    let _events = collect_stream(stream).await; // drain to completion
+
+    assert_eq!(debug_usage(&gateway), Some((100, 40, 140, 10, 7)));
+}
+
+#[tokio::test]
+async fn debug_usage_does_not_double_count_cumulative_chunks() {
+    // THE no-double-count test: a single turn emits MULTIPLE cumulative usage
+    // chunks. The usage reported to the debug hub must equal the FINAL chunk
+    // total, not the sum of the chunk totals.
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hel")
+                // cumulative usage grows across chunks within the SAME turn:
+                .usage(100, 10, 110)
+                .text("lo")
+                .usage(100, 25, 125)
+                .usage(100, 40, 140),
+        )
+        .await;
+    let gateway = test_gateway(upstream, MockSearch::default());
+
+    let request = base_request(vec![user_message("hi")]);
+    let stream = gateway
+        .clone()
+        .stream_responses(request)
+        .await
+        .expect("stream");
+    let _events = collect_stream(stream).await;
+
+    assert_eq!(
+        debug_usage(&gateway),
+        Some((100, 40, 140, 0, 0)),
+        "the hub holds the LAST cumulative total (140), not the sum 110+125+140"
+    );
+}
+
+#[tokio::test]
+async fn debug_usage_absent_without_a_usage_chunk() {
+    // A turn with no usage chunk reports no usage to the debug hub.
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(text_response("chat-1", "Hello"))
+        .await;
+    let gateway = test_gateway(upstream, MockSearch::default());
+
+    let request = base_request(vec![user_message("hi")]);
+    let stream = gateway
+        .clone()
+        .stream_responses(request)
+        .await
+        .expect("stream");
+    let _events = collect_stream(stream).await;
+
+    assert_eq!(debug_usage(&gateway), None, "no usage chunk → no usage");
 }

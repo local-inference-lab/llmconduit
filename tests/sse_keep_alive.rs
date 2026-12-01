@@ -47,23 +47,23 @@
 
 mod common;
 
+use common::MockSearch;
+use common::MockUpstream;
+use common::PendingChunkUpstream;
+use common::base_request;
 use common::gateway;
+use common::test_gateway;
+use common::text_response;
+use common::user_message;
+use llmconduit::models::responses::ResponsesRequest;
+use pretty_assertions::assert_eq;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
 use futures::StreamExt;
-use llmconduit::adapters::responses_to_anthropic::AnthropicStreamConverter;
 use llmconduit::engine::Gateway;
-use llmconduit::engine::SseEvent;
-use llmconduit::error::AppError;
-use llmconduit::models::anthropic::AnthropicContentBlockStart;
-use llmconduit::models::anthropic::AnthropicDelta;
-use llmconduit::models::anthropic::AnthropicStreamEvent;
 use llmconduit::monitor::MonitorHub;
 use llmconduit::upstream::UpstreamClient;
-use llmconduit::upstream::UpstreamModelEntry;
-use llmconduit::upstream::UpstreamStream;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,40 +81,6 @@ fn gateway_with_upstream<U: UpstreamClient + 'static>(upstream: U) -> Arc<Gatewa
 // --------------------------------------------------------------------------
 // (1) SSE transport keep-alive — observe the ACTUAL axum KeepAlive output
 // --------------------------------------------------------------------------
-
-/// An upstream whose chat stream never yields a chunk: it stays pending forever.
-/// This forces the engine's SSE output to go IDLE after its prologue
-/// (`response.created` / `response.in_progress` → Anthropic `ping` /
-/// `message_start`), which is exactly the state axum's keep-alive timer guards.
-#[derive(Clone, Default)]
-struct PendingUpstream;
-
-#[async_trait]
-impl UpstreamClient for PendingUpstream {
-    async fn stream_chat_completion(
-        &self,
-        _backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<UpstreamStream, AppError> {
-        // A stream that is immediately and permanently pending.
-        let stream = async_stream::stream! {
-            std::future::pending::<()>().await;
-            // Unreachable; present only to fix the stream item type.
-            yield Err(AppError::internal("unreachable"));
-        };
-        Ok(Box::pin(stream))
-    }
-
-    async fn list_models(&self) -> Result<reqwest::Response, AppError> {
-        Err(AppError::internal("unused in this test"))
-    }
-
-    async fn supported_model_catalog(&self) -> Result<Vec<UpstreamModelEntry>, AppError> {
-        Ok(vec![UpstreamModelEntry {
-            id: "glm-5.1".to_string(),
-            context_limit: None,
-        }])
-    }
-}
 
 /// The three front-end streaming ingress routes, each built with
 /// `.keep_alive(axum::response::sse::KeepAlive::new())` in its own `http.rs`
@@ -195,7 +161,8 @@ fn streaming_body(uri: &str) -> serde_json::Value {
 /// budget only counts completed reads.) The frame budget additionally guards
 /// against a stream that keeps emitting non-ping frames.
 async fn assert_idle_stream_emits_keepalive_ping(route: &IngressRoute) {
-    let app = llmconduit::build_app_from_gateway(gateway_with_upstream(PendingUpstream));
+    let app =
+        llmconduit::build_app_from_gateway(gateway_with_upstream(PendingChunkUpstream::new()));
 
     let body = streaming_body(route.uri);
     let response = app
@@ -286,7 +253,8 @@ async fn idle_streams_emit_keepalive_ping_across_all_routes() {
 #[tokio::test]
 async fn streams_advertise_keep_alive_headers_across_all_routes() {
     for route in streaming_routes() {
-        let app = llmconduit::build_app_from_gateway(gateway_with_upstream(PendingUpstream));
+        let app =
+            llmconduit::build_app_from_gateway(gateway_with_upstream(PendingChunkUpstream::new()));
         let body = streaming_body(route.uri);
         let response = app
             .oneshot(
@@ -319,258 +287,36 @@ async fn streams_advertise_keep_alive_headers_across_all_routes() {
     }
 }
 
-// --------------------------------------------------------------------------
-// (2) Anthropic-egress reasoning-only deferral — event-by-event ORDERING lock
-// --------------------------------------------------------------------------
+#[tokio::test]
+async fn sse_responses_include_connection_keep_alive() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(text_response("chat-1", "hello"))
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
-fn created_event() -> SseEvent {
-    SseEvent {
-        event: "response.created".to_string(),
-        data: json!({ "type": "response.created", "response": { "id": "resp_g3" } }),
-    }
-}
+    let request = ResponsesRequest {
+        reasoning: None,
+        ..base_request(vec![user_message("hi")])
+    };
 
-fn reasoning_item_added_event() -> SseEvent {
-    SseEvent {
-        event: "response.output_item.added".to_string(),
-        data: json!({
-            "type": "response.output_item.added",
-            "item": { "type": "reasoning", "role": "" }
-        }),
-    }
-}
+    let app = llmconduit::build_app_from_gateway(gateway);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).expect("serialize")))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
 
-fn reasoning_delta_event(text: &str) -> SseEvent {
-    SseEvent {
-        event: "response.reasoning_text.delta".to_string(),
-        data: json!({
-            "type": "response.reasoning_text.delta",
-            "delta": text,
-            "content_index": 0
-        }),
-    }
-}
-
-fn reasoning_item_done_event() -> SseEvent {
-    SseEvent {
-        event: "response.output_item.done".to_string(),
-        data: json!({
-            "type": "response.output_item.done",
-            "item": { "type": "reasoning" }
-        }),
-    }
-}
-
-fn completed_event() -> SseEvent {
-    SseEvent {
-        event: "response.completed".to_string(),
-        data: json!({ "type": "response.completed", "response": { "id": "resp_g3" } }),
-    }
-}
-
-/// G3 contract (Anthropic egress only) — reasoning-only@`stop` is DEFERRED then
-/// PROMOTED. Feed the canonical Responses SSE for a reasoning-only turn ending
-/// at a clean completion straight into `AnthropicStreamConverter` and assert,
-/// event by event:
-///   - NO `content_block_start` (text, thinking, or otherwise) is emitted while
-///     only reasoning has arrived — i.e. before the terminal — proving the
-///     reasoning is BUFFERED, not streamed; and
-///   - the reasoning then appears as exactly one PROMOTED `text` block whose
-///     `content_block_start` arrives at/after the terminal `response.completed`,
-///     with NO `thinking` block.
-///
-/// FAILS IF the converter loses deferral: an impl that emitted reasoning as a
-/// text/thinking block mid-stream would produce a `content_block_start` before
-/// the completion event, tripping the "no content block before terminal" assert.
-#[test]
-fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
-    let mut converter = AnthropicStreamConverter::new("claude-3-7-sonnet".to_string());
-
-    // Per-input emissions, kept separate so we can assert WHAT was emitted at
-    // each step (the ordering is the contract, not just the final set).
-    let after_created = converter.convert(&created_event());
-    let after_item_added = converter.convert(&reasoning_item_added_event());
-    let after_reasoning_1 = converter.convert(&reasoning_delta_event("The answer "));
-    let after_reasoning_2 = converter.convert(&reasoning_delta_event("is 42"));
-    let after_item_done = converter.convert(&reasoning_item_done_event());
-    let after_completed = converter.convert(&completed_event());
-
-    // While only reasoning has been seen, the converter must NOT open any content
-    // block — the reasoning is buffered/deferred. (message_start/ping are
-    // allowed; a `content_block_start` is NOT. Nor is a `message_delta`: C1
-    // made `record_output_delta` bookkeeping-only, so the only `message_delta`
-    // in the whole stream is the terminal one emitted at `response.completed`.)
-    let pre_terminal = [
-        ("created", &after_created),
-        ("reasoning_item_added", &after_item_added),
-        ("reasoning_delta_1", &after_reasoning_1),
-        ("reasoning_delta_2", &after_reasoning_2),
-        ("reasoning_item_done", &after_item_done),
-    ];
-    for (label, batch) in pre_terminal {
-        assert!(
-            !batch
-                .iter()
-                .any(|event| matches!(event, AnthropicStreamEvent::ContentBlockStart { .. })),
-            "no content block may be opened before the terminal (deferral); \
-             one was opened at step `{label}`: {batch:?}"
-        );
-        assert!(
-            !batch
-                .iter()
-                .any(|event| matches!(event, AnthropicStreamEvent::ContentBlockDelta { .. })),
-            "no content_block_delta may be emitted before the terminal; \
-             one was emitted at step `{label}`: {batch:?}"
-        );
-        assert!(
-            !batch
-                .iter()
-                .any(|event| matches!(event, AnthropicStreamEvent::MessageDelta { .. })),
-            "no message_delta may appear before the terminal (C1: bookkeeping-only \
-             progress, no wire event); one was emitted at step `{label}`: {batch:?}"
-        );
-    }
-
-    // The promotion happens AT the terminal: the completed event is where the
-    // buffer is resolved into a single `text` block.
-    let block_starts: Vec<&AnthropicContentBlockStart> = after_completed
-        .iter()
-        .filter_map(|event| match event {
-            AnthropicStreamEvent::ContentBlockStart { content_block, .. } => Some(content_block),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        block_starts.len(),
-        1,
-        "the terminal must open exactly one content block (the promoted text): {after_completed:?}"
-    );
-    assert!(
-        matches!(block_starts[0], AnthropicContentBlockStart::Text { .. }),
-        "reasoning-only@stop must promote to a TEXT block, not thinking/other: {after_completed:?}"
-    );
-
-    // The promoted text carries the buffered reasoning, and NO thinking block or
-    // thinking delta is ever emitted across the whole stream.
-    let all: Vec<AnthropicStreamEvent> = [
-        after_created,
-        after_item_added,
-        after_reasoning_1,
-        after_reasoning_2,
-        after_item_done,
-        after_completed,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    let promoted_text: String = all
-        .iter()
-        .filter_map(|event| match event {
-            AnthropicStreamEvent::ContentBlockDelta {
-                delta: AnthropicDelta::TextDelta { text },
-                ..
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(promoted_text, "The answer is 42");
-
-    assert!(
-        !all.iter().any(|event| matches!(
-            event,
-            AnthropicStreamEvent::ContentBlockStart {
-                content_block: AnthropicContentBlockStart::Thinking { .. },
-                ..
-            }
-        )),
-        "promoted reasoning must NOT also emit a thinking block: {all:?}"
-    );
-    assert!(
-        !all.iter().any(|event| matches!(
-            event,
-            AnthropicStreamEvent::ContentBlockDelta {
-                delta: AnthropicDelta::ThinkingDelta { .. },
-                ..
-            }
-        )),
-        "no thinking_delta may be emitted for a promoted reasoning-only turn: {all:?}"
-    );
-
-    // The stream still terminates cleanly.
-    assert!(
-        all.iter()
-            .any(|event| matches!(event, AnthropicStreamEvent::MessageStop)),
-        "stream must end with message_stop: {all:?}"
-    );
-
-    // T5: full harness proof on this REAL converter run. `Surface::TextOnly`
-    // fits -- the promoted block is `text`, never `thinking`, so invariant 4
-    // (signature requirement) is irrelevant here.
-    llmconduit::adapters::responses_to_anthropic::conformance::assert_stream_conformant(
-        &all,
-        llmconduit::adapters::responses_to_anthropic::conformance::Surface::TextOnly,
-    );
-}
-
-/// Task 0B1: prove the conformance harness is reachable from THIS integration
-/// crate at the public path `llmconduit::adapters::responses_to_anthropic::
-/// conformance`, operating on real `AnthropicStreamEvent`s the way the other
-/// tests in this file construct `AnthropicStreamConverter` output. Hand-built
-/// events, NOT real converter output (the converter is not wired to the
-/// harness yet).
-#[test]
-fn conformance_harness_is_reachable_from_port_streaming_peek_crate() {
-    use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
-    use llmconduit::adapters::responses_to_anthropic::conformance::assert_stream_conformant;
-    use llmconduit::models::anthropic::AnthropicMessageDeltaBody;
-    use llmconduit::models::anthropic::AnthropicMessageStart;
-    use llmconduit::models::anthropic::AnthropicUsage;
-
-    let events = vec![
-        AnthropicStreamEvent::MessageStart {
-            message: AnthropicMessageStart {
-                id: "msg_1".to_string(),
-                kind: "message".to_string(),
-                role: "assistant".to_string(),
-                content: Vec::new(),
-                model: "m".to_string(),
-                stop_reason: None,
-                stop_sequence: None,
-                usage: AnthropicUsage {
-                    input_tokens: Some(1),
-                    output_tokens: Some(0),
-                    output_tokens_details: None,
-                    server_tool_use: None,
-                },
-            },
-        },
-        AnthropicStreamEvent::ContentBlockStart {
-            index: 0,
-            content_block: AnthropicContentBlockStart::Text {
-                text: String::new(),
-            },
-        },
-        AnthropicStreamEvent::ContentBlockDelta {
-            index: 0,
-            delta: AnthropicDelta::TextDelta {
-                text: "hi".to_string(),
-            },
-        },
-        AnthropicStreamEvent::ContentBlockStop { index: 0 },
-        AnthropicStreamEvent::MessageDelta {
-            delta: AnthropicMessageDeltaBody {
-                stop_reason: Some("end_turn".to_string()),
-                stop_sequence: None,
-            },
-            usage: AnthropicUsage {
-                input_tokens: Some(1),
-                output_tokens: Some(1),
-                output_tokens_details: None,
-                server_tool_use: None,
-            },
-        },
-        AnthropicStreamEvent::MessageStop,
-    ];
-    assert_stream_conformant(&events, Surface::TextOnly);
+    assert_eq!(response.status().as_u16(), 200);
+    let connection = response
+        .headers()
+        .get("connection")
+        .and_then(|v| v.to_str().ok());
+    assert_eq!(connection, Some("keep-alive"));
 }

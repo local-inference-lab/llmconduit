@@ -31,6 +31,11 @@ use common::MockSearch;
 use common::MockUpstream;
 use common::parse_anthropic_sse_events;
 use common::test_gateway;
+use llmconduit::adapters::responses_to_anthropic::AnthropicStreamConverter;
+use llmconduit::engine::SseEvent;
+use llmconduit::models::anthropic::AnthropicContentBlockStart;
+use llmconduit::models::anthropic::AnthropicDelta;
+use llmconduit::models::anthropic::AnthropicStreamEvent;
 use serde_json::Value;
 use serde_json::json;
 use tower::ServiceExt;
@@ -470,4 +475,256 @@ async fn post_web_search_reasoning_and_answer_are_preserved() {
     );
     assert_eq!(terminal_stop_reason(&events), "end_turn");
     assert_well_formed(&events);
+}
+
+fn created_event() -> SseEvent {
+    SseEvent {
+        event: "response.created".to_string(),
+        data: json!({ "type": "response.created", "response": { "id": "resp_g3" } }),
+    }
+}
+
+fn reasoning_item_added_event() -> SseEvent {
+    SseEvent {
+        event: "response.output_item.added".to_string(),
+        data: json!({
+            "type": "response.output_item.added",
+            "item": { "type": "reasoning", "role": "" }
+        }),
+    }
+}
+
+fn reasoning_delta_event(text: &str) -> SseEvent {
+    SseEvent {
+        event: "response.reasoning_text.delta".to_string(),
+        data: json!({
+            "type": "response.reasoning_text.delta",
+            "delta": text,
+            "content_index": 0
+        }),
+    }
+}
+
+fn reasoning_item_done_event() -> SseEvent {
+    SseEvent {
+        event: "response.output_item.done".to_string(),
+        data: json!({
+            "type": "response.output_item.done",
+            "item": { "type": "reasoning" }
+        }),
+    }
+}
+
+fn completed_event() -> SseEvent {
+    SseEvent {
+        event: "response.completed".to_string(),
+        data: json!({ "type": "response.completed", "response": { "id": "resp_g3" } }),
+    }
+}
+
+/// G3 contract (Anthropic egress only) — reasoning-only@`stop` is DEFERRED then
+/// PROMOTED. Feed the canonical Responses SSE for a reasoning-only turn ending
+/// at a clean completion straight into `AnthropicStreamConverter` and assert,
+/// event by event:
+///   - NO `content_block_start` (text, thinking, or otherwise) is emitted while
+///     only reasoning has arrived — i.e. before the terminal — proving the
+///     reasoning is BUFFERED, not streamed; and
+///   - the reasoning then appears as exactly one PROMOTED `text` block whose
+///     `content_block_start` arrives at/after the terminal `response.completed`,
+///     with NO `thinking` block.
+///
+/// FAILS IF the converter loses deferral: an impl that emitted reasoning as a
+/// text/thinking block mid-stream would produce a `content_block_start` before
+/// the completion event, tripping the "no content block before terminal" assert.
+#[test]
+fn anthropic_reasoning_only_is_buffered_until_terminal_then_promoted_to_text() {
+    let mut converter = AnthropicStreamConverter::new("claude-3-7-sonnet".to_string());
+
+    // Per-input emissions, kept separate so we can assert WHAT was emitted at
+    // each step (the ordering is the contract, not just the final set).
+    let after_created = converter.convert(&created_event());
+    let after_item_added = converter.convert(&reasoning_item_added_event());
+    let after_reasoning_1 = converter.convert(&reasoning_delta_event("The answer "));
+    let after_reasoning_2 = converter.convert(&reasoning_delta_event("is 42"));
+    let after_item_done = converter.convert(&reasoning_item_done_event());
+    let after_completed = converter.convert(&completed_event());
+
+    // While only reasoning has been seen, the converter must NOT open any content
+    // block — the reasoning is buffered/deferred. (message_start/ping are
+    // allowed; a `content_block_start` is NOT. Nor is a `message_delta`: C1
+    // made `record_output_delta` bookkeeping-only, so the only `message_delta`
+    // in the whole stream is the terminal one emitted at `response.completed`.)
+    let pre_terminal = [
+        ("created", &after_created),
+        ("reasoning_item_added", &after_item_added),
+        ("reasoning_delta_1", &after_reasoning_1),
+        ("reasoning_delta_2", &after_reasoning_2),
+        ("reasoning_item_done", &after_item_done),
+    ];
+    for (label, batch) in pre_terminal {
+        assert!(
+            !batch
+                .iter()
+                .any(|event| matches!(event, AnthropicStreamEvent::ContentBlockStart { .. })),
+            "no content block may be opened before the terminal (deferral); \
+             one was opened at step `{label}`: {batch:?}"
+        );
+        assert!(
+            !batch
+                .iter()
+                .any(|event| matches!(event, AnthropicStreamEvent::ContentBlockDelta { .. })),
+            "no content_block_delta may be emitted before the terminal; \
+             one was emitted at step `{label}`: {batch:?}"
+        );
+        assert!(
+            !batch
+                .iter()
+                .any(|event| matches!(event, AnthropicStreamEvent::MessageDelta { .. })),
+            "no message_delta may appear before the terminal (C1: bookkeeping-only \
+             progress, no wire event); one was emitted at step `{label}`: {batch:?}"
+        );
+    }
+
+    // The promotion happens AT the terminal: the completed event is where the
+    // buffer is resolved into a single `text` block.
+    let block_starts: Vec<&AnthropicContentBlockStart> = after_completed
+        .iter()
+        .filter_map(|event| match event {
+            AnthropicStreamEvent::ContentBlockStart { content_block, .. } => Some(content_block),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        block_starts.len(),
+        1,
+        "the terminal must open exactly one content block (the promoted text): {after_completed:?}"
+    );
+    assert!(
+        matches!(block_starts[0], AnthropicContentBlockStart::Text { .. }),
+        "reasoning-only@stop must promote to a TEXT block, not thinking/other: {after_completed:?}"
+    );
+
+    // The promoted text carries the buffered reasoning, and NO thinking block or
+    // thinking delta is ever emitted across the whole stream.
+    let all: Vec<AnthropicStreamEvent> = [
+        after_created,
+        after_item_added,
+        after_reasoning_1,
+        after_reasoning_2,
+        after_item_done,
+        after_completed,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let promoted_text: String = all
+        .iter()
+        .filter_map(|event| match event {
+            AnthropicStreamEvent::ContentBlockDelta {
+                delta: AnthropicDelta::TextDelta { text },
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(promoted_text, "The answer is 42");
+
+    assert!(
+        !all.iter().any(|event| matches!(
+            event,
+            AnthropicStreamEvent::ContentBlockStart {
+                content_block: AnthropicContentBlockStart::Thinking { .. },
+                ..
+            }
+        )),
+        "promoted reasoning must NOT also emit a thinking block: {all:?}"
+    );
+    assert!(
+        !all.iter().any(|event| matches!(
+            event,
+            AnthropicStreamEvent::ContentBlockDelta {
+                delta: AnthropicDelta::ThinkingDelta { .. },
+                ..
+            }
+        )),
+        "no thinking_delta may be emitted for a promoted reasoning-only turn: {all:?}"
+    );
+
+    // The stream still terminates cleanly.
+    assert!(
+        all.iter()
+            .any(|event| matches!(event, AnthropicStreamEvent::MessageStop)),
+        "stream must end with message_stop: {all:?}"
+    );
+
+    // T5: full harness proof on this REAL converter run. `Surface::TextOnly`
+    // fits -- the promoted block is `text`, never `thinking`, so invariant 4
+    // (signature requirement) is irrelevant here.
+    llmconduit::adapters::responses_to_anthropic::conformance::assert_stream_conformant(
+        &all,
+        llmconduit::adapters::responses_to_anthropic::conformance::Surface::TextOnly,
+    );
+}
+
+/// Task 0B1: prove the conformance harness is reachable from THIS integration
+/// crate at the public path `llmconduit::adapters::responses_to_anthropic::
+/// conformance`, operating on real `AnthropicStreamEvent`s the way the other
+/// tests in this file construct `AnthropicStreamConverter` output. Hand-built
+/// events, NOT real converter output (the converter is not wired to the
+/// harness yet).
+#[test]
+fn conformance_harness_accepts_a_hand_built_typed_event_stream() {
+    use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
+    use llmconduit::adapters::responses_to_anthropic::conformance::assert_stream_conformant;
+    use llmconduit::models::anthropic::AnthropicMessageDeltaBody;
+    use llmconduit::models::anthropic::AnthropicMessageStart;
+    use llmconduit::models::anthropic::AnthropicUsage;
+
+    let events = vec![
+        AnthropicStreamEvent::MessageStart {
+            message: AnthropicMessageStart {
+                id: "msg_1".to_string(),
+                kind: "message".to_string(),
+                role: "assistant".to_string(),
+                content: Vec::new(),
+                model: "m".to_string(),
+                stop_reason: None,
+                stop_sequence: None,
+                usage: AnthropicUsage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(0),
+                    output_tokens_details: None,
+                    server_tool_use: None,
+                },
+            },
+        },
+        AnthropicStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: AnthropicContentBlockStart::Text {
+                text: String::new(),
+            },
+        },
+        AnthropicStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: AnthropicDelta::TextDelta {
+                text: "hi".to_string(),
+            },
+        },
+        AnthropicStreamEvent::ContentBlockStop { index: 0 },
+        AnthropicStreamEvent::MessageDelta {
+            delta: AnthropicMessageDeltaBody {
+                stop_reason: Some("end_turn".to_string()),
+                stop_sequence: None,
+            },
+            usage: AnthropicUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                output_tokens_details: None,
+                server_tool_use: None,
+            },
+        },
+        AnthropicStreamEvent::MessageStop,
+    ];
+    assert_stream_conformant(&events, Surface::TextOnly);
 }

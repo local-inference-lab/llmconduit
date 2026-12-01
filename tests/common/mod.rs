@@ -6,12 +6,16 @@
 #![allow(dead_code, unused_imports)]
 
 mod chunks;
+mod http;
 mod sse;
 mod upstream;
+mod ws;
 
 pub use chunks::*;
+pub use http::*;
 pub use sse::*;
 pub use upstream::*;
+pub use ws::*;
 
 use llmconduit::config::Config;
 use llmconduit::config::FallbackUpstreamConfig;
@@ -22,6 +26,7 @@ use llmconduit::models::responses::ContentItem;
 use llmconduit::models::responses::ReasoningRequest;
 use llmconduit::models::responses::ResponseItem;
 use llmconduit::models::responses::ResponsesRequest;
+use llmconduit::models::responses::ToolSpec;
 use llmconduit::monitor::DebugRequestStatus;
 use llmconduit::monitor::DebugWsMessage;
 use llmconduit::monitor::MonitorHub;
@@ -231,6 +236,17 @@ pub fn user_message(text: &str) -> ResponseItem {
             text: text.to_string(),
         }],
         phase: None,
+    }
+}
+
+/// The hosted `web_search` tool of a Responses request.
+pub fn hosted_web_search_tool() -> ToolSpec {
+    ToolSpec::WebSearch {
+        external_web_access: Some(true),
+        filters: None,
+        user_location: None,
+        search_context_size: None,
+        search_content_types: None,
     }
 }
 
