@@ -545,7 +545,10 @@ pub struct Config {
     /// Require exact model IDs or configured routes/aliases and disable failover.
     /// Blank model names still select the first catalog model.
     pub strict_routing: bool,
-    pub upstream_failure_cooldown_secs: u64,
+    /// Seconds between background `/v1/models` probes of each upstream
+    /// endpoint. The probes maintain endpoint reachability and the model
+    /// catalog. Values below 1 are treated as 1.
+    pub upstream_probe_interval_secs: u64,
     pub model_profiles: BTreeMap<String, ModelProfile>,
     /// Ad-hoc model routes (G7). Each route maps a request-model *name* (which
     /// may be a glob pattern such as `claude-opus-*`) to a synthetic upstream
@@ -982,8 +985,8 @@ pub struct PersistedConfig {
     pub fallback_upstreams: Vec<PersistedFallbackUpstream>,
     #[serde(default)]
     pub strict_routing: bool,
-    #[serde(default = "default_upstream_failure_cooldown_secs")]
-    pub upstream_failure_cooldown_secs: u64,
+    #[serde(default = "default_upstream_probe_interval_secs")]
+    pub upstream_probe_interval_secs: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_profile_templates: BTreeMap<String, PersistedModelProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1060,8 +1063,8 @@ fn default_flatten_content() -> bool {
     true
 }
 
-fn default_upstream_failure_cooldown_secs() -> u64 {
-    30
+fn default_upstream_probe_interval_secs() -> u64 {
+    5
 }
 
 fn default_min_completion_tokens() -> i64 {
@@ -1097,7 +1100,7 @@ impl Default for PersistedConfig {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: default_upstream_failure_cooldown_secs(),
+            upstream_probe_interval_secs: default_upstream_probe_interval_secs(),
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::new(),
             model_routes: OrderedModelRoutes::default(),
@@ -1279,7 +1282,7 @@ impl Config {
             upstreams,
             fallback_upstreams,
             strict_routing: config.strict_routing,
-            upstream_failure_cooldown_secs: config.upstream_failure_cooldown_secs,
+            upstream_probe_interval_secs: config.upstream_probe_interval_secs,
             model_profiles,
             model_routes,
             template_family: normalize_template_family(config.template_family.as_deref()),
@@ -2124,10 +2127,10 @@ fn apply_env_overrides(config: &mut PersistedConfig) {
     {
         config.upstream_chat_kwargs = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_FAILURE_COOLDOWN_SECS")
+    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS")
         && let Ok(parsed) = value.parse()
     {
-        config.upstream_failure_cooldown_secs = parsed;
+        config.upstream_probe_interval_secs = parsed;
     }
     if let Ok(value) = env::var("LLMCONDUIT_BRAVE_BASE_URL")
         && !value.trim().is_empty()
@@ -2510,13 +2513,13 @@ model_profiles:
                     upstream_request_log_path: None,
                 },
             ],
-            upstream_failure_cooldown_secs: 12,
+            upstream_probe_interval_secs: 12,
             ..PersistedConfig::default()
         };
 
         let result = Config::from_persisted(&config).expect("config");
 
-        assert_eq!(result.upstream_failure_cooldown_secs, 12);
+        assert_eq!(result.upstream_probe_interval_secs, 12);
         assert_eq!(result.fallback_upstreams.len(), 2);
         assert_eq!(result.fallback_upstreams[0].name, "backup");
         assert_eq!(
@@ -2719,16 +2722,16 @@ model_profiles:
     }
 
     #[test]
-    fn apply_env_overrides_upstream_failure_cooldown() {
+    fn apply_env_overrides_upstream_probe_interval() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         unsafe {
-            std::env::set_var("LLMCONDUIT_UPSTREAM_FAILURE_COOLDOWN_SECS", "7");
+            std::env::set_var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS", "7");
         }
         let mut config = PersistedConfig::default();
         apply_env_overrides(&mut config);
-        assert_eq!(config.upstream_failure_cooldown_secs, 7);
+        assert_eq!(config.upstream_probe_interval_secs, 7);
         unsafe {
-            std::env::remove_var("LLMCONDUIT_UPSTREAM_FAILURE_COOLDOWN_SECS");
+            std::env::remove_var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS");
         };
     }
 
@@ -2752,7 +2755,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::from_iter([(
                 "streaming-reasoning".to_string(),
                 PersistedModelProfile {
@@ -2827,7 +2830,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([(
                 "Reasoner-A26".to_string(),
@@ -2993,7 +2996,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([(
                 "MiMo-V2.5".to_string(),
@@ -3063,7 +3066,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([(
                 "xiaomi/mimo-v2.5-pro".to_string(),
@@ -3139,7 +3142,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([
                 (
@@ -3239,7 +3242,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([
                 (
@@ -3648,7 +3651,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::new(),
             brave_base_url: "https://api.search.brave.com/res/v1".to_string(),
@@ -3690,7 +3693,7 @@ model_profiles:
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profile_templates: BTreeMap::new(),
             model_profiles: BTreeMap::from_iter([(
                 "anthropic/Kimi-K2.6".to_string(),

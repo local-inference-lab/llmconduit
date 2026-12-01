@@ -584,3 +584,166 @@ async fn cli_hot_reload_keeps_in_flight_streams() {
     assert!(body.contains("from-a-finished"), "{body}");
     assert!(!body.contains("model-b"));
 }
+
+async fn model_probes(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.method == "GET" && request.url.path() == "/v1/models")
+        .count()
+}
+
+const PROBE_EVERY_SECOND: Launch<'static> = Launch {
+    args: &[],
+    env: &[("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS", "1")],
+    toml: false,
+    default_command: false,
+};
+
+/// A reload that keeps an upstream endpoint keeps what is known about it: an
+/// endpoint that was unreachable before the reload is still refused without a
+/// dial afterwards, its last good model list is still served, and no second
+/// "unreachable" transition is logged. The background prober restores the
+/// endpoint once it is back.
+#[tokio::test]
+async fn cli_hot_reload_carries_upstream_reachability_and_catalog() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mount = |server: MockServer| async move {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list", "data": [{"id": "model-a", "object": "model"}]
+            })))
+            .mount(&server)
+            .await;
+        let chunk = json!({
+            "id": "chat-reload", "model": "model-a",
+            "choices": [{"index": 0, "delta": {"content": "served"}, "finish_reason": "stop"}]
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+            )
+            .mount(&server)
+            .await;
+        server
+    };
+    let upstream = mount(MockServer::builder().listener(listener).start().await).await;
+    let server = Server::start_with(
+        &format!("upstream_base_url: http://{address}/v1\n"),
+        PROBE_EVERY_SECOND,
+    )
+    .await;
+    assert_eq!(server.model().await, "model-a");
+    let chat = || async {
+        let response = server
+            .post(
+                "/v1/chat/completions",
+                json!({"model":"model-a", "messages":[{"role":"user", "content":"hello"}]}),
+            )
+            .await;
+        let status = response.status().as_u16();
+        (status, response.json::<serde_json::Value>().await.unwrap())
+    };
+    assert_eq!(chat().await.0, 200);
+
+    drop(upstream);
+    let refused = json!("upstream \"primary\" is unreachable");
+    server
+        .wait_for("unreachable upstream", || async {
+            let (status, body) = chat().await;
+            status == 502 && body["error"]["message"] == refused
+        })
+        .await;
+    assert_eq!(server.model().await, "model-a");
+
+    let mut contents = std::fs::read_to_string(&server.config).unwrap();
+    contents.push_str("system_prompt_prefix: reloaded\n");
+    std::fs::write(&server.config, contents).unwrap();
+    server
+        .wait_for("reload", || async {
+            server.log().contains("configuration reloaded")
+        })
+        .await;
+    let (status, body) = chat().await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"]["message"], refused);
+    assert_eq!(server.model().await, "model-a");
+    assert_eq!(
+        server
+            .log()
+            .matches("upstream endpoint unreachable")
+            .count(),
+        1,
+        "{}",
+        server.log()
+    );
+
+    let _upstream = mount(
+        MockServer::builder()
+            .listener(std::net::TcpListener::bind(address).unwrap())
+            .start()
+            .await,
+    )
+    .await;
+    server
+        .wait_for("recovery by the background prober", || async {
+            chat().await.0 == 200
+        })
+        .await;
+    assert_eq!(
+        server.log().matches("upstream endpoint reachable").count(),
+        1,
+        "{}",
+        server.log()
+    );
+}
+
+/// The background probers follow the configuration: an upstream that a reload
+/// removes is no longer probed, and the one that replaces it is.
+#[tokio::test]
+async fn cli_hot_reload_stops_probing_a_removed_upstream() {
+    let first = upstream("model-a").await;
+    let second = upstream("model-b").await;
+    let server = Server::start_with(
+        &format!("upstream_base_url: {}/v1\n", first.uri()),
+        PROBE_EVERY_SECOND,
+    )
+    .await;
+    // The startup probe plus at least one periodic probe.
+    server
+        .wait_for("periodic probing", || async {
+            model_probes(&first).await >= 2
+        })
+        .await;
+    let contents = std::fs::read_to_string(&server.config).unwrap();
+    std::fs::write(
+        &server.config,
+        contents.replace(&first.uri(), &second.uri()),
+    )
+    .unwrap();
+    server
+        .wait_for("model catalog reload", || async {
+            server.model().await == "model-b"
+        })
+        .await;
+    let settled = model_probes(&second).await + 1;
+    server
+        .wait_for("probing of the replacement", || async {
+            model_probes(&second).await >= settled
+        })
+        .await;
+    let first_probes = model_probes(&first).await;
+    server
+        .wait_for("two more probe rounds", || async {
+            model_probes(&second).await >= settled + 2
+        })
+        .await;
+    assert_eq!(model_probes(&first).await, first_probes);
+}

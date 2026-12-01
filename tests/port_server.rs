@@ -366,7 +366,7 @@ fn config_for(server_uri: &str) -> Config {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -416,7 +416,7 @@ async fn preflight_defers_estimated_context_exhaustion_to_upstream() {
     // ~900-char input => lowered user message ~225+ est tokens; + 128 margin
     // comfortably exceeds the 256 context window.
     let big_input = "overflow ".repeat(100);
-    let app = llmconduit::build_app(config_for(&server.uri()));
+    let app = llmconduit::build_app(config_for(&server.uri())).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -490,7 +490,7 @@ async fn preflight_routing_caps_against_provider_context_window() {
         fallback_upstreams: Vec::new(),
     }];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -584,7 +584,7 @@ async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
     // with the primary as provider 0 + the fallback as provider 1).
     assert!(!config.is_plain_single_provider());
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()

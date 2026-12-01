@@ -43,12 +43,12 @@ use crate::search::SearchOutcome;
 use crate::tool_delta_gate::DeltaDecision;
 use crate::tool_delta_gate::DeltaEmission;
 use crate::tool_delta_gate::ToolDeltaGate;
-use crate::upstream::MODEL_CATALOG_TTL;
+use crate::upstream::HealthRegistry;
+use crate::upstream::ProberTasks;
 use crate::upstream::UpstreamClient;
 use crate::upstream::UpstreamModelEntry;
 use crate::upstream::canonical_model_key;
 use crate::upstream::collect_models_response;
-use crate::upstream::extract_supported_model_catalog;
 use crate::upstream::sanitize_chat_request;
 use futures::StreamExt;
 use serde::Serialize;
@@ -56,7 +56,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -133,13 +132,15 @@ pub struct Gateway {
     search: Arc<dyn SearchClient>,
     monitor: MonitorHub,
     raw_output: Option<RawOutput>,
-    upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
+    /// Health state of the endpoints `upstream` dispatches to, keyed by
+    /// endpoint so the next configuration generation can carry it over.
+    upstream_health: Arc<HealthRegistry>,
     /// Throttle state for the "requested model not served → fell back to the
     /// default catalog model" WARN. Every request resolves the model TWICE (the
     /// HTTP layer to label the response, then the engine to drive the upstream
     /// call), so without throttling a persistent mismatch logs the same WARN
     /// twice per request forever. Keyed by requested model; fires at most once
-    /// every five minutes, independently of catalog refreshes.
+    /// every five minutes, independently of catalog changes.
     model_fallback_warned: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
     /// Always-on bounded counter for hallucinated unoffered tool calls, keyed
     /// `{provider, served_model, outcome}`, independent of `--with-debug-ui`.
@@ -158,12 +159,6 @@ pub struct Gateway {
 pub struct SseEvent {
     pub event: String,
     pub data: Value,
-}
-
-#[derive(Clone)]
-struct CachedUpstreamModelCatalog {
-    fetched_at: tokio::time::Instant,
-    catalog: UpstreamModelCatalog,
 }
 
 #[derive(Clone, Default)]
@@ -595,7 +590,7 @@ impl Gateway {
             search,
             monitor,
             raw_output,
-            upstream_model_catalog: Arc::new(Mutex::new(None)),
+            upstream_health: Arc::default(),
             model_fallback_warned: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unknown_tool_call_counts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             tokenize_capability: Arc::new(std::sync::Mutex::new(TokenizeCapability::Unknown)),
@@ -651,23 +646,48 @@ impl Gateway {
         self
     }
 
+    /// Attach the registry holding the health state of this gateway's upstream
+    /// endpoints.
+    pub(crate) fn with_upstream_health(mut self, upstream_health: Arc<HealthRegistry>) -> Self {
+        self.upstream_health = upstream_health;
+        self
+    }
+
+    pub(crate) fn upstream_health(&self) -> &HealthRegistry {
+        &self.upstream_health
+    }
+
+    /// Probe every upstream endpoint once and wait for the results. The model
+    /// catalog and endpoint reachability then describe the endpoints as they
+    /// are when this returns. Each probe is bounded by the probe timeout.
+    pub async fn probe_upstreams(&self) {
+        self.upstream.probe_endpoints().await;
+    }
+
+    /// Probe the upstream endpoints no probe has finished for yet. Endpoints
+    /// whose state was carried over from an earlier generation are left alone.
+    pub(crate) async fn probe_unprobed_upstreams(&self) {
+        crate::upstream::probe_unprobed(self.upstream.endpoint_probers()).await;
+    }
+
+    /// Start the background tasks that probe each upstream endpoint every
+    /// `upstream_probe_interval_secs`. Dropping the returned value stops them.
+    pub(crate) fn spawn_upstream_probers(&self) -> ProberTasks {
+        crate::upstream::spawn_probers(
+            self.upstream.endpoint_probers(),
+            std::time::Duration::from_secs(self.config.upstream_probe_interval_secs.max(1)),
+        )
+    }
+
     pub fn upstream_client(&self) -> Arc<dyn UpstreamClient> {
         Arc::clone(&self.upstream)
     }
 
+    /// The model list served at `GET /v1/models`: status, body, and the
+    /// upstream `ETag` when the body is one upstream's list unchanged.
     pub(crate) async fn list_models(&self) -> AppResult<(http::StatusCode, Value, Option<String>)> {
-        let mut cache = self.upstream_model_catalog.lock().await;
-        *cache = None;
         let response = self.upstream.list_models().await?;
-        let (status, body, etag) = collect_models_response(response).await?;
-        if status.is_success() {
-            // Model listing and inference must observe the same refreshed snapshot.
-            *cache = Some(CachedUpstreamModelCatalog {
-                fetched_at: tokio::time::Instant::now(),
-                catalog: UpstreamModelCatalog::from_entries(extract_supported_model_catalog(&body)),
-            });
-        }
-        Ok((status, body, etag))
+        collect_models_response(response).await
     }
 
     pub fn tokenize_capability(&self) -> TokenizeCapability {
@@ -1866,7 +1886,7 @@ impl Gateway {
         let catalog = match self.load_upstream_model_catalog().await {
             Ok(catalog) => catalog,
             Err(err) => {
-                tracing::warn!(model, error = %err, "failed to refresh upstream model catalog");
+                tracing::warn!(model, error = %err, "upstream model catalog is unavailable");
                 if self.config.strict_routing {
                     return Err(err);
                 }
@@ -1980,31 +2000,14 @@ impl Gateway {
         true
     }
 
+    /// The catalog the upstream client currently reports. The network-backed
+    /// clients answer from their probed endpoint state, so this performs no
+    /// network IO; ids and context limits come from the same model list.
     async fn load_upstream_model_catalog(&self) -> AppResult<UpstreamModelCatalog> {
-        if !self.config.upstreams.is_empty() || !self.config.model_routes.is_empty() {
-            // The routing client owns freshness; a second TTL would extend stale routing.
-            return self
-                .upstream
-                .supported_model_catalog()
-                .await
-                .map(UpstreamModelCatalog::from_entries);
-        }
-        let mut cache = self.upstream_model_catalog.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.fetched_at.elapsed() < MODEL_CATALOG_TTL
-        {
-            return Ok(cached.catalog.clone());
-        }
-        // Single `/v1/models` snapshot feeds BOTH model normalization and G3
-        // context budgeting, so ids and context limits can never describe
-        // different provider states.
-        let entries = self.upstream.supported_model_catalog().await?;
-        let catalog = UpstreamModelCatalog::from_entries(entries);
-        *cache = Some(CachedUpstreamModelCatalog {
-            fetched_at: tokio::time::Instant::now(),
-            catalog: catalog.clone(),
-        });
-        Ok(catalog)
+        self.upstream
+            .supported_model_catalog()
+            .await
+            .map(UpstreamModelCatalog::from_entries)
     }
 
     /// Context-window length the upstream reports for the resolved catalog

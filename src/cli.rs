@@ -177,7 +177,7 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         upstream_chat_kwargs,
         upstreams: existing.upstreams.clone(),
         fallback_upstreams: existing.fallback_upstreams.clone(),
-        upstream_failure_cooldown_secs: existing.upstream_failure_cooldown_secs,
+        upstream_probe_interval_secs: existing.upstream_probe_interval_secs,
         strict_routing: existing.strict_routing,
         model_profile_templates: existing.model_profile_templates.clone(),
         model_profiles: existing.model_profiles.clone(),

@@ -272,7 +272,7 @@ pub fn test_config() -> Config {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,

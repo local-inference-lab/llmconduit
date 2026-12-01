@@ -675,7 +675,7 @@ async fn uses_configured_upstream_model_override() {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::new(),
             model_routes: Vec::new(),
             template_family: None,
@@ -756,7 +756,7 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::new(),
             model_routes: Vec::new(),
             template_family: None,
@@ -787,8 +787,8 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
     assert_eq!(requests[0].model, "deepseek-r1-distill-qwen-32b");
 }
 
-#[tokio::test(start_paused = true)]
-async fn reuses_cached_upstream_model_catalog_across_requests() {
+#[tokio::test]
+async fn normalizes_model_name_variants_against_the_upstream_catalog() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["glm-5.1"]).await;
     upstream
@@ -824,11 +824,12 @@ async fn reuses_cached_upstream_model_catalog_across_requests() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].model, "glm-5.1");
     assert_eq!(requests[1].model, "glm-5.1");
-    assert_eq!(upstream.supported_model_queries().await, 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn model_catalog_refresh_expires_after_one_second() {
+/// The engine keeps no catalog of its own: every resolution reads the upstream
+/// client's current catalog, so a change there applies to the next request.
+#[tokio::test]
+async fn model_resolution_reads_the_upstream_catalog_on_every_request() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["model-before"]).await;
     let mut config = test_config();
@@ -839,24 +840,25 @@ async fn model_catalog_refresh_expires_after_one_second() {
         gateway.resolve_request_model("").await.unwrap(),
         "model-before"
     );
-    upstream.set_supported_models(["model-after"]).await;
-    tokio::time::advance(std::time::Duration::from_millis(999)).await;
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
         "model-before"
     );
-    assert_eq!(upstream.supported_model_queries().await, 1);
+    assert_eq!(upstream.supported_model_queries().await, 2);
 
-    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    upstream.set_supported_models(["model-after"]).await;
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
         "model-after"
     );
     assert!(gateway.resolve_request_model("model-before").await.is_err());
-    assert_eq!(upstream.supported_model_queries().await, 2);
+    assert_eq!(upstream.supported_model_queries().await, 4);
 }
 
-async fn assert_model_catalog_refresh(routing: bool, refresh_models: bool) {
+/// Through the real leaf, `GET /v1/models` and inference both read the last
+/// probed model list: a change at the upstream is invisible until a probe runs,
+/// and visible to both immediately after.
+async fn assert_model_catalog_follows_probes(routing: bool) {
     let server = MockServer::start().await;
     let catalog = Arc::new(StdMutex::new(json!({
         "object": "list",
@@ -910,66 +912,79 @@ async fn assert_model_catalog_refresh(routing: bool, refresh_models: bool) {
             fallback_upstreams: Vec::new(),
         }];
     }
-    let (app, gateway) = llmconduit::build_app_with_gateway(config);
-    for (index, model) in ["model-before", "model-after"].into_iter().enumerate() {
-        let context_limit = if index == 0 { 8192 } else { 16384 };
-        *catalog.lock().unwrap() = json!({
-            "object": "list",
-            "data": [{"id": model, "max_model_len": context_limit}]
-        });
-        if refresh_models {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri("/v1/models")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status().as_u16(), 200);
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                body["data"],
-                json!([{"id": model, "max_model_len": context_limit}])
-            );
-        } else if index > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        }
-
+    let (app, gateway) = llmconduit::build_app_with_gateway(config).await;
+    let listed_models = || async {
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "model": model,
-                            "stream": false,
-                            "messages": [{"role": "user", "content": "hello"}]
-                        })
-                        .to_string(),
-                    ))
+                    .uri("/v1/models")
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        let status = response.status();
+        assert_eq!(response.status().as_u16(), 200);
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"].clone()
+    };
+    let chat = |model: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "model": model,
+                                "stream": false,
+                                "messages": [{"role": "user", "content": "hello"}]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        }
+    };
+
+    for (index, model) in ["model-before", "model-after"].into_iter().enumerate() {
+        let context_limit = if index == 0 { 8192 } else { 16384 };
+        if index > 0 {
+            *catalog.lock().unwrap() = json!({
+                "object": "list",
+                "data": [{"id": model, "max_model_len": context_limit}]
+            });
+            // No probe has run since the upstream changed: the listing and
+            // strict resolution still describe the previous model list.
+            assert_eq!(
+                listed_models().await,
+                json!([{"id": "model-before", "max_model_len": 8192}]),
+                "routing={routing}"
+            );
+            let (status, body) = chat(model).await;
+            assert_eq!(status, 400, "routing={routing}: {body}");
+            gateway.probe_upstreams().await;
+        }
         assert_eq!(
-            status.as_u16(),
-            200,
-            "routing={routing}, refresh_models={refresh_models}: {body}"
+            listed_models().await,
+            json!([{"id": model, "max_model_len": context_limit}]),
+            "routing={routing}"
         );
+        let (status, body) = chat(model).await;
+        assert_eq!(status, 200, "routing={routing}: {body}");
         assert_eq!(body["model"], model);
         assert_eq!(body["choices"][0]["message"]["content"], model);
         if routing {
@@ -988,16 +1003,9 @@ async fn assert_model_catalog_refresh(routing: bool, refresh_models: bool) {
 }
 
 #[tokio::test]
-async fn model_catalog_refresh_is_immediate_when_models_are_listed() {
+async fn model_catalog_follows_the_probed_model_list() {
     for routing in [false, true] {
-        assert_model_catalog_refresh(routing, true).await;
-    }
-}
-
-#[tokio::test]
-async fn model_catalog_refresh_reaches_inference_within_one_second() {
-    for routing in [false, true] {
-        assert_model_catalog_refresh(routing, false).await;
+        assert_model_catalog_follows_probes(routing).await;
     }
 }
 
@@ -1276,7 +1284,7 @@ async fn forwards_configured_upstream_chat_kwargs() {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::new(),
             model_routes: Vec::new(),
             template_family: None,
@@ -1330,7 +1338,7 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::from([(
                 "Kimi-K2.6".to_string(),
                 llmconduit::config::ModelProfile {
@@ -1898,7 +1906,7 @@ async fn web_search_call_in_history_lowers_to_placeholder_tool_result() {
 
 #[tokio::test]
 async fn debug_ui_is_disabled_by_default() {
-    let app = llmconduit::build_app(test_config());
+    let app = llmconduit::build_app(test_config()).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -1921,7 +1929,8 @@ async fn serves_embedded_debug_web_ui_when_enabled() {
         llmconduit::AppOptions {
             with_debug_ui: true,
         },
-    );
+    )
+    .await;
     let response = app
         .oneshot(
             Request::builder()
@@ -1972,7 +1981,8 @@ async fn debug_app_js_is_served_with_strict_csp() {
         llmconduit::AppOptions {
             with_debug_ui: true,
         },
-    );
+    )
+    .await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2250,7 +2260,7 @@ async fn responses_ws_upgrades_and_streams_response_events() {
 /// _>` extractor rejection maps to).
 #[tokio::test]
 async fn responses_ws_plain_get_returns_upgrade_required() {
-    let app = llmconduit::build_app(test_config());
+    let app = llmconduit::build_app(test_config()).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2398,7 +2408,7 @@ async fn fallback_models_endpoint_filters_to_provider_model_override() {
         upstream_request_log_path: None,
     }];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2465,7 +2475,7 @@ async fn fallback_models_endpoint_without_provider_model_override_passes_list_th
         upstream_request_log_path: None,
     }];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2517,7 +2527,7 @@ async fn proxies_models_endpoint_with_etag() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -2533,7 +2543,7 @@ async fn proxies_models_endpoint_with_etag() {
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
     };
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2587,7 +2597,7 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -2603,7 +2613,7 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
     };
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2663,7 +2673,7 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -2679,7 +2689,7 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
     };
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2742,7 +2752,7 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -2758,7 +2768,7 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
     };
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -2826,7 +2836,7 @@ async fn proxies_completions_endpoint_passthrough() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -2842,7 +2852,7 @@ async fn proxies_completions_endpoint_passthrough() {
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
     };
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -4152,7 +4162,7 @@ fn test_config() -> Config {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -4561,7 +4571,7 @@ async fn explicit_upstreams_models_endpoint_returns_primary_union_and_hides_fall
         },
     ];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -4649,7 +4659,7 @@ async fn chat_completions_routes_normalized_model_to_first_matching_upstream() {
         },
     ];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -4753,7 +4763,7 @@ async fn chat_completions_defaults_missing_and_unavailable_models_to_first_upstr
             fallback_upstreams: Vec::new(),
         },
     ];
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
 
     for body in [
         json!({
@@ -4854,7 +4864,6 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
         .await;
 
     let mut config = test_config();
-    config.upstream_failure_cooldown_secs = 3600;
     config.upstreams = vec![
         UpstreamConfig {
             load_balance_group: None,
@@ -4886,7 +4895,7 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
         },
     ];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -4976,7 +4985,6 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
         .await;
 
     let mut config = test_config();
-    config.upstream_failure_cooldown_secs = 3600;
     config.upstreams = vec![UpstreamConfig {
         load_balance_group: None,
         name: "first".to_string(),
@@ -4996,7 +5004,7 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
         }],
     }];
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let models_response = app
         .clone()
         .oneshot(
@@ -5077,8 +5085,11 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
 // OpenAI /v1/chat/completions integration tests
 // ---------------------------------------------------------------------------
 
+/// A primary that keeps answering 503 is tried first until it has failed three
+/// requests in a row; after that the fallback serves without the primary being
+/// dialed. Every request is served by the fallback throughout.
 #[tokio::test]
-async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
+async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last() {
     let primary = MockServer::start().await;
     let fallback = MockServer::start().await;
 
@@ -5138,7 +5149,6 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
         ]),
         upstream_request_log_path: None,
     }];
-    config.upstream_failure_cooldown_secs = 3600;
     config.model_profiles = std::collections::BTreeMap::from([(
         "client-model".to_string(),
         llmconduit::config::ModelProfile {
@@ -5155,7 +5165,7 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
         },
     )]);
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let request_body = json!({
         "model": "client-model",
         "stream": false,
@@ -5164,7 +5174,7 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
         ]
     });
 
-    for _ in 0..2 {
+    for _ in 0..5 {
         let response = app
             .clone()
             .oneshot(
@@ -5200,7 +5210,11 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
             request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
         })
         .collect::<Vec<_>>();
-    assert_eq!(primary_chat_requests.len(), 1);
+    assert_eq!(
+        primary_chat_requests.len(),
+        3,
+        "the primary is dialed for the first three requests and tried last after that"
+    );
 
     let fallback_chat_requests = fallback
         .received_requests()
@@ -5211,7 +5225,7 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
             request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
         })
         .collect::<Vec<_>>();
-    assert_eq!(fallback_chat_requests.len(), 2);
+    assert_eq!(fallback_chat_requests.len(), 5);
     for request in fallback_chat_requests {
         let body: serde_json::Value = request.body_json().expect("chat request json");
         assert_eq!(body["model"].as_str(), Some("fallback-model"));
@@ -7245,7 +7259,7 @@ async fn cancels_mid_stream_when_client_disconnects() {
         upstreams: Vec::new(),
         fallback_upstreams: Vec::new(),
         strict_routing: false,
-        upstream_failure_cooldown_secs: 30,
+        upstream_probe_interval_secs: 5,
         model_profiles: std::collections::BTreeMap::new(),
         model_routes: Vec::new(),
         template_family: None,
@@ -7293,7 +7307,7 @@ async fn cancels_mid_stream_when_client_disconnects() {
 #[tokio::test]
 async fn head_and_options_probes_return_204_with_allow_header() {
     let config = test_config();
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
 
     for (method, path, expected_allow) in [
         ("HEAD", "/v1/messages", "POST, HEAD, OPTIONS"),
@@ -7331,7 +7345,7 @@ async fn head_and_options_probes_return_204_with_allow_header() {
 #[tokio::test]
 async fn health_endpoint_returns_healthy() {
     let config = test_config();
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
 
     let response = app
         .oneshot(
@@ -7354,7 +7368,7 @@ async fn health_endpoint_returns_healthy() {
 #[tokio::test]
 async fn root_endpoint_returns_ok() {
     let config = test_config();
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
 
     let response = app
         .oneshot(
@@ -8189,16 +8203,15 @@ async fn e1_repair_ceiling_structured_terminal_anthropic_stream() {
     assert_sse_conformant(&anthropic_events, Surface::Error);
 }
 
-/// E2a AC-1 + AC-3 (Anthropic surface), full HTTP fidelity: reproduces the field
-/// incident almost exactly — an image reaching a text-only vLLM backend 400'd with
-/// "not a multimodal model", which used to trip a cooldown (`test_config()`'s
-/// `upstream_failure_cooldown_secs: 30` matches the incident's own window) and 502
-/// every unrelated request for its duration. This drives the REAL leaf
-/// (`ReqwestUpstreamClient`) over wiremock via `build_app_with_gateway_and_options`, so
-/// it exercises the ACTUAL E2a disposition logic in `dispatch_chat_stream`, not a
-/// hand-built `AppError`.
+/// E2a AC-1 + AC-3 (Anthropic surface), full HTTP fidelity: an image reaching a
+/// text-only vLLM backend is rejected with a 400 "not a multimodal model". The
+/// rejection surfaces as a structured Anthropic error event and leaves no state
+/// on the upstream, so the next, unrelated request is served. This drives the
+/// REAL leaf (`ReqwestUpstreamClient`) over wiremock via
+/// `build_app_with_gateway_and_options`, so it exercises the leaf's own status
+/// classification in `dispatch_chat_stream`, not a hand-built `AppError`.
 #[tokio::test]
-async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
+async fn e2a_request_intrinsic_400_leaves_no_state_structured_anthropic_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
@@ -8242,7 +8255,8 @@ async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
         config,
         None,
         llmconduit::AppOptions::default(),
-    );
+    )
+    .await;
 
     let first_body = json!({
         "model": "claude-3-5-sonnet-20241022",
@@ -8288,8 +8302,7 @@ async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
     assert_sse_conformant(&anthropic_events, Surface::Error);
 
     // AC-1 capstone: a SECOND, unrelated request must be served normally — the
-    // provider must NOT be cooling (the exact field-incident regression: every
-    // request 502'd for the cooldown window after one image 400).
+    // 400 was the request's fault and must leave the upstream in service.
     let second_body = json!({
         "model": "claude-3-5-sonnet-20241022",
         "max_tokens": 1024,
@@ -8313,7 +8326,7 @@ async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
     assert_eq!(
         second.status().as_u16(),
         200,
-        "the second, unrelated request must be served, not short-circuited by a cooldown"
+        "the second, unrelated request must be served, not refused because of the earlier 400"
     );
     let bytes2 = axum::body::to_bytes(second.into_body(), 1024 * 1024)
         .await
@@ -8321,8 +8334,7 @@ async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
     let text2 = String::from_utf8(bytes2.to_vec()).expect("utf8");
     assert!(
         text2.contains("hello again"),
-        "the second request must actually reach the upstream and stream real content, \
-         proving the provider was never cooled: {text2}"
+        "the second request must actually reach the upstream and stream real content: {text2}"
     );
     assert!(
         !text2.contains("event: error"),
@@ -8333,12 +8345,12 @@ async fn e2a_request_intrinsic_400_no_cooldown_structured_anthropic_error() {
 /// E2a AC-3 (Chat inbound format, streaming): a request-intrinsic 4xx must render as a
 /// structured SSE `error` data frame, never a raw abort or a masked 502 status on the
 /// overall (already-200) streaming response. The canonical `response.failed` -> Chat
-/// SSE `error` rendering (`adapters/chat_completions.rs`) never reads
-/// `FailoverDisposition` (grep-verified: that type only appears in `error.rs` /
-/// `upstream.rs`), so a plain `AppError::upstream(...)` shaped exactly like the real
-/// leaf's message reproduces the SAME rendering path a real Terminal-tagged
-/// request-intrinsic 4xx flows through — the wiremock-backed Anthropic test above
-/// covers the real leaf end-to-end; this covers the Chat egress converter.
+/// SSE `error` rendering (`adapters/chat_completions.rs`) never reads the error's
+/// upstream-failure kind (only `upstream.rs` does), so a plain
+/// `AppError::upstream(...)` shaped exactly like the real leaf's message reproduces
+/// the SAME rendering path a real request-intrinsic 4xx flows through — the
+/// wiremock-backed Anthropic test above covers the real leaf end-to-end; this covers
+/// the Chat egress converter.
 #[tokio::test]
 async fn e2a_request_intrinsic_4xx_structured_terminal_chat_stream() {
     let upstream = MockUpstream::default();
@@ -8394,9 +8406,9 @@ async fn e2a_request_intrinsic_4xx_structured_terminal_chat_stream() {
 
 /// E2a AC-3 (Responses inbound format, streaming): canonical Responses IS the wire
 /// format here — a request-intrinsic 4xx must surface as `response.failed`, never a
-/// raw stream abort. Same disposition-agnostic rendering argument as the Chat test
-/// above (canonical `response.failed` construction, `engine::failure_event`, never
-/// reads `FailoverDisposition` either).
+/// raw stream abort. Same kind-agnostic rendering argument as the Chat test above
+/// (canonical `response.failed` construction, `engine::failure_event`, never reads
+/// the error's upstream-failure kind either).
 #[tokio::test]
 async fn e2a_request_intrinsic_4xx_structured_terminal_responses_stream() {
     let upstream = MockUpstream::default();

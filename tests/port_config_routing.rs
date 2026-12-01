@@ -207,7 +207,7 @@ async fn strict_routing_validates_models_on_all_inference_endpoints() {
                 .mount(server)
                 .await;
         }
-        let app = llmconduit::build_app(strict_config(&first, routing.then_some(&second)));
+        let app = llmconduit::build_app(strict_config(&first, routing.then_some(&second))).await;
         let endpoints = [
             "/v1/responses",
             "/v1/chat/completions",
@@ -290,7 +290,7 @@ async fn strict_routing_disables_global_and_nested_fallbacks() {
         if routing {
             config.upstreams[0].fallback_upstreams = fallbacks;
         }
-        let (app, gateway) = llmconduit::build_app_with_gateway(config);
+        let (app, gateway) = llmconduit::build_app_with_gateway(config).await;
         for endpoint in ["/v1/chat/completions", "/v1/completions"] {
             let (status, body) = strict_request(&app, endpoint, Some("primary-model")).await;
             assert!(status.is_server_error(), "{routing} {endpoint}: {body}");
@@ -339,7 +339,7 @@ model_routes:
         primary.uri(),
         route.uri()
     ));
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     for (model, expected) in [
         ("alias", "second-model"),
         ("first-model", "first-model"),
@@ -379,7 +379,8 @@ async fn strict_routing_errors_when_catalog_unavailable_or_empty() {
                     .mount(server)
                     .await;
             }
-            let app = llmconduit::build_app(strict_config(&primary, routing.then_some(&secondary)));
+            let app =
+                llmconduit::build_app(strict_config(&primary, routing.then_some(&secondary))).await;
             for endpoint in ["/v1/chat/completions", "/v1/completions"] {
                 for model in ["", "unknown"] {
                     let (status, body) = strict_request(&app, endpoint, Some(model)).await;
@@ -408,7 +409,7 @@ async fn strict_routing_blank_selects_first_nonempty_catalog() {
         first.uri()
     ))
     .model_routes;
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     assert_eq!(post_chat(app, "").await["model"], "second-model");
     assert_eq!(chat_post_hits(&first).await, 0);
 }
@@ -434,7 +435,11 @@ model_routes:
         opus.uri()
     ));
 
-    let body = post_chat(llmconduit::build_app(config), "claude-opus-4-5-20251101").await;
+    let body = post_chat(
+        llmconduit::build_app(config).await,
+        "claude-opus-4-5-20251101",
+    )
+    .await;
     assert_eq!(chat_content(&body), Some("from-opus"));
 }
 
@@ -467,7 +472,7 @@ model_profiles:
         target.uri()
     ));
 
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -543,7 +548,7 @@ model_routes:
         glob_target.uri()
     ));
 
-    let body = post_chat(llmconduit::build_app(config), "claude-opus-exact").await;
+    let body = post_chat(llmconduit::build_app(config).await, "claude-opus-exact").await;
     assert_eq!(
         chat_content(&body),
         Some("from-catalog"),
@@ -585,7 +590,7 @@ model_routes:
         glob_target.uri()
     ));
 
-    let body = post_chat(llmconduit::build_app(config), "totally-unknown-model").await;
+    let body = post_chat(llmconduit::build_app(config).await, "totally-unknown-model").await;
     assert_eq!(
         chat_content(&body),
         Some("from-default"),
@@ -617,7 +622,7 @@ async fn cli_model_route_injects_and_routes_request() {
     )
     .expect("config with CLI route");
 
-    let body = post_chat(llmconduit::build_app(config), "claude-haiku").await;
+    let body = post_chat(llmconduit::build_app(config).await, "claude-haiku").await;
     assert_eq!(chat_content(&body), Some("from-cli-route"));
 }
 
@@ -656,7 +661,7 @@ async fn overlapping_glob_first_declared_wins_through_routing() {
         let config = config_from_yaml(&format!(
             "upstream_base_url: \"http://unused.invalid/v1\"\nmodel_routes:\n{routes}"
         ));
-        let body = post_chat(llmconduit::build_app(config), "claude-opus-x").await;
+        let body = post_chat(llmconduit::build_app(config).await, "claude-opus-x").await;
         chat_content(&body).expect("content").to_string()
     }
 
@@ -710,7 +715,7 @@ model_routes:
         glob_target.uri()
     ));
 
-    let body = post_chat(llmconduit::build_app(config), "claude-opus-x").await;
+    let body = post_chat(llmconduit::build_app(config).await, "claude-opus-x").await;
     assert_eq!(
         chat_content(&body),
         Some("from-glob"),
@@ -754,7 +759,7 @@ model_routes:
         route_target.uri()
     ));
 
-    let body = post_chat(llmconduit::build_app(config), "Kimi K2").await;
+    let body = post_chat(llmconduit::build_app(config).await, "Kimi K2").await;
     assert_eq!(
         chat_content(&body),
         Some("from-route"),
@@ -813,6 +818,7 @@ async fn response_headers_expose_model_fallback() {
 
     // Mismatch: requested model is not served -> fallback + BOTH headers.
     let mismatch = llmconduit::build_app(config.clone())
+        .await
         .oneshot(request("claude-opus-4"))
         .await
         .expect("response");
@@ -828,6 +834,7 @@ async fn response_headers_expose_model_fallback() {
 
     // Exact match: served model requested -> served tag only, no `requested`.
     let exact = llmconduit::build_app(config)
+        .await
         .oneshot(request("served-model"))
         .await
         .expect("response");
@@ -885,7 +892,7 @@ model_profiles:
 
     // Anthropic request with Claude Code's adaptive-thinking + output_config.effort=high,
     // model unserved by the backend so it falls back to GLM-test.
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
     let response = app
         .oneshot(
             Request::builder()

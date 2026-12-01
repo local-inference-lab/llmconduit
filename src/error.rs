@@ -7,24 +7,64 @@ use std::fmt;
 
 pub type AppResult<T> = Result<T, AppError>;
 
-/// How the multi-provider `FailoverUpstreamClient`/routing layer should treat a
-/// failed upstream attempt. This is a property of the upstream-attempt OUTCOME,
-/// not a generic error policy: only the leaf upstream client decides it, and
-/// only the failover loop reads it.
-///
-/// `Failover` (the default) retries and cools a provider. `FailoverNoCooldown`
-/// retries elsewhere without penalizing a healthy provider for a request it
-/// rejected. `Terminal` surfaces the error without retrying or cooling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FailoverDisposition {
-    /// Provider-failure-shaped: failover may retry on the next provider.
-    #[default]
-    Failover,
-    /// Request-shaped failure: another provider may accept it, but this
-    /// provider remains healthy and must not enter cooldown.
-    FailoverNoCooldown,
-    /// Same-provider terminal: surface as-is, do not fail over.
-    Terminal,
+/// Why one attempt against an upstream endpoint failed. The leaf upstream
+/// client and the stream wrappers around it assign the kind; the failover and
+/// routing layers read it to decide whether another provider may be tried and
+/// what to record against the provider that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpstreamFailure {
+    /// The connection could not be established: refused, DNS failure, TLS
+    /// failure, or connect timeout. Also carried by the error returned without
+    /// dialing while an endpoint is marked unreachable.
+    Unreachable,
+    /// The connection was established but broke before response headers
+    /// arrived.
+    Transport,
+    /// No response headers arrived within the request timeout.
+    HeaderTimeout,
+    /// The upstream answered with a non-2xx status.
+    Status(StatusCode),
+    /// A 2xx stream carried an error frame or a malformed chunk, exceeded the
+    /// frame cap, or broke before completing.
+    StreamError,
+    /// A 2xx stream carried an error frame that rejects the request itself.
+    StreamRequestRejected,
+    /// A 2xx stream produced no chunk within the request timeout.
+    StreamTimeout,
+    /// A context-window overflow that persisted after the leaf's
+    /// shrink-and-retry. Another provider would overflow the same way, so the
+    /// error is surfaced without trying one.
+    ContextOverflow,
+}
+
+impl UpstreamFailure {
+    /// The upstream rejected the request itself. The provider is healthy and an
+    /// identical request would be rejected again.
+    pub(crate) fn is_request_shaped(self) -> bool {
+        match self {
+            Self::Status(status) => matches!(status.as_u16(), 400 | 413 | 415 | 422),
+            Self::StreamRequestRejected => true,
+            _ => false,
+        }
+    }
+
+    /// Counts toward the consecutive-failure backoff of a fallback-chain or
+    /// load-balance-group member.
+    pub(crate) fn counts_against_member(self) -> bool {
+        !self.is_request_shaped() && self != Self::ContextOverflow
+    }
+
+    /// A load-balance group may retry the request on another member when the
+    /// reserved member fails this way before the first chunk.
+    pub(crate) fn retries_group_sibling(self) -> bool {
+        match self {
+            Self::Unreachable | Self::Transport | Self::HeaderTimeout => true,
+            Self::Status(status) => {
+                status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -42,10 +82,9 @@ pub struct AppError {
     /// the Anthropic error shape has no `code` slot (it carries an error `type`),
     /// so there the `client_message` stays informative on its own.
     pub code: Option<String>,
-    /// The failover disposition of the upstream attempt that produced this
-    /// error. Generic errors carry the default (`Failover`); only the leaf
-    /// upstream client promotes an error to `Terminal`.
-    failover: FailoverDisposition,
+    /// How the upstream attempt that produced this error failed. `None` for
+    /// errors that did not come from an upstream attempt.
+    upstream_failure: Option<UpstreamFailure>,
 }
 
 impl AppError {
@@ -56,7 +95,7 @@ impl AppError {
             client_message: msg.clone(),
             message: msg,
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -67,7 +106,7 @@ impl AppError {
             client_message: msg.clone(),
             message: msg,
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -78,7 +117,7 @@ impl AppError {
             client_message: msg.clone(),
             message: msg,
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -89,7 +128,7 @@ impl AppError {
             client_message: msg.clone(),
             message: msg,
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -116,16 +155,10 @@ impl AppError {
         self
     }
 
-    /// An upstream error tagged with an explicit failover disposition. The leaf
-    /// upstream client uses this to mark a context-window overflow that survived
-    /// its shrink-and-retry as `Terminal` so failover/routing surfaces it
-    /// instead of retrying the same oversized prompt on another provider.
-    pub(crate) fn upstream_with_disposition(
-        message: impl Into<String>,
-        disposition: FailoverDisposition,
-    ) -> Self {
+    /// A 502 for a failed upstream attempt, tagged with how the attempt failed.
+    pub(crate) fn upstream_failure(message: impl Into<String>, failure: UpstreamFailure) -> Self {
         Self {
-            failover: disposition,
+            upstream_failure: Some(failure),
             ..Self::upstream(message)
         }
     }
@@ -136,7 +169,7 @@ impl AppError {
             message: message.into(),
             client_message: "internal server error".to_string(),
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -146,7 +179,7 @@ impl AppError {
             message: "client disconnected".to_string(),
             client_message: "client disconnected".to_string(),
             code: None,
-            failover: FailoverDisposition::default(),
+            upstream_failure: None,
         }
     }
 
@@ -154,11 +187,10 @@ impl AppError {
         self.status
     }
 
-    /// The failover disposition of the upstream attempt that produced this error.
-    /// The failover loop matches on this to decide whether to retry the next
-    /// provider (`Failover`) or surface the error terminally (`Terminal`).
-    pub(crate) fn failover_disposition(&self) -> FailoverDisposition {
-        self.failover
+    /// How the upstream attempt that produced this error failed, if it came from
+    /// one.
+    pub(crate) fn upstream_failure_kind(&self) -> Option<UpstreamFailure> {
+        self.upstream_failure
     }
 }
 
@@ -224,28 +256,20 @@ mod tests {
         assert!(body.contains("provider returned 500: oops"));
     }
 
-    // Disposition equivalence vs the old `failover_eligible: bool`. The previous
-    // representation had EVERY constructor failover-eligible (`true`) except the
-    // terminal one (`false`). The typed disposition must reproduce that exact
-    // truth table: every generic constructor defaults to `Failover`, and only
-    // the explicit-disposition constructor with `Terminal` is non-failover.
     #[test]
-    fn generic_constructors_default_to_failover_disposition() {
+    fn generic_constructors_carry_no_upstream_failure() {
         let cases = [
             AppError::bad_request("x"),
             AppError::conflict("x"),
             AppError::upstream("x"),
             AppError::internal("x"),
             AppError::cancelled(),
-            // An upstream error explicitly tagged `Failover` stays eligible.
-            AppError::upstream_with_disposition("x", FailoverDisposition::Failover),
         ];
         for error in cases {
             assert_eq!(
-                error.failover_disposition(),
-                FailoverDisposition::Failover,
-                "generic/explicit-failover errors must remain failover-eligible \
-                 (status {})",
+                error.upstream_failure_kind(),
+                None,
+                "status {}",
                 error.status
             );
         }
@@ -259,7 +283,7 @@ mod tests {
         let error = AppError::unknown_tool_repair_exhausted();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
         assert_eq!(error.code.as_deref(), Some("invalid_tool_call"));
-        assert!(error.failover_disposition() == FailoverDisposition::Failover);
+        assert_eq!(error.upstream_failure_kind(), None);
         assert!(!error.client_message.is_empty());
     }
 
@@ -273,11 +297,86 @@ mod tests {
     }
 
     #[test]
-    fn upstream_terminal_disposition_is_not_failover() {
-        let error = AppError::upstream_with_disposition("overflow", FailoverDisposition::Terminal);
-        assert_eq!(error.failover_disposition(), FailoverDisposition::Terminal);
-        // It is still a 502 upstream error in every other respect; only the
-        // disposition differs from a plain `upstream(...)`.
+    fn upstream_failure_keeps_the_kind_and_the_502_status() {
+        let error = AppError::upstream_failure("overflow", UpstreamFailure::ContextOverflow);
+        assert_eq!(
+            error.upstream_failure_kind(),
+            Some(UpstreamFailure::ContextOverflow)
+        );
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.client_message, "overflow");
+    }
+
+    #[test]
+    fn only_400_413_415_422_and_stream_rejections_are_request_shaped() {
+        for code in 100u16..600 {
+            let Ok(status) = StatusCode::from_u16(code) else {
+                continue;
+            };
+            assert_eq!(
+                UpstreamFailure::Status(status).is_request_shaped(),
+                matches!(code, 400 | 413 | 415 | 422),
+                "status {code}"
+            );
+        }
+        assert!(UpstreamFailure::StreamRequestRejected.is_request_shaped());
+        for failure in [
+            UpstreamFailure::Unreachable,
+            UpstreamFailure::Transport,
+            UpstreamFailure::HeaderTimeout,
+            UpstreamFailure::StreamError,
+            UpstreamFailure::StreamTimeout,
+            UpstreamFailure::ContextOverflow,
+        ] {
+            assert!(!failure.is_request_shaped(), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn member_counting_excludes_request_shaped_and_context_overflow() {
+        for failure in [
+            UpstreamFailure::Unreachable,
+            UpstreamFailure::Transport,
+            UpstreamFailure::HeaderTimeout,
+            UpstreamFailure::Status(StatusCode::INTERNAL_SERVER_ERROR),
+            UpstreamFailure::Status(StatusCode::TOO_MANY_REQUESTS),
+            UpstreamFailure::Status(StatusCode::UNAUTHORIZED),
+            UpstreamFailure::StreamError,
+            UpstreamFailure::StreamTimeout,
+        ] {
+            assert!(failure.counts_against_member(), "{failure:?}");
+        }
+        for failure in [
+            UpstreamFailure::Status(StatusCode::BAD_REQUEST),
+            UpstreamFailure::Status(StatusCode::UNPROCESSABLE_ENTITY),
+            UpstreamFailure::StreamRequestRejected,
+            UpstreamFailure::ContextOverflow,
+        ] {
+            assert!(!failure.counts_against_member(), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn sibling_retry_covers_dial_header_timeout_5xx_and_429_only() {
+        for failure in [
+            UpstreamFailure::Unreachable,
+            UpstreamFailure::Transport,
+            UpstreamFailure::HeaderTimeout,
+            UpstreamFailure::Status(StatusCode::SERVICE_UNAVAILABLE),
+            UpstreamFailure::Status(StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            assert!(failure.retries_group_sibling(), "{failure:?}");
+        }
+        for failure in [
+            UpstreamFailure::Status(StatusCode::BAD_REQUEST),
+            UpstreamFailure::Status(StatusCode::UNAUTHORIZED),
+            UpstreamFailure::Status(StatusCode::NOT_FOUND),
+            UpstreamFailure::StreamError,
+            UpstreamFailure::StreamRequestRejected,
+            UpstreamFailure::StreamTimeout,
+            UpstreamFailure::ContextOverflow,
+        ] {
+            assert!(!failure.retries_group_sibling(), "{failure:?}");
+        }
     }
 }

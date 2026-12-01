@@ -1,7 +1,7 @@
 use crate::config::merge_json_maps;
 use crate::error::AppError;
 use crate::error::AppResult;
-use crate::error::FailoverDisposition;
+use crate::error::UpstreamFailure;
 use crate::models::chat::ChatCompletionChunk;
 use crate::models::chat::ChatCompletionRequest;
 use crate::monitor::MonitorHub;
@@ -31,12 +31,21 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
-use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 mod balance;
+mod health;
 use balance::{LoadBalancer, Reservation};
+pub use health::EndpointHealth;
+pub use health::EndpointProber;
+pub use health::EndpointSnapshot;
+pub(crate) use health::HealthRegistry;
+use health::MemberHealth;
+pub use health::ModelList;
+pub(crate) use health::PROBE_RESPONSE_ALLOWANCE;
+pub(crate) use health::ProberTasks;
+pub(crate) use health::probe_unprobed;
+pub(crate) use health::spawn_probers;
 
 pub type UpstreamStream =
     Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk, AppError>> + Send + 'static>>;
@@ -52,8 +61,6 @@ pub struct UpstreamModelEntry {
     pub id: String,
     pub context_limit: Option<i64>,
 }
-
-pub(crate) const MODEL_CATALOG_TTL: Duration = Duration::from_secs(1);
 
 /// One pre-first-chunk serving backend: the context-window length the upstream
 /// reports for the model it would serve, for pre-flight budgeting.
@@ -92,6 +99,8 @@ pub trait UpstreamClient: Send + Sync {
         let stream = self.stream_chat_completion(request).await?;
         Ok(timeout_upstream_stream(stream, request_timeout))
     }
+    /// The model list this client serves. The network-backed clients answer
+    /// from their endpoints' last probed `/v1/models` lists without network IO.
     async fn list_models(&self) -> AppResult<reqwest::Response>;
     async fn proxy_completions(
         &self,
@@ -109,7 +118,7 @@ pub trait UpstreamClient: Send + Sync {
         Ok(None)
     }
     /// The upstream model catalog (ids + per-model context length) from a single
-    /// `/v1/models` snapshot. The default impl fetches `list_models()` once and
+    /// `/v1/models` snapshot. The default impl reads `list_models()` once and
     /// parses both the id list and the context-window length per entry, so model
     /// routing/normalization and G3 pre-flight context budgeting always read a
     /// consistent provider state. Clients whose `list_models()` is unavailable
@@ -134,6 +143,28 @@ pub trait UpstreamClient: Send + Sync {
             }],
         }
     }
+
+    /// One prober per leaf client this client dispatches through. Clients with
+    /// no network endpoint of their own return none.
+    fn endpoint_probers(&self) -> Vec<EndpointProber> {
+        Vec::new()
+    }
+
+    /// Probe every distinct endpoint once and wait for the results, so the
+    /// model lists and reachability this client reads describe the endpoints as
+    /// they are when the call returns.
+    async fn probe_endpoints(&self) {
+        health::probe_all(self.endpoint_probers()).await;
+    }
+}
+
+/// The 502 for a request that is not attempted because the endpoint of the
+/// only upstream that could serve it is unreachable.
+fn unreachable_error(provider: &str) -> AppError {
+    AppError::upstream_failure(
+        format!("upstream {provider:?} is unreachable"),
+        UpstreamFailure::Unreachable,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +197,11 @@ pub struct ReqwestUpstreamClient {
     tag_primary_provider: bool,
     /// Debug-UI hub that receives one `UpstreamRequest` event per chat POST.
     monitor: MonitorHub,
+    /// Reachability and last good model list of this client's endpoint, shared
+    /// with every other leaf that dispatches to the same endpoint.
+    health: Arc<EndpointHealth>,
+    /// Bound on one `/v1/models` probe of this endpoint.
+    probe_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -195,11 +231,23 @@ impl FailoverUpstreamProvider {
     }
 }
 
+/// An ordered fallback chain: the first provider is the primary and the rest
+/// are tried in order when an attempt fails before the first chunk.
+///
+/// A chain with exactly one provider that is not a load-balance-group member is
+/// a standalone upstream. Nothing is recorded against a standalone upstream
+/// for the responses it gives; while its endpoint is unreachable its requests
+/// fail without a dial attempt. Providers of a longer chain, and the primary
+/// of a load-balanced chain, are members: an unreachable member is skipped and
+/// one that keeps failing is tried last, unless every candidate is marked, in
+/// which case all are tried in configured order.
 #[derive(Debug, Clone)]
 pub struct FailoverUpstreamClient {
     providers: Vec<FailoverUpstreamProvider>,
-    cooldown: Duration,
-    states: Arc<Mutex<Vec<ProviderCooldownState>>>,
+    /// Consecutive-failure backoff per provider, parallel to `providers`.
+    members: Vec<Arc<MemberHealth>>,
+    /// The primary is one member of a load-balance group.
+    load_balanced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -219,7 +267,6 @@ impl RoutingUpstreamProvider {
         primary_upstream_model: Option<String>,
         primary_upstream_chat_kwargs: JsonMap<String, Value>,
         fallback_providers: Vec<FailoverUpstreamProvider>,
-        cooldown: Duration,
     ) -> Self {
         let name = name.into();
         let mut providers = vec![FailoverUpstreamProvider::new(
@@ -248,12 +295,13 @@ impl RoutingUpstreamProvider {
             primary_client,
             primary_upstream_model,
             fallback_exposed_models,
-            client: FailoverUpstreamClient::new(providers, cooldown),
+            client: FailoverUpstreamClient::new(providers),
             load_balance_group: None,
         }
     }
 
     pub fn with_load_balance_group(mut self, group: Option<String>) -> Self {
+        self.client.load_balanced = group.is_some();
         self.load_balance_group = group;
         self
     }
@@ -271,20 +319,17 @@ pub struct RouteUpstreamProvider {
 }
 
 impl RouteUpstreamProvider {
-    pub fn new(name: impl Into<String>, client: ReqwestUpstreamClient, cooldown: Duration) -> Self {
+    pub fn new(name: impl Into<String>, client: ReqwestUpstreamClient) -> Self {
         let name = name.into();
         Self {
             name: name.clone(),
-            client: FailoverUpstreamClient::new(
-                vec![FailoverUpstreamProvider::new(
-                    name,
-                    client,
-                    None,
-                    None,
-                    JsonMap::new(),
-                )],
-                cooldown,
-            ),
+            client: FailoverUpstreamClient::new(vec![FailoverUpstreamProvider::new(
+                name,
+                client,
+                None,
+                None,
+                JsonMap::new(),
+            )]),
         }
     }
 }
@@ -333,13 +378,17 @@ pub struct RoutingUpstreamClient {
     /// `providers` so routes never enter the `/v1/models` union.
     route_providers: Vec<RouteUpstreamProvider>,
     routes: Vec<ModelRouteSpec>,
-    catalog: Arc<AsyncMutex<Option<CachedRoutingModelCatalog>>>,
+    /// The catalog assembled from the providers' last good model lists, reused
+    /// until one of those lists changes.
+    catalog: Arc<Mutex<Option<CachedRoutingModelCatalog>>>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedRoutingModelCatalog {
-    fetched_at: tokio::time::Instant,
-    catalog: RoutingModelCatalog,
+    /// Model-list revision of each provider's primary endpoint the catalog was
+    /// assembled from, parallel to `RoutingUpstreamClient::providers`.
+    revisions: Vec<u64>,
+    catalog: Arc<RoutingModelCatalog>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -351,12 +400,12 @@ struct RoutingModelCatalog {
     /// Context-window length keyed by union model id, parsed from the SAME
     /// first-seen `/v1/models` entry that populated `union_entries`/`union_ids`.
     /// `supported_model_catalog` reads it directly so the union catalog is parsed
-    /// once at refresh rather than reparsed from `union_entries` per call.
+    /// once at assembly rather than reparsed from `union_entries` per call.
     union_context_limit_by_id: HashMap<String, i64>,
     ids_by_key: HashMap<String, Vec<RoutingModelCandidate>>,
-    /// Ad-hoc routes (G7), cloned from the client each refresh. Matched purely
-    /// by request-model name, independent of the live catalog, so routes still
-    /// resolve when an upstream `/v1/models` fetch is unavailable.
+    /// Ad-hoc routes (G7), cloned from the client on each assembly. Matched
+    /// purely by request-model name, independent of the catalog, so routes still
+    /// resolve when no upstream model list is available.
     routes: Vec<ModelRouteSpec>,
 }
 
@@ -420,12 +469,6 @@ enum MatchKind {
 struct RoutingFallbackExposedModel {
     model_id: String,
     failover_provider_index: usize,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ProviderCooldownState {
-    cooling_until: Option<Instant>,
-    last_error: Option<String>,
 }
 
 /// Cheap case-insensitive scan for a potential image-URI marker (`data:` /
@@ -512,6 +555,7 @@ impl ReqwestUpstreamClient {
         min_completion_tokens: i64,
         max_sse_frame_bytes: usize,
     ) -> Self {
+        let health = Arc::new(EndpointHealth::new(&base_url));
         Self {
             client,
             base_url,
@@ -523,7 +567,67 @@ impl ReqwestUpstreamClient {
             finalization_policies: BackendFinalizationPolicies::default(),
             tag_primary_provider: false,
             monitor: MonitorHub::disabled(),
+            health,
+            probe_timeout: health::DEFAULT_PROBE_TIMEOUT,
         }
+    }
+
+    /// Share `health` as this client's endpoint state and bound each probe of
+    /// the endpoint by `probe_timeout`. Without this call the client owns
+    /// private state for its endpoint.
+    pub(crate) fn with_endpoint_health(
+        mut self,
+        health: Arc<EndpointHealth>,
+        probe_timeout: Duration,
+    ) -> Self {
+        self.health = health;
+        self.probe_timeout = probe_timeout;
+        self
+    }
+
+    /// Current health of this client's endpoint.
+    pub fn endpoint_snapshot(&self) -> EndpointSnapshot {
+        self.health.snapshot()
+    }
+
+    fn prober(&self) -> AppResult<EndpointProber> {
+        Ok(EndpointProber::new(
+            self.client.clone(),
+            self.endpoint_url("models")?,
+            self.api_key.clone(),
+            self.probe_timeout,
+            Arc::clone(&self.health),
+        ))
+    }
+
+    /// The error for a request this client refuses to dial. Only the engine's
+    /// direct upstream refuses: a leaf inside a chain is ordered by the chain.
+    fn refuse_unreachable(&self) -> AppResult<()> {
+        if self.tag_primary_provider && !self.health.is_reachable() {
+            return Err(unreachable_error("primary"));
+        }
+        Ok(())
+    }
+
+    /// Classify a request that got no HTTP response. A failed dial marks the
+    /// endpoint unreachable.
+    fn send_failure(&self, what: &str, err: reqwest::Error) -> AppError {
+        let message = format!("upstream {what} request failed: {err}");
+        if err.is_connect() {
+            self.health.mark_unreachable(&message);
+            AppError::upstream_failure(message, UpstreamFailure::Unreachable)
+        } else {
+            AppError::upstream_failure(message, UpstreamFailure::Transport)
+        }
+    }
+
+    /// The last probed model list, or the reason none is available.
+    fn model_list(&self) -> AppResult<Arc<ModelList>> {
+        self.health.models().ok_or_else(|| {
+            self.refuse_unreachable()
+                .err()
+                .unwrap_or_else(|| AppError::upstream("upstream model catalog is unavailable"))
+        })
     }
 
     /// Attach the per-backend-model finalization policies (effort map,
@@ -592,16 +696,38 @@ impl ReqwestUpstreamClient {
         url
     }
 
+    /// POST one chat request. `header_timeout` bounds the wait for response
+    /// headers. Any HTTP response marks the endpoint reachable.
     async fn send_chat_request(
         &self,
         url: &Url,
         request: &ChatCompletionRequest,
+        header_timeout: Option<Duration>,
     ) -> AppResult<reqwest::Response> {
-        self.with_auth(self.client.post(url.clone()))
+        let send = self
+            .with_auth(self.client.post(url.clone()))
             .json(request)
-            .send()
-            .await
-            .map_err(|err| AppError::upstream(format!("upstream chat request failed: {err}")))
+            .send();
+        let result = match header_timeout {
+            Some(header_timeout) => {
+                tokio::time::timeout(header_timeout, send)
+                    .await
+                    .map_err(|_| {
+                        AppError::upstream_failure(
+                            "upstream chat request timed out waiting for response headers",
+                            UpstreamFailure::HeaderTimeout,
+                        )
+                    })?
+            }
+            None => send.await,
+        };
+        match result {
+            Ok(response) => {
+                self.health.mark_reachable();
+                Ok(response)
+            }
+            Err(err) => Err(self.send_failure("chat", err)),
+        }
     }
 
     /// Append `request` to the JSONL request log (when configured), report it to
@@ -619,6 +745,7 @@ impl ReqwestUpstreamClient {
         url: &Url,
         request: &ChatCompletionRequest,
         response_id: Option<&str>,
+        header_timeout: Option<Duration>,
     ) -> AppResult<reqwest::Response> {
         if let Some(ref logger) = self.request_logger
             && let Err(err) = logger.log(request).await
@@ -634,17 +761,19 @@ impl ReqwestUpstreamClient {
                 crate::monitor::upstream_request_event(request)
             });
         }
-        self.send_chat_request(url, request).await
+        self.send_chat_request(url, request, header_timeout).await
     }
 
     /// The leaf's chat-completions dispatch: POST the finalized + sanitized
     /// `request`, with the context-overflow shrink-and-retry. `response_id` keys
     /// the debug-UI event emitted by `logged_send_chat_request`.
+    /// `header_timeout` bounds the wait for response headers of each POST.
     async fn dispatch_chat_stream(
         &self,
         url: &Url,
         request: ChatCompletionRequest,
         response_id: Option<&str>,
+        header_timeout: Option<Duration>,
     ) -> AppResult<UpstreamStream> {
         // First attempt. On a non-2xx whose body indicates a context/completion
         // token-limit overflow, shrink `max_completion_tokens` and retry ONCE.
@@ -653,7 +782,7 @@ impl ReqwestUpstreamClient {
         // leaf client so the failover/routing layers never see a context-limit
         // error as a provider failure (it is a same-provider shrink-and-retry).
         let response = self
-            .logged_send_chat_request(url, &request, response_id)
+            .logged_send_chat_request(url, &request, response_id, header_timeout)
             .await?;
         let status = response.status();
         if status.is_success() {
@@ -687,18 +816,18 @@ impl ReqwestUpstreamClient {
             // The retry is the body that goes on the wire on the shrink path, so
             // the debug-UI event carries the shrunk request.
             let retry_response = self
-                .logged_send_chat_request(url, &retried, response_id)
+                .logged_send_chat_request(url, &retried, response_id, header_timeout)
                 .await?;
             let retry_status = retry_response.status();
             if retry_status.is_success() {
                 return stream_success_response(retry_response, self.max_sse_frame_bytes).await;
             }
-            // The retry ALSO failed. If it is again a context overflow, this is a
-            // same-provider sizing problem, not a provider failure: surface a
-            // TERMINAL error so `FailoverUpstreamClient`/routing does NOT retry
-            // the same oversized prompt on another provider (only one shrink-and-
-            // retry is allowed; we do not loop). Any other non-2xx is a normal
-            // (failover-eligible) upstream error.
+            // The retry also failed. A second context overflow is a sizing
+            // problem of this request, not a provider failure, and another
+            // provider would overflow the same way: the `ContextOverflow` kind
+            // stops the failover and routing layers from trying one. Only one
+            // shrink-and-retry is made. Any other status is an ordinary status
+            // failure.
             let retry_body = retry_response.text().await.unwrap_or_default();
             if classify_context_overflow(
                 &retry_body,
@@ -707,61 +836,45 @@ impl ReqwestUpstreamClient {
             )
             .is_some()
             {
-                return Err(AppError::upstream_with_disposition(
+                return Err(AppError::upstream_failure(
                     format!(
                         "upstream context-window overflow persisted after shrink-and-retry; \
                          failed with {retry_status}: {}",
                         redact_and_truncate_error_body(&retry_body, 500)
                     ),
-                    FailoverDisposition::Terminal,
+                    UpstreamFailure::ContextOverflow,
                 ));
             }
-            // E2a: the retry's status might not be an overflow at all (the shrink fixed
-            // the size but the request is unacceptable for another reason) — a
-            // request-intrinsic 4xx {400,413,415,422} still must not cool/failover a
-            // healthy provider. Every other status (401/403/404/408/429/5xx) keeps the
-            // default `Failover` disposition, unchanged.
-            let retry_disposition = if status_is_request_intrinsic_4xx(retry_status) {
-                FailoverDisposition::FailoverNoCooldown
-            } else {
-                FailoverDisposition::Failover
-            };
-            return Err(AppError::upstream_with_disposition(
+            return Err(AppError::upstream_failure(
                 format!(
                     "upstream chat failed with {retry_status}: {}",
                     redact_and_truncate_error_body(&retry_body, 500)
                 ),
-                retry_disposition,
+                UpstreamFailure::Status(retry_status),
             ));
         }
 
-        // E2a: request-intrinsic 4xx {400,413,415,422} → `Terminal` (never cools or fails
-        // over a healthy provider — the request itself is unacceptable to any equivalent
-        // backend; e.g. an image reaching a text-only upstream). 401/403/404/408/429/5xx
-        // keep the default `Failover` disposition, unchanged. The `== Terminal`
-        // gate in the failover loop (`stream_chat_completion_with_provider_indices`) then
-        // skips `mark_failure` for this case — no cooldown, no failover.
-        let disposition = if status_is_request_intrinsic_4xx(status) {
-            FailoverDisposition::FailoverNoCooldown
-        } else {
-            FailoverDisposition::Failover
-        };
-        Err(AppError::upstream_with_disposition(
+        // The status travels with the error. A request-shaped status
+        // (400/413/415/422, e.g. an image reaching a text-only upstream) may
+        // still be tried on the next provider of a fallback chain, but is never
+        // counted against the provider that returned it.
+        Err(AppError::upstream_failure(
             format!(
                 "upstream chat failed with {status}: {}",
                 redact_and_truncate_error_body(&body, 500)
             ),
-            disposition,
+            UpstreamFailure::Status(status),
         ))
     }
-}
 
-#[async_trait]
-impl UpstreamClient for ReqwestUpstreamClient {
-    async fn stream_chat_completion(
+    /// Finalize and sanitize `backend` for this endpoint and open the chat
+    /// stream.
+    async fn open_chat_stream(
         &self,
         backend: &BackendChatRequest,
+        header_timeout: Option<Duration>,
     ) -> AppResult<UpstreamStream> {
+        self.refuse_unreachable()?;
         let url = self.endpoint_url("chat/completions")?;
         // Finalize at THIS leaf: the single point that sees the FINAL provider
         // model after routing/failover/exposed-alias remap, with provider kwargs
@@ -784,11 +897,37 @@ impl UpstreamClient for ReqwestUpstreamClient {
         }
         let request = sanitize_chat_request(backend.request, self.flatten_content);
 
-        self.dispatch_chat_stream(&url, request, response_id.as_deref())
+        self.dispatch_chat_stream(&url, request, response_id.as_deref(), header_timeout)
             .await
+    }
+}
+
+#[async_trait]
+impl UpstreamClient for ReqwestUpstreamClient {
+    async fn stream_chat_completion(
+        &self,
+        backend: &BackendChatRequest,
+    ) -> AppResult<UpstreamStream> {
+        self.open_chat_stream(backend, None).await
+    }
+
+    /// `request_timeout` bounds the wait for response headers and then each gap
+    /// between chunks.
+    async fn stream_chat_completion_with_timeout(
+        &self,
+        backend: &BackendChatRequest,
+        request_timeout: Duration,
+    ) -> AppResult<UpstreamStream> {
+        let stream = self
+            .open_chat_stream(backend, Some(request_timeout))
+            .await?;
+        Ok(timeout_upstream_stream(stream, request_timeout))
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
+        if self.refuse_unreachable().is_err() {
+            return Ok(None);
+        }
         let mut backend = backend.clone();
         finalize_request_for_backend(&mut backend, &self.finalization_policies);
         let request = sanitize_chat_request(backend.request, self.flatten_content);
@@ -822,9 +961,16 @@ impl UpstreamClient for ReqwestUpstreamClient {
             .send()
             .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                self.health.mark_reachable();
+                response
+            }
             Err(err) => {
                 tracing::debug!(error = %err, "upstream /tokenize request failed");
+                if err.is_connect() {
+                    self.health
+                        .mark_unreachable(&format!("upstream /tokenize request failed: {err}"));
+                }
                 return Ok(None);
             }
         };
@@ -843,21 +989,12 @@ impl UpstreamClient for ReqwestUpstreamClient {
     }
 
     async fn list_models(&self) -> AppResult<reqwest::Response> {
-        let url = self.endpoint_url("models")?;
-        let response = self
-            .with_auth(self.client.get(url))
-            .send()
-            .await
-            .map_err(|err| AppError::upstream(format!("upstream models request failed: {err}")))?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(AppError::upstream(format!(
-                "upstream /models failed with {status}: {}",
-                redact_and_truncate_error_body(&body, 500)
-            )));
-        }
-        Ok(response)
+        let models = self.model_list()?;
+        models_response(&models.body, models.etag.as_deref())
+    }
+
+    async fn supported_model_catalog(&self) -> AppResult<Vec<UpstreamModelEntry>> {
+        Ok(extract_supported_model_catalog(&self.model_list()?.body))
     }
 
     async fn proxy_completions(
@@ -865,76 +1002,116 @@ impl UpstreamClient for ReqwestUpstreamClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> AppResult<reqwest::Response> {
+        self.refuse_unreachable()?;
         let url = self.endpoint_url("completions")?;
         let request = copy_proxy_request_headers(self.client.post(url), &headers).body(body);
-        self.with_auth(request).send().await.map_err(|err| {
-            AppError::upstream(format!("upstream completions request failed: {err}"))
-        })
+        match self.with_auth(request).send().await {
+            Ok(response) => {
+                self.health.mark_reachable();
+                Ok(response)
+            }
+            Err(err) => Err(self.send_failure("completions", err)),
+        }
+    }
+
+    fn endpoint_probers(&self) -> Vec<EndpointProber> {
+        self.prober().into_iter().collect()
     }
 }
 
 impl FailoverUpstreamClient {
-    pub fn new(providers: Vec<FailoverUpstreamProvider>, cooldown: Duration) -> Self {
-        let states = vec![ProviderCooldownState::default(); providers.len()];
+    pub fn new(providers: Vec<FailoverUpstreamProvider>) -> Self {
+        let members = providers.iter().map(|_| Arc::default()).collect();
         Self {
             providers,
-            cooldown,
-            states: Arc::new(Mutex::new(states)),
+            members,
+            load_balanced: false,
         }
     }
 
-    fn available_provider_indices(&self) -> Vec<usize> {
-        let now = Instant::now();
-        let states = self
-            .states
-            .lock()
-            .expect("upstream provider cooldown state lock poisoned");
-        self.providers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, _)| {
-                let cooling = states
-                    .get(index)
-                    .and_then(|state| state.cooling_until)
-                    .is_some_and(|until| until > now);
-                (!cooling).then_some(index)
+    fn is_standalone(&self) -> bool {
+        self.providers.len() == 1 && !self.load_balanced
+    }
+
+    fn is_reachable(&self, provider_index: usize) -> bool {
+        self.providers[provider_index].client.health.is_reachable()
+    }
+
+    /// A member is marked while its endpoint is unreachable or it is backing
+    /// off after consecutive failures.
+    fn member_is_marked(&self, provider_index: usize) -> bool {
+        !self.is_reachable(provider_index) || self.members[provider_index].is_backing_off()
+    }
+
+    /// The providers to attempt, in order: reachable providers in configured
+    /// order, those backing off last, unreachable ones left out. When every
+    /// provider is marked, all of them in configured order, so health state
+    /// alone never leaves a request without an attempt.
+    fn provider_order(&self) -> Vec<usize> {
+        let mut order = Vec::with_capacity(self.providers.len());
+        let mut backing_off = Vec::new();
+        for provider_index in 0..self.providers.len() {
+            if !self.is_reachable(provider_index) {
+                continue;
+            }
+            if self.members[provider_index].is_backing_off() {
+                backing_off.push(provider_index);
+            } else {
+                order.push(provider_index);
+            }
+        }
+        if order.is_empty() {
+            return (0..self.providers.len()).collect();
+        }
+        order.extend(backing_off);
+        order
+    }
+
+    /// Fail without dialing when this chain is a standalone upstream whose
+    /// endpoint is unreachable. The next successful probe lifts the refusal.
+    fn refuse_unreachable_standalone(&self) -> AppResult<()> {
+        if self.is_standalone() && !self.is_reachable(0) {
+            return Err(unreachable_error(&self.providers[0].name));
+        }
+        Ok(())
+    }
+
+    fn record_success(&self, provider_index: usize) {
+        self.members[provider_index].record_success();
+    }
+
+    /// Count a failed attempt against a chain or group member. Nothing is
+    /// recorded against a standalone upstream.
+    fn record_failure(&self, provider_index: usize, error: &AppError) {
+        if self.is_standalone() {
+            return;
+        }
+        let Some(failure) = error.upstream_failure_kind() else {
+            return;
+        };
+        if !failure.counts_against_member() {
+            return;
+        }
+        let provider = &self.providers[provider_index].name;
+        tracing::warn!(provider = %provider, error = %error, "upstream provider attempt failed");
+        self.members[provider_index].record_failure(provider, failure);
+    }
+
+    /// The model list of the first provider in attempt order that has one,
+    /// with the model that provider is pinned to, if any.
+    fn model_list(&self) -> AppResult<(Arc<ModelList>, Option<&str>)> {
+        self.provider_order()
+            .into_iter()
+            .find_map(|provider_index| {
+                let provider = &self.providers[provider_index];
+                let models = provider.client.health.models()?;
+                Some((models, provider.upstream_model.as_deref()))
             })
-            .collect()
-    }
-
-    fn provider_is_available(&self, provider_index: usize) -> bool {
-        let now = Instant::now();
-        let states = self
-            .states
-            .lock()
-            .expect("upstream provider cooldown state lock poisoned");
-        states
-            .get(provider_index)
-            .and_then(|state| state.cooling_until)
-            .is_none_or(|until| until <= now)
-    }
-
-    fn cooldown_error(&self) -> AppError {
-        let now = Instant::now();
-        let states = self
-            .states
-            .lock()
-            .expect("upstream provider cooldown state lock poisoned");
-        let next_retry_secs = states
-            .iter()
-            .filter_map(|state| state.cooling_until)
-            .filter(|until| *until > now)
-            .map(|until| until.duration_since(now).as_secs().max(1))
-            .min()
-            .unwrap_or(0);
-        let last_error = states
-            .iter()
-            .rev()
-            .find_map(|state| state.last_error.as_deref())
-            .unwrap_or("no provider is currently available");
-        AppError::upstream(format!(
-            "all upstream providers are in cooldown; next retry in {next_retry_secs}s; last error: {last_error}"
-        ))
+            .ok_or_else(|| {
+                self.refuse_unreachable_standalone()
+                    .err()
+                    .unwrap_or_else(|| AppError::upstream("upstream model catalog is unavailable"))
+            })
     }
 
     fn request_for_provider(
@@ -963,13 +1140,19 @@ impl FailoverUpstreamClient {
         match tokio::time::timeout(request_timeout, stream.next()).await {
             Ok(Some(Ok(chunk))) => Ok((chunk, stream)),
             Ok(Some(Err(err))) => Err(err),
-            Ok(None) => Err(AppError::upstream(
+            Ok(None) => Err(AppError::upstream_failure(
                 "upstream stream ended before the first chunk",
+                UpstreamFailure::StreamError,
             )),
-            Err(_) => Err(AppError::upstream("upstream stream timed out".to_string())),
+            Err(_) => Err(stream_timeout_error()),
         }
     }
 
+    /// Continue a stream whose first chunk has been delivered. A later error or
+    /// chunk timeout ends the stream with that error and is never retried; it
+    /// counts against a chain or group member and leaves nothing on a
+    /// standalone upstream. A stream that runs to its end is the member's
+    /// success and clears its failure count.
     fn stream_after_prefetch(
         &self,
         provider_index: usize,
@@ -977,95 +1160,34 @@ impl FailoverUpstreamClient {
         mut stream: UpstreamStream,
         request_timeout: Duration,
     ) -> UpstreamStream {
-        let states = Arc::clone(&self.states);
-        let cooldown = self.cooldown;
+        let member = (!self.is_standalone()).then(|| Arc::clone(&self.members[provider_index]));
         let provider_name = self.providers[provider_index].name.clone();
         Box::pin(async_stream::stream! {
             yield Ok(first_chunk);
             loop {
-                match tokio::time::timeout(request_timeout, stream.next()).await {
-                    Ok(Some(Ok(chunk))) => yield Ok(chunk),
-                    Ok(Some(Err(err))) => {
-                        Self::mark_provider_failure(
-                            &states,
-                            provider_index,
-                            &provider_name,
-                            cooldown,
-                            err.to_string(),
-                        );
-                        yield Err(err);
+                let err = match tokio::time::timeout(request_timeout, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        yield Ok(chunk);
+                        continue;
+                    }
+                    Ok(Some(Err(err))) => err,
+                    Ok(None) => {
+                        if let Some(member) = &member {
+                            member.record_success();
+                        }
                         break;
                     }
-                    Ok(None) => break,
-                    Err(_) => {
-                        let err = AppError::upstream("upstream stream timed out".to_string());
-                        Self::mark_provider_failure(
-                            &states,
-                            provider_index,
-                            &provider_name,
-                            cooldown,
-                            err.to_string(),
-                        );
-                        yield Err(err);
-                        break;
-                    }
+                    Err(_) => stream_timeout_error(),
+                };
+                if let Some(member) = &member
+                    && let Some(failure) = err.upstream_failure_kind()
+                {
+                    member.record_failure(&provider_name, failure);
                 }
+                yield Err(err);
+                break;
             }
         })
-    }
-
-    fn mark_provider_success(&self, provider_index: usize) {
-        let mut states = self
-            .states
-            .lock()
-            .expect("upstream provider cooldown state lock poisoned");
-        if let Some(state) = states.get_mut(provider_index) {
-            state.cooling_until = None;
-            state.last_error = None;
-        }
-    }
-
-    fn mark_provider_failure(
-        states: &Arc<Mutex<Vec<ProviderCooldownState>>>,
-        provider_index: usize,
-        provider_name: &str,
-        cooldown: Duration,
-        error: String,
-    ) {
-        let cooling_until = (cooldown > Duration::ZERO).then(|| Instant::now() + cooldown);
-        {
-            let mut states = states
-                .lock()
-                .expect("upstream provider cooldown state lock poisoned");
-            if let Some(state) = states.get_mut(provider_index) {
-                state.cooling_until = cooling_until;
-                state.last_error = Some(error.clone());
-            }
-        }
-        if cooldown > Duration::ZERO {
-            tracing::warn!(
-                provider = provider_name,
-                cooldown_secs = cooldown.as_secs(),
-                error = %error,
-                "upstream provider failed; entering cooldown"
-            );
-        } else {
-            tracing::warn!(
-                provider = provider_name,
-                error = %error,
-                "upstream provider failed"
-            );
-        }
-    }
-
-    fn mark_failure(&self, provider_index: usize, error: &AppError) {
-        Self::mark_provider_failure(
-            &self.states,
-            provider_index,
-            &self.providers[provider_index].name,
-            self.cooldown,
-            error.to_string(),
-        );
     }
 
     async fn stream_chat_completion_with_timeout_from_provider(
@@ -1078,9 +1200,6 @@ impl FailoverUpstreamClient {
             return Err(AppError::internal(
                 "resolved fallback provider index was out of range",
             ));
-        }
-        if !self.provider_is_available(provider_index) {
-            return Err(self.cooldown_error());
         }
         self.stream_chat_completion_with_provider_indices(
             vec![provider_index],
@@ -1096,38 +1215,32 @@ impl FailoverUpstreamClient {
         backend: &BackendChatRequest,
         request_timeout: Duration,
     ) -> AppResult<UpstreamStream> {
+        self.refuse_unreachable_standalone()?;
         let mut last_error = None;
         for provider_index in provider_indices {
             let provider = &self.providers[provider_index];
             let provider_request = Self::request_for_provider(provider, backend);
             let stream = match provider
                 .client
-                .stream_chat_completion(&provider_request)
+                .open_chat_stream(&provider_request, Some(request_timeout))
                 .await
             {
                 Ok(stream) => stream,
-                Err(err) if err.failover_disposition() == FailoverDisposition::Terminal => {
-                    // Terminal same-provider error (e.g. a context overflow that
-                    // survived the leaf shrink-and-retry). Trying the next
-                    // provider would just overflow again, so surface it as-is and
-                    // do NOT mark this provider failed (it is not at fault).
+                Err(err)
+                    if err.upstream_failure_kind() == Some(UpstreamFailure::ContextOverflow) =>
+                {
+                    // The next provider would overflow the same way, and this
+                    // provider is not at fault.
                     return Err(err);
                 }
-                Err(err)
-                    if err.failover_disposition() == FailoverDisposition::FailoverNoCooldown =>
-                {
-                    last_error = Some(err);
-                    continue;
-                }
                 Err(err) => {
-                    self.mark_failure(provider_index, &err);
+                    self.record_failure(provider_index, &err);
                     last_error = Some(err);
                     continue;
                 }
             };
             match Self::prefetch_first_chunk(stream, request_timeout).await {
                 Ok((first_chunk, stream)) => {
-                    self.mark_provider_success(provider_index);
                     // This provider produced the first chunk, so it is the one
                     // serving the response.
                     if let Some(serving) = &backend.serving {
@@ -1147,7 +1260,7 @@ impl FailoverUpstreamClient {
                     ));
                 }
                 Err(err) => {
-                    self.mark_failure(provider_index, &err);
+                    self.record_failure(provider_index, &err);
                     last_error = Some(err);
                 }
             }
@@ -1203,24 +1316,25 @@ impl FailoverUpstreamClient {
                 "resolved fallback provider index was out of range",
             ));
         }
-        if !self.provider_is_available(provider_index) {
-            return Err(self.cooldown_error());
-        }
         self.proxy_completions_with_provider_indices(vec![provider_index], headers, body)
             .await
     }
 
+    /// Proxy a raw completions request through the providers in order. A 5xx,
+    /// 408 or 429 response and a request with no response move on to the next
+    /// provider; every other response is returned as received.
     async fn proxy_completions_with_provider_indices(
         &self,
         provider_indices: Vec<usize>,
         headers: HeaderMap,
         body: Bytes,
     ) -> AppResult<reqwest::Response> {
+        self.refuse_unreachable_standalone()?;
         let mut last_error = None;
         for provider_index in provider_indices {
             let provider = &self.providers[provider_index];
             let provider_body = proxy_body_for_provider(provider, &body);
-            match self.providers[provider_index]
+            match provider
                 .client
                 .proxy_completions(headers.clone(), provider_body)
                 .await
@@ -1228,18 +1342,24 @@ impl FailoverUpstreamClient {
                 Ok(response) => {
                     let status = response.status();
                     if !status_is_failover_eligible(status) {
+                        if status.is_success() {
+                            self.record_success(provider_index);
+                        }
                         return Ok(response);
                     }
                     let body = response.text().await.unwrap_or_default();
-                    let err = AppError::upstream(format!(
-                        "upstream completions failed with {status}: {}",
-                        redact_and_truncate_error_body(&body, 500)
-                    ));
-                    self.mark_failure(provider_index, &err);
+                    let err = AppError::upstream_failure(
+                        format!(
+                            "upstream completions failed with {status}: {}",
+                            redact_and_truncate_error_body(&body, 500)
+                        ),
+                        UpstreamFailure::Status(status),
+                    );
+                    self.record_failure(provider_index, &err);
                     last_error = Some(err);
                 }
                 Err(err) => {
-                    self.mark_failure(provider_index, &err);
+                    self.record_failure(provider_index, &err);
                     last_error = Some(err);
                 }
             }
@@ -1269,7 +1389,7 @@ impl RoutingUpstreamClient {
             route_providers,
             routes,
             strict_routing: false,
-            catalog: Arc::new(AsyncMutex::new(None)),
+            catalog: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1303,50 +1423,54 @@ impl RoutingUpstreamClient {
             .collect()
     }
 
+    /// Pick the provider to attempt for `candidate`, leaving out the providers
+    /// in `tried`. `None` when no provider is left.
+    ///
+    /// Outside a load-balance group the candidate itself is the only choice and
+    /// no reservation is taken. Inside a group the least-loaded member whose
+    /// primary is not marked is reserved; when every remaining member is
+    /// marked, all of them stay eligible.
     fn reserve_provider(
         &self,
         catalog: &RoutingModelCatalog,
-        mut candidate: RoutingModelCandidate,
-    ) -> (RoutingModelCandidate, Option<Reservation>) {
+        candidate: &RoutingModelCandidate,
+        tried: &[usize],
+    ) -> Option<(RoutingModelCandidate, Option<Reservation>)> {
         if !matches!(candidate.target, RoutingModelTarget::Primary)
             || self.providers[candidate.provider_index]
                 .load_balance_group
                 .is_none()
         {
-            return (candidate, None);
+            return tried.is_empty().then(|| (candidate.clone(), None));
         }
-        let members = self.balanced_candidates(catalog, &candidate);
-        // Prefer healthy primaries before using a member's nested fallback chain.
-        let mut available: Vec<_> = members
+        let members: Vec<usize> = self
+            .balanced_candidates(catalog, candidate)
             .iter()
-            .filter(|member| {
-                self.providers[member.provider_index]
-                    .client
-                    .provider_is_available(0)
-            })
             .map(|member| member.provider_index)
+            .filter(|provider_index| !tried.contains(provider_index))
             .collect();
-        if available.is_empty() {
-            available = members
-                .iter()
-                .filter(|member| {
-                    !self.providers[member.provider_index]
-                        .client
-                        .available_provider_indices()
-                        .is_empty()
-                })
-                .map(|member| member.provider_index)
-                .collect();
-        }
-        if available.is_empty() {
-            // Keep the dispatch counted if its cooldown expires before the chain checks it.
-            available.push(candidate.provider_index);
-        }
-        let reservation = self.balance.reserve(&available);
-        if let Some(reservation) = &reservation {
-            candidate.provider_index = reservation.provider;
-        }
-        (candidate, reservation)
+        let unmarked: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|provider_index| !self.providers[*provider_index].client.member_is_marked(0))
+            .collect();
+        let reservation = self.balance.reserve(if unmarked.is_empty() {
+            &members
+        } else {
+            &unmarked
+        })?;
+        let mut candidate = candidate.clone();
+        candidate.provider_index = reservation.provider;
+        Some((candidate, Some(reservation)))
+    }
+
+    /// Whether a failed attempt on a reserved group member may be retried on
+    /// another member.
+    fn retries_group_sibling(reservation: &Option<Reservation>, error: &AppError) -> bool {
+        reservation.is_some()
+            && error
+                .upstream_failure_kind()
+                .is_some_and(UpstreamFailure::retries_group_sibling)
     }
 
     /// Look up a synthetic route provider by index, mapping an out-of-range
@@ -1383,52 +1507,72 @@ impl RoutingUpstreamClient {
         }
     }
 
-    async fn load_catalog(&self) -> AppResult<RoutingModelCatalog> {
-        self.load_catalog_with_refresh(false).await
-    }
-
-    async fn load_catalog_with_refresh(
-        &self,
-        force_refresh: bool,
-    ) -> AppResult<RoutingModelCatalog> {
-        let mut cache = self.catalog.lock().await;
-        if !force_refresh
-            && let Some(cached) = cache.as_ref()
-            && cached.fetched_at.elapsed() < MODEL_CATALOG_TTL
-        {
-            return Ok(cached.catalog.clone());
+    /// The routing catalog, assembled from the last good model list of each
+    /// provider's primary endpoint. Reads only in-memory state and reuses the
+    /// assembled catalog until one of those lists changes. An endpoint that is
+    /// unreachable keeps contributing its last good list.
+    fn catalog(&self) -> AppResult<Arc<RoutingModelCatalog>> {
+        let lists: Vec<(u64, Option<Arc<ModelList>>)> = self
+            .providers
+            .iter()
+            .map(|provider| provider.primary_client.health.models_with_revision())
+            .collect();
+        let revisions: Vec<u64> = lists.iter().map(|(revision, _)| *revision).collect();
+        let catalog = {
+            let mut cache = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match cache.as_ref() {
+                Some(cached) if cached.revisions == revisions => Arc::clone(&cached.catalog),
+                _ => {
+                    let catalog = Arc::new(self.assemble_catalog(&lists));
+                    *cache = Some(CachedRoutingModelCatalog {
+                        revisions,
+                        catalog: Arc::clone(&catalog),
+                    });
+                    catalog
+                }
+            }
+        };
+        // With ad-hoc routes (G7), an empty union is still a usable catalog:
+        // routes resolve by name without a model list. Only error when there
+        // are neither catalog models nor routes to dispatch to.
+        if catalog.union_ids.is_empty() && self.routes.is_empty() {
+            return Err(self.no_models_error());
         }
-        *cache = None;
-        let catalog = self.refresh_catalog().await?;
-        *cache = Some(CachedRoutingModelCatalog {
-            fetched_at: tokio::time::Instant::now(),
-            catalog: catalog.clone(),
-        });
         Ok(catalog)
     }
 
-    async fn refresh_catalog(&self) -> AppResult<RoutingModelCatalog> {
+    fn no_models_error(&self) -> AppError {
+        let unreachable: Vec<String> = self
+            .providers
+            .iter()
+            .filter(|provider| !provider.primary_client.health.is_reachable())
+            .map(|provider| format!("{:?}", provider.name))
+            .collect();
+        if unreachable.is_empty() {
+            AppError::upstream("no models are currently available from configured upstreams")
+        } else {
+            AppError::upstream(format!(
+                "no models are currently available from configured upstreams; unreachable: {}",
+                unreachable.join(", ")
+            ))
+        }
+    }
+
+    fn assemble_catalog(&self, lists: &[(u64, Option<Arc<ModelList>>)]) -> RoutingModelCatalog {
         let mut provider_catalogs = Vec::with_capacity(self.providers.len());
         let mut union_entries = Vec::new();
         let mut union_ids = Vec::new();
         let mut union_context_limit_by_id: HashMap<String, i64> = HashMap::new();
         let mut ids_by_key: HashMap<String, Vec<RoutingModelCandidate>> = HashMap::new();
         let mut seen_union_ids = HashSet::new();
-        let mut last_error = None;
 
-        for (provider_index, provider) in self.providers.iter().enumerate() {
-            let entries = match primary_provider_model_entries(provider).await {
-                Ok(entries) => entries,
-                Err(err) => {
-                    tracing::warn!(
-                        provider = %provider.name,
-                        error = %err,
-                        "failed to load upstream model catalog"
-                    );
-                    last_error = Some(err);
-                    Vec::new()
-                }
-            };
+        for (provider_index, (provider, (_, models))) in
+            self.providers.iter().zip(lists).enumerate()
+        {
+            let entries = primary_provider_model_entries(provider, models.as_deref());
 
             let mut provider_candidates = Vec::new();
             let mut provider_context_limits: HashMap<String, i64> = HashMap::new();
@@ -1473,16 +1617,7 @@ impl RoutingUpstreamClient {
             });
         }
 
-        // With ad-hoc routes (G7), an empty union is still a usable catalog:
-        // routes resolve by name without a live model listing. Only error when
-        // there are neither catalog models nor routes to dispatch to.
-        if union_ids.is_empty() && self.routes.is_empty() {
-            return Err(last_error.unwrap_or_else(|| {
-                AppError::upstream("no models are currently available from configured upstreams")
-            }));
-        }
-
-        Ok(RoutingModelCatalog {
+        RoutingModelCatalog {
             strict_routing: self.strict_routing,
             provider_catalogs,
             union_entries,
@@ -1490,7 +1625,7 @@ impl RoutingUpstreamClient {
             union_context_limit_by_id,
             ids_by_key,
             routes: self.routes.clone(),
-        })
+        }
     }
 }
 
@@ -1649,29 +1784,19 @@ fn unique_candidate_model_id(candidates: &[RoutingModelCandidate]) -> Option<Str
     }
 }
 
-async fn primary_provider_model_entries(
+/// The catalog entries a provider's primary contributes. A provider pinned to
+/// an upstream model contributes exactly that model: its entry from the model
+/// list when present, else an entry without metadata, so the model resolves
+/// even before any model list has been fetched.
+fn primary_provider_model_entries(
     provider: &RoutingUpstreamProvider,
-) -> AppResult<Vec<Value>> {
-    let Some(model) = provider.primary_upstream_model.as_deref() else {
-        let response = provider.primary_client.list_models().await?;
-        let (_, body, _) = collect_models_response(response).await?;
-        return Ok(model_entries_from_body(&body));
-    };
-
-    match provider.primary_client.list_models().await {
-        Ok(response) => {
-            let (_, body, _) = collect_models_response(response).await?;
-            Ok(filter_model_entries(&model_entries_from_body(&body), model))
-        }
-        Err(err) => {
-            tracing::warn!(
-                provider = %provider.name,
-                model,
-                error = %err,
-                "failed to load model metadata for configured upstream model; using synthetic entry"
-            );
-            Ok(vec![single_model_entry(model)])
-        }
+    models: Option<&ModelList>,
+) -> Vec<Value> {
+    let entries = models.map(|models| model_entries_from_body(&models.body));
+    match (provider.primary_upstream_model.as_deref(), entries) {
+        (None, entries) => entries.unwrap_or_default(),
+        (Some(model), Some(entries)) => filter_model_entries(&entries, model),
+        (Some(model), None) => vec![single_model_entry(model)],
     }
 }
 
@@ -1753,12 +1878,8 @@ impl UpstreamClient for FailoverUpstreamClient {
         backend: &BackendChatRequest,
         request_timeout: Duration,
     ) -> AppResult<UpstreamStream> {
-        let provider_indices = self.available_provider_indices();
-        if provider_indices.is_empty() {
-            return Err(self.cooldown_error());
-        }
         self.stream_chat_completion_with_provider_indices(
-            provider_indices,
+            self.provider_order(),
             backend,
             request_timeout,
         )
@@ -1766,34 +1887,29 @@ impl UpstreamClient for FailoverUpstreamClient {
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
-        let provider_indices = self.available_provider_indices();
-        if provider_indices.is_empty() {
+        if self.refuse_unreachable_standalone().is_err() {
             return Ok(None);
         }
-        self.count_tokens_with_provider_indices(provider_indices, backend)
+        self.count_tokens_with_provider_indices(self.provider_order(), backend)
             .await
     }
 
     async fn list_models(&self) -> AppResult<reqwest::Response> {
-        let mut last_error = None;
-        let provider_indices = self.available_provider_indices();
-        if provider_indices.is_empty() {
-            return Err(self.cooldown_error());
-        }
-        for provider_index in provider_indices {
-            let provider = &self.providers[provider_index];
-            match provider.client.list_models().await {
-                Ok(response) => {
-                    if let Some(model) = &provider.upstream_model {
-                        return filter_models_response(response, model).await;
-                    }
-                    return Ok(response);
-                }
-                Err(err) => last_error = Some(err),
+        match self.model_list()? {
+            (models, Some(model)) => {
+                models_response(&filter_models_body(models.body.clone(), model), None)
             }
+            (models, None) => models_response(&models.body, models.etag.as_deref()),
         }
-        Err(last_error
-            .unwrap_or_else(|| AppError::upstream("all upstream providers failed to list models")))
+    }
+
+    async fn supported_model_catalog(&self) -> AppResult<Vec<UpstreamModelEntry>> {
+        Ok(match self.model_list()? {
+            (models, Some(model)) => {
+                extract_supported_model_catalog(&filter_models_body(models.body.clone(), model))
+            }
+            (models, None) => extract_supported_model_catalog(&models.body),
+        })
     }
 
     async fn proxy_completions(
@@ -1801,18 +1917,21 @@ impl UpstreamClient for FailoverUpstreamClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> AppResult<reqwest::Response> {
-        let provider_indices = self.available_provider_indices();
-        if provider_indices.is_empty() {
-            return Err(self.cooldown_error());
-        }
-        self.proxy_completions_with_provider_indices(provider_indices, headers, body)
+        self.proxy_completions_with_provider_indices(self.provider_order(), headers, body)
             .await
     }
 
+    fn endpoint_probers(&self) -> Vec<EndpointProber> {
+        self.providers
+            .iter()
+            .filter_map(|provider| provider.client.prober().ok())
+            .collect()
+    }
+
     /// Typed plan: a failover chain has one candidate per provider. ALL
-    /// providers are enumerated (not just currently-available ones): cooldown is
-    /// transient. Context limits are `None` (a failover chain does not load
-    /// per-provider `/v1/models` catalogs, so budgeting no-ops).
+    /// providers are enumerated, whatever their current health: any of them may
+    /// serve the request. Context limits are `None` (a failover chain does not
+    /// track per-provider context windows, so budgeting no-ops).
     async fn backend_candidate_plan(&self, _requested_model: &str) -> BackendCandidatePlan {
         let candidates = self
             .providers
@@ -1839,7 +1958,7 @@ impl UpstreamClient for RoutingUpstreamClient {
     /// balancing group and nested fallback chains. Only a primary's own catalog
     /// establishes its context limit; fallback and ad-hoc route limits are unknown.
     async fn backend_candidate_plan(&self, requested_model: &str) -> BackendCandidatePlan {
-        let Ok(catalog) = self.load_catalog().await else {
+        let Ok(catalog) = self.catalog() else {
             return BackendCandidatePlan {
                 candidates: Vec::new(),
             };
@@ -1897,14 +2016,7 @@ impl UpstreamClient for RoutingUpstreamClient {
         backend: &BackendChatRequest,
         request_timeout: Duration,
     ) -> AppResult<UpstreamStream> {
-        let catalog = self.load_catalog().await.map_err(|err| {
-            tracing::warn!(
-                requested_model = %backend.request.model,
-                error = %err,
-                "failed to load upstream model catalog (is the backend reachable?)"
-            );
-            err
-        })?;
+        let catalog = self.catalog()?;
         let (resolution, match_kind) = catalog
             .resolve(&backend.request.model)
             .ok_or_else(|| catalog.resolution_error(&backend.request.model))?;
@@ -1923,43 +2035,69 @@ impl UpstreamClient for RoutingUpstreamClient {
         let RoutingResolution::Catalog(resolution) = resolution else {
             unreachable!("route resolution handled above");
         };
-        let (resolution, reservation) = self.reserve_provider(&catalog, resolution);
-        let provider = self
-            .providers
-            .get(resolution.provider_index)
-            .ok_or_else(|| {
-                AppError::internal("resolved upstream provider index was out of range")
-            })?;
-        let routed_request =
-            self.routed_request(backend, &resolution.model_id, &provider.name, match_kind);
-        let stream = match resolution.target {
-            RoutingModelTarget::Primary => {
-                provider
-                    .client
-                    .stream_chat_completion_with_timeout(&routed_request, request_timeout)
-                    .await
+        // One pass per attempted provider. Only a load-balance group has more
+        // than one: a member that fails before the first chunk in a way another
+        // member may not is released and a sibling serving the same model is
+        // reserved, each member at most once.
+        let mut tried = Vec::new();
+        let mut last_error = None;
+        while let Some((candidate, reservation)) =
+            self.reserve_provider(&catalog, &resolution, &tried)
+        {
+            let provider = self
+                .providers
+                .get(candidate.provider_index)
+                .ok_or_else(|| {
+                    AppError::internal("resolved upstream provider index was out of range")
+                })?;
+            let routed_request =
+                self.routed_request(backend, &candidate.model_id, &provider.name, match_kind);
+            let result = match candidate.target {
+                RoutingModelTarget::Primary => {
+                    provider
+                        .client
+                        .stream_chat_completion_with_timeout(&routed_request, request_timeout)
+                        .await
+                }
+                RoutingModelTarget::Fallback {
+                    failover_provider_index,
+                } => {
+                    provider
+                        .client
+                        .stream_chat_completion_with_timeout_from_provider(
+                            failover_provider_index,
+                            &routed_request,
+                            request_timeout,
+                        )
+                        .await
+                }
+            };
+            match result {
+                Ok(stream) => {
+                    return Ok(match reservation {
+                        Some(reservation) => reservation.stream(stream),
+                        None => stream,
+                    });
+                }
+                Err(err) if Self::retries_group_sibling(&reservation, &err) => {
+                    tracing::warn!(
+                        provider = %provider.name,
+                        error = %err,
+                        "load-balanced upstream failed before the first chunk; trying another group member"
+                    );
+                    tried.push(candidate.provider_index);
+                    last_error = Some(err);
+                }
+                Err(err) => return Err(err),
             }
-            RoutingModelTarget::Fallback {
-                failover_provider_index,
-            } => {
-                provider
-                    .client
-                    .stream_chat_completion_with_timeout_from_provider(
-                        failover_provider_index,
-                        &routed_request,
-                        request_timeout,
-                    )
-                    .await
-            }
-        }?;
-        Ok(match reservation {
-            Some(reservation) => reservation.stream(stream),
-            None => stream,
-        })
+        }
+        Err(last_error.unwrap_or_else(|| {
+            AppError::internal("no upstream provider was selected for dispatch")
+        }))
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
-        let catalog = match self.load_catalog().await {
+        let catalog = match self.catalog() {
             Ok(catalog) => catalog,
             Err(err) => {
                 tracing::debug!(error = %err, "cannot route token-count request without model catalog");
@@ -1981,7 +2119,10 @@ impl UpstreamClient for RoutingUpstreamClient {
         let RoutingResolution::Catalog(resolution) = resolution else {
             unreachable!("route resolution handled above");
         };
-        let (resolution, _reservation) = self.reserve_provider(&catalog, resolution);
+        let Some((resolution, _reservation)) = self.reserve_provider(&catalog, &resolution, &[])
+        else {
+            return Ok(None);
+        };
         let provider = self
             .providers
             .get(resolution.provider_index)
@@ -2003,8 +2144,7 @@ impl UpstreamClient for RoutingUpstreamClient {
     }
 
     async fn list_models(&self) -> AppResult<reqwest::Response> {
-        let catalog = self.load_catalog_with_refresh(true).await?;
-        json_response(catalog.union_body())
+        models_response(&self.catalog()?.union_body(), None)
     }
 
     async fn proxy_completions(
@@ -2012,7 +2152,7 @@ impl UpstreamClient for RoutingUpstreamClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> AppResult<reqwest::Response> {
-        let catalog = self.load_catalog().await?;
+        let catalog = self.catalog()?;
         let requested_model = proxy_body_model(&body).unwrap_or_default();
         let (resolution, match_kind) = catalog
             .resolve(&requested_model)
@@ -2030,53 +2170,99 @@ impl UpstreamClient for RoutingUpstreamClient {
         let RoutingResolution::Catalog(resolution) = resolution else {
             unreachable!("route resolution handled above");
         };
-        let (resolution, reservation) = self.reserve_provider(&catalog, resolution);
-        let provider = self
-            .providers
-            .get(resolution.provider_index)
-            .ok_or_else(|| {
-                AppError::internal("resolved upstream provider index was out of range")
-            })?;
-        log_model_resolution(
-            &requested_model,
-            &resolution.model_id,
-            &provider.name,
-            match_kind,
-        );
-        let body = proxy_body_with_model(body, &resolution.model_id);
-        let response = match resolution.target {
-            RoutingModelTarget::Primary => provider.client.proxy_completions(headers, body).await,
-            RoutingModelTarget::Fallback {
-                failover_provider_index,
-            } => {
-                provider
-                    .client
-                    .proxy_completions_from_provider(failover_provider_index, headers, body)
-                    .await
+        // Same sibling retry as chat dispatch: the proxied response has not
+        // reached the client when an attempt fails.
+        let mut tried = Vec::new();
+        let mut last_error = None;
+        while let Some((candidate, reservation)) =
+            self.reserve_provider(&catalog, &resolution, &tried)
+        {
+            let provider = self
+                .providers
+                .get(candidate.provider_index)
+                .ok_or_else(|| {
+                    AppError::internal("resolved upstream provider index was out of range")
+                })?;
+            log_model_resolution(
+                &requested_model,
+                &candidate.model_id,
+                &provider.name,
+                match_kind,
+            );
+            let provider_body = proxy_body_with_model(body.clone(), &candidate.model_id);
+            let result = match candidate.target {
+                RoutingModelTarget::Primary => {
+                    provider
+                        .client
+                        .proxy_completions(headers.clone(), provider_body)
+                        .await
+                }
+                RoutingModelTarget::Fallback {
+                    failover_provider_index,
+                } => {
+                    provider
+                        .client
+                        .proxy_completions_from_provider(
+                            failover_provider_index,
+                            headers.clone(),
+                            provider_body,
+                        )
+                        .await
+                }
+            };
+            match result {
+                Ok(response) => {
+                    return Ok(match reservation {
+                        Some(reservation) => reservation.response(response),
+                        None => response,
+                    });
+                }
+                Err(err) if Self::retries_group_sibling(&reservation, &err) => {
+                    tracing::warn!(
+                        provider = %provider.name,
+                        error = %err,
+                        "load-balanced upstream failed to proxy completions; trying another group member"
+                    );
+                    tried.push(candidate.provider_index);
+                    last_error = Some(err);
+                }
+                Err(err) => return Err(err),
             }
-        }?;
-        Ok(match reservation {
-            Some(reservation) => reservation.response(response),
-            None => response,
-        })
+        }
+        Err(last_error.unwrap_or_else(|| {
+            AppError::internal("no upstream provider was selected for dispatch")
+        }))
     }
 
     async fn supported_model_catalog(&self) -> AppResult<Vec<UpstreamModelEntry>> {
-        // Build from the cached union catalog directly (single snapshot) rather
-        // than re-serializing `union_body()` through the default `list_models()`
-        // path: the union ids are authoritative, and any context length is read
-        // from `union_context_limit_by_id`, parsed once at catalog refresh from
-        // the same first-seen entries.
-        let catalog = self.load_catalog().await?;
+        // Built from the assembled union catalog directly rather than
+        // re-serializing `union_body()` through `list_models()`: the union ids
+        // are authoritative, and any context length is read from
+        // `union_context_limit_by_id`, parsed once at assembly from the same
+        // first-seen entries.
+        let catalog = self.catalog()?;
         Ok(catalog
             .union_ids
-            .into_iter()
-            .map(|id| {
-                let context_limit = catalog.union_context_limit_by_id.get(&id).copied();
-                UpstreamModelEntry { id, context_limit }
+            .iter()
+            .map(|id| UpstreamModelEntry {
+                id: id.clone(),
+                context_limit: catalog.union_context_limit_by_id.get(id).copied(),
             })
             .collect())
     }
+
+    fn endpoint_probers(&self) -> Vec<EndpointProber> {
+        self.providers
+            .iter()
+            .map(|provider| &provider.client)
+            .chain(self.route_providers.iter().map(|provider| &provider.client))
+            .flat_map(UpstreamClient::endpoint_probers)
+            .collect()
+    }
+}
+
+fn stream_timeout_error() -> AppError {
+    AppError::upstream_failure("upstream stream timed out", UpstreamFailure::StreamTimeout)
 }
 
 fn timeout_upstream_stream(
@@ -2089,7 +2275,7 @@ fn timeout_upstream_stream(
                 Ok(Some(chunk)) => yield chunk,
                 Ok(None) => break,
                 Err(_) => {
-                    yield Err(AppError::upstream("upstream stream timed out".to_string()));
+                    yield Err(stream_timeout_error());
                     break;
                 }
             }
@@ -2097,34 +2283,13 @@ fn timeout_upstream_stream(
     })
 }
 
-/// A provider-failure-shaped status: a server error, or a request-timeout/rate-limit
-/// another provider might succeed on. Used by the raw `/v1/completions` proxy failover
-/// (`proxy_completions_with_provider_indices`) and cross-referenced by
-/// [`status_is_request_intrinsic_4xx`]'s disjointness check below, so the two "which
-/// statuses trigger which behavior" predicates stay auditable side by side. Formerly
-/// `should_failover_proxy_status`; renamed because it is no longer proxy-path-only in
-/// spirit (still the only literal call site outside this module's tests, but the E2a
-/// leaf now reasons about the same status space via its sibling predicate).
+/// A status the raw `/v1/completions` proxy does not return to the client while
+/// another provider of the chain can be tried: a server error, a request
+/// timeout, or a rate limit.
 fn status_is_failover_eligible(status: StatusCode) -> bool {
     status.is_server_error()
         || status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
-}
-
-/// E2a: statuses where the REQUEST ITSELF (not the provider) is unacceptable to ANY
-/// equivalent backend — a malformed/oversized/unsupported-media request, or the more
-/// specific "unprocessable" reject. Retrying it on another provider would fail
-/// identically (e.g. an image reaching a text-only upstream), so these must never
-/// cool/failover a healthy provider. Disjoint BY CONSTRUCTION
-/// from [`status_is_failover_eligible`] (no server error, 408, or 429 is in this set);
-/// `debug_assert`ed so the two predicates can never silently start overlapping.
-fn status_is_request_intrinsic_4xx(status: StatusCode) -> bool {
-    let intrinsic = matches!(status.as_u16(), 400 | 413 | 415 | 422);
-    debug_assert!(
-        !intrinsic || !status_is_failover_eligible(status),
-        "status {status} cannot be both request-intrinsic-terminal and failover-eligible"
-    );
-    intrinsic
 }
 
 /// Resolved per-model finalization policies, built ONCE from config and shared
@@ -3094,9 +3259,10 @@ async fn stream_success_response(
             // `Display` carries the cap message); other transport errors are
             // wrapped here. Either way the model output is never silently
             // truncated — the stream ends in an error item.
-            Err(err) => Some(Err(AppError::upstream(format!(
-                "failed to read upstream SSE: {err}"
-            )))),
+            Err(err) => Some(Err(AppError::upstream_failure(
+                format!("failed to read upstream SSE: {err}"),
+                UpstreamFailure::StreamError,
+            ))),
         }
     });
     Ok(Box::pin(stream))
@@ -3107,25 +3273,30 @@ fn parse_chat_sse_data(data: &str) -> AppResult<ChatCompletionChunk> {
         if let Ok(mut value) = serde_json::from_str::<Value>(data)
             && let Some(error) = value.get("error").filter(|error| !error.is_null())
         {
-            let disposition =
+            // An `invalid_request_error` frame rejects the request itself; any
+            // other error frame is a failure of the stream.
+            let failure =
                 if error.get("type").and_then(Value::as_str) == Some("invalid_request_error") {
-                    FailoverDisposition::FailoverNoCooldown
+                    UpstreamFailure::StreamRequestRejected
                 } else {
-                    FailoverDisposition::Failover
+                    UpstreamFailure::StreamError
                 };
             crate::redaction::redact_payload_secrets_in_value(&mut value);
-            return AppError::upstream_with_disposition(
+            return AppError::upstream_failure(
                 format!(
                     "upstream chat stream error: {}",
                     redact_and_truncate_error_body(&value.to_string(), 500)
                 ),
-                disposition,
+                failure,
             );
         }
-        AppError::upstream(format!(
-            "failed to parse upstream chat chunk: {err}; payload={}",
-            redact_and_truncate_error_body(data, 500)
-        ))
+        AppError::upstream_failure(
+            format!(
+                "failed to parse upstream chat chunk: {err}; payload={}",
+                redact_and_truncate_error_body(data, 500)
+            ),
+            UpstreamFailure::StreamError,
+        )
     })
 }
 
@@ -3192,35 +3363,21 @@ pub async fn collect_supported_model_catalog(
     Ok(extract_supported_model_catalog(&body))
 }
 
-async fn filter_models_response(
-    response: reqwest::Response,
-    model: &str,
-) -> AppResult<reqwest::Response> {
-    let status = response.status();
-    let body = response
-        .json::<Value>()
-        .await
-        .map_err(|err| AppError::upstream(format!("invalid upstream /models JSON: {err}")))?;
-    let body = filter_models_body(body, model);
-    let body = serde_json::to_string(&body).map_err(|err| {
+/// A 200 JSON response carrying a model list, with the `ETag` it was fetched
+/// under when the body is that upstream response unchanged.
+fn models_response(body: &Value, etag: Option<&str>) -> AppResult<reqwest::Response> {
+    let body = serde_json::to_string(body).map_err(|err| {
         AppError::internal(format!("failed to serialize /models response: {err}"))
     })?;
-    let response = http::Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
+    let mut response = http::Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "application/json");
+    if let Some(etag) = etag {
+        response = response.header(http::header::ETAG, etag);
+    }
+    let response = response
         .body(body)
         .map_err(|err| AppError::internal(format!("failed to build /models response: {err}")))?;
-    Ok(reqwest::Response::from(response))
-}
-
-fn json_response(body: Value) -> AppResult<reqwest::Response> {
-    let body = serde_json::to_string(&body)
-        .map_err(|err| AppError::internal(format!("failed to serialize JSON response: {err}")))?;
-    let response = http::Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .map_err(|err| AppError::internal(format!("failed to build JSON response: {err}")))?;
     Ok(reqwest::Response::from(response))
 }
 
@@ -3432,9 +3589,12 @@ mod tests {
     use super::extract_supported_model_catalog;
     use super::sanitize_chat_request;
     use super::should_proxy_request_header;
-    use crate::error::FailoverDisposition;
+    use crate::error::AppError;
+    use crate::error::UpstreamFailure;
     use crate::models::chat::ChatCompletionRequest;
     use crate::models::chat::ChatMessage;
+    use axum::body::Bytes;
+    use http::HeaderMap;
     use http::HeaderName;
     use reqwest::StatusCode;
     use serde_json::Value;
@@ -4217,11 +4377,11 @@ mod tests {
 
     #[test]
     fn chat_sse_errors_preserve_upstream_detail_and_classification() {
-        for (kind, disposition) in [
-            ("server_error", FailoverDisposition::Failover),
+        for (kind, failure) in [
+            ("server_error", UpstreamFailure::StreamError),
             (
                 "invalid_request_error",
-                FailoverDisposition::FailoverNoCooldown,
+                UpstreamFailure::StreamRequestRejected,
             ),
         ] {
             let error = super::parse_chat_sse_data(
@@ -4243,13 +4403,17 @@ mod tests {
             );
             assert!(!error.message.contains("missing field"));
             assert!(!error.message.contains("private-test-key"));
-            assert_eq!(error.failover_disposition(), disposition);
+            assert_eq!(error.upstream_failure_kind(), Some(failure));
         }
         let error = super::parse_chat_sse_data(r#"{"unexpected":true}"#).unwrap_err();
         assert!(
             error
                 .message
                 .starts_with("failed to parse upstream chat chunk:")
+        );
+        assert_eq!(
+            error.upstream_failure_kind(),
+            Some(UpstreamFailure::StreamError)
         );
     }
 
@@ -5212,16 +5376,13 @@ mod tests {
         // client end-to-end and assert the slot carries the provider's name.
         let server = MockServer::start().await;
         let leaf = d2_ok_leaf(&server, false).await; // NOT bare — it is wrapped
-        let failover = FailoverUpstreamClient::new(
-            vec![FailoverUpstreamProvider::new(
-                "real-vllm",
-                leaf,
-                None,
-                None,
-                JsonMap::new(),
-            )],
-            std::time::Duration::from_secs(0),
-        );
+        let failover = FailoverUpstreamClient::new(vec![FailoverUpstreamProvider::new(
+            "real-vllm",
+            leaf,
+            None,
+            None,
+            JsonMap::new(),
+        )]);
         let serving = Arc::new(super::ServingProvider::default());
         let backend =
             BackendChatRequest::new(family_request("m"), None, None, Some(Arc::clone(&serving)));
@@ -5238,13 +5399,12 @@ mod tests {
         );
     }
 
-    /// E2a: the exact status set that is `Terminal` (never cools/fails over a healthy
-    /// provider) vs. the exact status set that keeps today's failover-eligible behavior.
-    /// The two predicates are disjoint by construction (`status_is_request_intrinsic_4xx`
-    /// asserts this internally too); this test pins the literal membership so a future
-    /// edit cannot silently widen/narrow either set without a red test.
+    /// The request-shaped status set and the set the completions proxy fails
+    /// over on are disjoint, and each has exactly the pinned members.
     #[test]
-    fn request_intrinsic_4xx_set_is_exactly_400_413_415_422() {
+    fn request_shaped_statuses_are_exactly_400_413_415_422() {
+        let request_shaped =
+            |status: StatusCode| UpstreamFailure::Status(status).is_request_shaped();
         for status in [
             StatusCode::BAD_REQUEST,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -5252,16 +5412,16 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY,
         ] {
             assert!(
-                super::status_is_request_intrinsic_4xx(status),
-                "{status} must be request-intrinsic (Terminal, no failover/cooldown)"
+                request_shaped(status),
+                "{status} must be request-shaped (never counted against a provider)"
             );
             assert!(
                 !super::status_is_failover_eligible(status),
                 "{status} must NOT also be failover-eligible (the two sets are disjoint)"
             );
         }
-        // 401/403/404/408/429 and a representative 5xx MUST NOT be request-intrinsic —
-        // they keep today's failover + cooldown (disposition matrix, spec E2).
+        // 401/403/404/408/429 and a representative 5xx MUST NOT be
+        // request-shaped: they count against a chain or group member.
         for status in [
             StatusCode::UNAUTHORIZED,
             StatusCode::FORBIDDEN,
@@ -5273,11 +5433,11 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
             assert!(
-                !super::status_is_request_intrinsic_4xx(status),
-                "{status} must NOT be request-intrinsic — it keeps failover + cooldown"
+                !request_shaped(status),
+                "{status} must NOT be request-shaped"
             );
         }
-        // And the failover-eligible set is exactly what it always was: 5xx/408/429.
+        // The proxy failover set is exactly 5xx/408/429.
         for status in [
             StatusCode::REQUEST_TIMEOUT,
             StatusCode::TOO_MANY_REQUESTS,
@@ -5287,7 +5447,7 @@ mod tests {
         ] {
             assert!(
                 super::status_is_failover_eligible(status),
-                "{status} must stay failover-eligible (unchanged by E2a)"
+                "{status} must stay failover-eligible"
             );
         }
         for status in [
@@ -5303,16 +5463,50 @@ mod tests {
         }
     }
 
-    /// AC-1 (E2a): a synthetic upstream returning 400 on a streaming turn does NOT cool
-    /// the provider — a SECOND, unrelated request to the SAME (single, non-failover-peer)
-    /// provider is still served, not short-circuited by `cooldown_error()`. Regression
-    /// test for the field incident: an image reaching a text-only vLLM backend 400'd with
-    /// "not a multimodal model", which used to trip a 30s cooldown and 502 every
-    /// unrelated request for its duration (`upstream.rs:1807` pre-E2a).
+    fn chain_provider(name: &str, server_uri: &str) -> FailoverUpstreamProvider {
+        FailoverUpstreamProvider::new(
+            name,
+            wiremock_leaf_client(server_uri),
+            None,
+            None,
+            JsonMap::new(),
+        )
+    }
+
+    async fn mount_chat(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(wm_method("POST"))
+            .and(wm_path("/v1/chat/completions"))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    async fn chat_hits(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .count()
+    }
+
+    fn chat_backend() -> BackendChatRequest {
+        BackendChatRequest::new(family_request("m"), None, None, None)
+    }
+
+    async fn drain_ok(mut stream: super::UpstreamStream) {
+        while let Some(item) = stream.next().await {
+            item.expect("chunk");
+        }
+    }
+
+    /// A request-shaped 400 from a standalone upstream (the field incident: an
+    /// image reaching a text-only backend) surfaces as an error and leaves no
+    /// state behind: the next, unrelated request is dialed and served.
     #[tokio::test]
-    async fn request_intrinsic_400_does_not_cool_provider_second_request_served() {
+    async fn request_shaped_400_leaves_no_state_and_the_next_request_is_served() {
         let server = MockServer::start().await;
-        // First call: a request-intrinsic 400 (the field incident's exact upstream body).
         Mock::given(wm_method("POST"))
             .and(wm_path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(400).set_body_string(
@@ -5322,146 +5516,387 @@ mod tests {
             .up_to_n_times(1)
             .mount(&server)
             .await;
-        // Every later call (including the "second, unrelated request" below): 200.
-        Mock::given(wm_method("POST"))
-            .and(wm_path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()))
-            .mount(&server)
-            .await;
+        mount_chat(
+            &server,
+            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+        )
+        .await;
 
-        // A SINGLE provider — no failover peer, so a wrongly-cooled provider leaves
-        // `available_provider_indices()` empty and the second call fails via
-        // `cooldown_error()` (a 502) WITHOUT ever reaching the mock server. A generous
-        // cooldown window (30s, matching the field incident) makes the test meaningful:
-        // if the fix regressed, the second call below would fail immediately.
-        let failover = FailoverUpstreamClient::new(
-            vec![FailoverUpstreamProvider::new(
-                "primary",
-                wiremock_leaf_client(&server.uri()),
-                None,
-                None,
-                JsonMap::new(),
-            )],
-            std::time::Duration::from_secs(30),
-        );
+        let failover = FailoverUpstreamClient::new(vec![chain_provider("primary", &server.uri())]);
 
-        // First (failing) turn.
-        let backend = BackendChatRequest::new(
-            family_request("m"),
-            None,
-            Some("resp_400".to_string()),
-            None,
-        );
-        let err = match failover.stream_chat_completion(&backend).await {
-            Ok(_) => panic!("a request-intrinsic 400 must surface as an error, not a stream"),
+        let err = match failover.stream_chat_completion(&chat_backend()).await {
+            Ok(_) => panic!("a request-shaped 400 must surface as an error, not a stream"),
             Err(err) => err,
         };
+        assert_eq!(
+            err.upstream_failure_kind(),
+            Some(UpstreamFailure::Status(StatusCode::BAD_REQUEST))
+        );
         assert!(
             err.to_string().contains("400"),
             "error must carry the upstream status: {err}"
         );
+        assert!(!failover.member_is_marked(0));
 
-        // The provider must NOT be cooling.
-        assert!(
-            failover.provider_is_available(0),
-            "a request-intrinsic 4xx must never cool a healthy provider"
-        );
+        drain_ok(
+            failover
+                .stream_chat_completion(&chat_backend())
+                .await
+                .expect("the second, unrelated request must be served"),
+        )
+        .await;
+        assert_eq!(chat_hits(&server).await, 2);
+    }
 
-        // SECOND, unrelated request to the SAME provider: served 200, not 502 — this is
-        // the actual regression the field incident hit (every request 502'd for 30s).
-        let backend2 = BackendChatRequest::new(
-            family_request("m"),
-            None,
-            Some("resp_unrelated".to_string()),
-            None,
-        );
-        let mut stream = failover
-            .stream_chat_completion(&backend2)
-            .await
-            .expect("the second, unrelated request must be served — provider not cooling");
-        let mut served_any = false;
-        while let Some(item) = stream.next().await {
-            item.expect("second request must stream successfully, not 502");
-            served_any = true;
+    /// No status marks a standalone upstream: after any number of failing
+    /// responses every further request is still dialed.
+    #[tokio::test]
+    async fn standalone_upstream_is_never_marked_for_its_responses() {
+        for status in [500u16, 503, 429, 401, 404] {
+            let server = MockServer::start().await;
+            mount_chat(
+                &server,
+                ResponseTemplate::new(status).set_body_string("provider unavailable"),
+            )
+            .await;
+            let failover = FailoverUpstreamClient::new(vec![chain_provider("only", &server.uri())]);
+            for attempt in 1..=5 {
+                let err = match failover.stream_chat_completion(&chat_backend()).await {
+                    Ok(_) => panic!("status {status} must surface as an error"),
+                    Err(err) => err,
+                };
+                assert_eq!(
+                    err.upstream_failure_kind(),
+                    Some(UpstreamFailure::Status(
+                        StatusCode::from_u16(status).unwrap()
+                    ))
+                );
+                assert_eq!(chat_hits(&server).await, attempt, "status {status}");
+            }
+            assert!(!failover.member_is_marked(0), "status {status}");
         }
+    }
+
+    /// A standalone upstream whose endpoint is unreachable fails without a
+    /// dial; marking the endpoint reachable again restores dispatch.
+    #[tokio::test]
+    async fn standalone_upstream_refuses_without_dialing_while_unreachable() {
+        let server = MockServer::start().await;
+        mount_chat(
+            &server,
+            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+        )
+        .await;
+        let failover =
+            FailoverUpstreamClient::new(vec![chain_provider("solo-vllm", &server.uri())]);
+        let health = Arc::clone(&failover.providers[0].client.health);
+
+        health.mark_unreachable("connection refused by an earlier request");
+        let err = match failover.stream_chat_completion(&chat_backend()).await {
+            Ok(_) => panic!("an unreachable standalone upstream must not be dialed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.client_message, "upstream \"solo-vllm\" is unreachable");
+        assert_eq!(
+            err.upstream_failure_kind(),
+            Some(UpstreamFailure::Unreachable)
+        );
+        let proxied = failover
+            .proxy_completions(HeaderMap::new(), Bytes::from_static(b"{}"))
+            .await
+            .expect_err("the completions proxy refuses the same way");
+        assert_eq!(
+            proxied.client_message,
+            "upstream \"solo-vllm\" is unreachable"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        health.mark_reachable();
+        drain_ok(
+            failover
+                .stream_chat_completion(&chat_backend())
+                .await
+                .expect("served once reachable"),
+        )
+        .await;
+    }
+
+    /// Statuses that are not request-shaped fail over to the next chain member.
+    /// One failure leaves the primary first in line; three in a row order it
+    /// last, so the backup takes requests without the primary being dialed.
+    #[tokio::test]
+    async fn non_request_shaped_statuses_fail_over_and_three_in_a_row_deprioritise_the_primary() {
+        for status in [500u16, 502, 503, 408, 429, 401, 403, 404] {
+            let down = MockServer::start().await;
+            mount_chat(
+                &down,
+                ResponseTemplate::new(status).set_body_string("provider unavailable"),
+            )
+            .await;
+            let up = MockServer::start().await;
+            mount_chat(
+                &up,
+                ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+            )
+            .await;
+
+            let failover = FailoverUpstreamClient::new(vec![
+                chain_provider("primary", &down.uri()),
+                chain_provider("backup", &up.uri()),
+            ]);
+
+            for attempt in 1..=3 {
+                assert_eq!(failover.provider_order(), vec![0, 1], "status {status}");
+                let serving = Arc::new(super::ServingProvider::default());
+                let backend = BackendChatRequest::new(
+                    family_request("m"),
+                    None,
+                    Some(format!("resp_{status}")),
+                    Some(Arc::clone(&serving)),
+                );
+                drain_ok(
+                    failover
+                        .stream_chat_completion(&backend)
+                        .await
+                        .unwrap_or_else(|err| {
+                            panic!("status {status} must fail over to backup: {err}")
+                        }),
+                )
+                .await;
+                assert_eq!(
+                    serving.get(),
+                    Some("backup"),
+                    "status {status} must fail over onto a served backup"
+                );
+                assert_eq!(chat_hits(&down).await, attempt, "status {status}");
+            }
+
+            assert!(failover.member_is_marked(0), "status {status}");
+            assert!(!failover.member_is_marked(1), "status {status}");
+            assert_eq!(failover.provider_order(), vec![1, 0], "status {status}");
+            drain_ok(
+                failover
+                    .stream_chat_completion(&chat_backend())
+                    .await
+                    .expect("backup serves"),
+            )
+            .await;
+            assert_eq!(
+                chat_hits(&down).await,
+                3,
+                "status {status}: a backing-off primary is not dialed while the backup serves"
+            );
+        }
+    }
+
+    /// A request-shaped status from a chain member still tries the next member,
+    /// and is never counted against the member that returned it.
+    #[tokio::test]
+    async fn request_shaped_status_tries_the_next_member_without_counting() {
+        let rejecting = MockServer::start().await;
+        mount_chat(
+            &rejecting,
+            ResponseTemplate::new(422).set_body_string("unprocessable"),
+        )
+        .await;
+        let up = MockServer::start().await;
+        mount_chat(
+            &up,
+            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+        )
+        .await;
+        let failover = FailoverUpstreamClient::new(vec![
+            chain_provider("primary", &rejecting.uri()),
+            chain_provider("backup", &up.uri()),
+        ]);
+        for attempt in 1..=5 {
+            drain_ok(
+                failover
+                    .stream_chat_completion(&chat_backend())
+                    .await
+                    .expect("backup serves"),
+            )
+            .await;
+            assert_eq!(chat_hits(&rejecting).await, attempt);
+        }
+        assert!(!failover.member_is_marked(0));
+        assert_eq!(failover.provider_order(), vec![0, 1]);
+    }
+
+    /// Chain order from health state alone: unreachable members are left out,
+    /// backing-off members go last, a success clears the backoff, and when
+    /// every member is marked all are tried in configured order.
+    #[tokio::test(start_paused = true)]
+    async fn chain_order_follows_member_health() {
+        let failover = FailoverUpstreamClient::new(vec![
+            chain_provider("a", "http://127.0.0.1:9"),
+            chain_provider("b", "http://127.0.0.1:10"),
+            chain_provider("c", "http://127.0.0.1:11"),
+        ]);
+        let health = |index: usize| Arc::clone(&failover.providers[index].client.health);
+        let fail = |index: usize| {
+            failover.record_failure(
+                index,
+                &AppError::upstream_failure("boom", UpstreamFailure::StreamError),
+            )
+        };
+        assert_eq!(failover.provider_order(), vec![0, 1, 2]);
+
+        health(0).mark_unreachable("refused");
+        assert_eq!(failover.provider_order(), vec![1, 2]);
+
+        fail(1);
+        fail(1);
+        assert_eq!(failover.provider_order(), vec![1, 2]);
+        fail(1);
+        assert_eq!(failover.provider_order(), vec![2, 1]);
+
+        // Request-shaped failures never count.
+        for _ in 0..5 {
+            failover.record_failure(
+                2,
+                &AppError::upstream_failure(
+                    "rejected",
+                    UpstreamFailure::Status(StatusCode::BAD_REQUEST),
+                ),
+            );
+        }
+        assert_eq!(failover.provider_order(), vec![2, 1]);
+
+        // Every member marked: all are tried, in configured order.
+        fail(2);
+        fail(2);
+        fail(2);
+        assert_eq!(failover.provider_order(), vec![0, 1, 2]);
+
+        failover.record_success(1);
+        assert_eq!(failover.provider_order(), vec![1, 2]);
+
+        health(0).mark_reachable();
+        assert_eq!(failover.provider_order(), vec![0, 1, 2]);
+
+        // The backoff ends on its own.
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        assert_eq!(failover.provider_order(), vec![0, 1, 2]);
+        assert!(!failover.member_is_marked(2));
+    }
+
+    /// A refused connection is classified as a dial failure and marks the
+    /// endpoint unreachable at once; the next probe that gets a response
+    /// restores it and publishes the model list.
+    #[tokio::test]
+    async fn refused_connection_marks_the_endpoint_until_a_probe_succeeds() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let leaf = wiremock_leaf_client(&format!("http://{address}"));
+
+        let err = match leaf.stream_chat_completion(&chat_backend()).await {
+            Ok(_) => panic!("nothing listens on the endpoint"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.upstream_failure_kind(),
+            Some(UpstreamFailure::Unreachable)
+        );
+        assert!(!leaf.endpoint_snapshot().reachable);
+
+        leaf.probe_endpoints().await;
+        let down = leaf.endpoint_snapshot();
+        assert!(!down.reachable);
+        assert!(down.models.is_none());
+        assert!(down.last_probe.is_some());
+
+        let server = MockServer::builder()
+            .listener(std::net::TcpListener::bind(address).expect("rebind"))
+            .start()
+            .await;
+        Mock::given(wm_method("GET"))
+            .and(wm_path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_json(json!({"object": "list", "data": [{"id": "model-a"}]})),
+            )
+            .mount(&server)
+            .await;
+        leaf.probe_endpoints().await;
+        let up = leaf.endpoint_snapshot();
+        assert!(up.reachable);
+        assert_eq!(up.last_error, None);
+        let models = up.models.expect("model list");
+        assert_eq!(models.body["data"][0]["id"], "model-a");
+        assert_eq!(models.etag.as_deref(), Some("\"v1\""));
+    }
+
+    /// A probe that gets an HTTP response without a model list keeps the
+    /// endpoint reachable and keeps the last good list.
+    #[tokio::test]
+    async fn probe_without_a_model_list_keeps_the_endpoint_reachable() {
+        let server = MockServer::start().await;
+        Mock::given(wm_method("GET"))
+            .and(wm_path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"object": "list", "data": [{"id": "model-a"}]})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wm_method("GET"))
+            .and(wm_path("/v1/models"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("loading"))
+            .mount(&server)
+            .await;
+        let leaf = wiremock_leaf_client(&server.uri());
+        leaf.probe_endpoints().await;
+        leaf.probe_endpoints().await;
+        let snapshot = leaf.endpoint_snapshot();
+        assert!(snapshot.reachable);
         assert!(
-            served_any,
-            "the second request must actually stream content"
+            snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("503"))
+        );
+        assert_eq!(
+            snapshot.models.expect("last good list").body["data"][0]["id"],
+            "model-a"
         );
     }
 
-    /// AC-2 (E2a): 5xx, 408, 429, AND 401/403/404 must STILL cool the provider down AND
-    /// fail over to the next one — E2a's new Terminal path is scoped EXACTLY to
-    /// `{400,413,415,422}` and must not leak onto any other status, including the other
-    /// 4xx codes (401/403/404 are provider/model/auth config problems another provider
-    /// may resolve, unlike a request-intrinsic 4xx). Each status gets its own explicit
-    /// assertion — they are not lumped into one "some 4xx" check.
+    /// The wait for response headers is bounded by the request timeout and
+    /// classified separately from a stream timeout.
     #[tokio::test]
-    async fn failover_eligible_statuses_still_cool_and_fail_over_unchanged() {
-        for status in [500u16, 502, 503, 408, 429, 401, 403, 404] {
-            let down = MockServer::start().await;
-            Mock::given(wm_method("POST"))
-                .and(wm_path("/v1/chat/completions"))
-                .respond_with(ResponseTemplate::new(status).set_body_string("provider unavailable"))
-                .mount(&down)
-                .await;
-            let up = MockServer::start().await;
-            Mock::given(wm_method("POST"))
-                .and(wm_path("/v1/chat/completions"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()))
-                .mount(&up)
-                .await;
-
-            let failover = FailoverUpstreamClient::new(
-                vec![
-                    FailoverUpstreamProvider::new(
-                        "primary",
-                        wiremock_leaf_client(&down.uri()),
-                        None,
-                        None,
-                        JsonMap::new(),
-                    ),
-                    FailoverUpstreamProvider::new(
-                        "backup",
-                        wiremock_leaf_client(&up.uri()),
-                        None,
-                        None,
-                        JsonMap::new(),
-                    ),
-                ],
-                std::time::Duration::from_secs(30),
-            );
-
-            let serving = Arc::new(super::ServingProvider::default());
-            let backend = BackendChatRequest::new(
-                family_request("m"),
-                None,
-                Some(format!("resp_{status}")),
-                Some(Arc::clone(&serving)),
-            );
-            let mut stream = failover
-                .stream_chat_completion(&backend)
-                .await
-                .unwrap_or_else(|err| panic!("status {status} must fail over to backup: {err}"));
-            while stream.next().await.is_some() {}
-
-            assert_eq!(
-                serving.get(),
-                Some("backup"),
-                "status {status} must fail over onto a served backup"
-            );
-
-            // The primary provider must STILL be cooling — E2a must not suppress cooldown
-            // for these statuses.
-            assert!(
-                !failover.provider_is_available(0),
-                "status {status} must still cool the primary provider (unchanged by E2a)"
-            );
-            assert!(
-                failover.provider_is_available(1),
-                "status {status}: the backup served and must not be cooling"
-            );
-        }
+    async fn header_wait_is_bounded_by_the_request_timeout() {
+        let server = MockServer::start().await;
+        mount_chat(
+            &server,
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(30))
+                .set_body_string(d2_sse_ok_body()),
+        )
+        .await;
+        let leaf = wiremock_leaf_client(&server.uri());
+        let started = std::time::Instant::now();
+        let err = match leaf
+            .stream_chat_completion_with_timeout(
+                &chat_backend(),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+        {
+            Ok(_) => panic!("headers are delayed past the timeout"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.upstream_failure_kind(),
+            Some(UpstreamFailure::HeaderTimeout)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // A response arrived late or not at all; the endpoint is not marked.
+        assert!(leaf.endpoint_snapshot().reachable);
     }
 }
 

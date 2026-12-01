@@ -50,6 +50,7 @@ use crate::raw::RawOutput;
 use crate::search::BraveSearchClient;
 use crate::upstream::FailoverUpstreamClient;
 use crate::upstream::FailoverUpstreamProvider;
+use crate::upstream::HealthRegistry;
 use crate::upstream::ModelRouteSpec;
 use crate::upstream::ReqwestUpstreamClient;
 use crate::upstream::RouteUpstreamProvider;
@@ -58,33 +59,45 @@ use crate::upstream::RoutingUpstreamProvider;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn build_app(config: Config) -> axum::Router {
-    build_app_with_gateway(config).0
+pub async fn build_app(config: Config) -> axum::Router {
+    build_app_with_gateway(config).await.0
 }
 
-pub fn build_app_with_options(config: Config, options: AppOptions) -> axum::Router {
-    build_app_with_gateway_and_options(config, None, options).0
+pub async fn build_app_with_options(config: Config, options: AppOptions) -> axum::Router {
+    build_app_with_gateway_and_options(config, None, options)
+        .await
+        .0
 }
 
-pub fn build_app_with_gateway(config: Config) -> (axum::Router, Arc<Gateway>) {
-    build_app_with_gateway_and_raw_output(config, None)
+pub async fn build_app_with_gateway(config: Config) -> (axum::Router, Arc<Gateway>) {
+    build_app_with_gateway_and_raw_output(config, None).await
 }
 
-pub fn build_app_with_gateway_and_raw_output(
+pub async fn build_app_with_gateway_and_raw_output(
     config: Config,
     raw_output: Option<RawOutput>,
 ) -> (axum::Router, Arc<Gateway>) {
-    build_app_with_gateway_and_options(config, raw_output, AppOptions::default())
+    build_app_with_gateway_and_options(config, raw_output, AppOptions::default()).await
 }
 
-pub fn build_app_with_gateway_and_options(
+/// Build the router and gateway for `config` and probe every upstream endpoint
+/// once, so the model catalog and endpoint reachability are known when this
+/// returns. No periodic probing is started: the health state then changes only
+/// through requests and [`Gateway::probe_upstreams`]. [`reload::ReloadableApp`]
+/// is the entry point that keeps probing in the background.
+pub async fn build_app_with_gateway_and_options(
     config: Config,
     raw_output: Option<RawOutput>,
     options: AppOptions,
 ) -> (axum::Router, Arc<Gateway>) {
-    build_app_generation(config, raw_output, options, None)
+    let (app, gateway) = build_app_generation(config, raw_output, options, None);
+    gateway.probe_upstreams().await;
+    (app, gateway)
 }
 
+/// Build one configuration generation without any network IO. Endpoints that
+/// `previous` also dispatches to keep their health state; all others start
+/// unprobed.
 pub(crate) fn build_app_generation(
     config: Config,
     raw_output: Option<RawOutput>,
@@ -117,8 +130,14 @@ pub(crate) fn build_app_generation(
     let flatten_content = config.flatten_content;
     let min_completion_tokens = config.min_completion_tokens;
     let max_sse_frame_bytes = config.max_sse_frame_bytes;
+    let upstream_health = Arc::new(HealthRegistry::default());
+    let previous_health = previous.map(Gateway::upstream_health);
+    let probe_timeout = Duration::from_secs(config.connect_timeout_secs)
+        + crate::upstream::PROBE_RESPONSE_ALLOWANCE;
     let make_upstream_client =
         |base_url: url::Url, api_key: Option<String>, log_path: Option<std::path::PathBuf>| {
+            let endpoint_health =
+                upstream_health.endpoint(previous_health, &base_url, api_key.as_deref());
             ReqwestUpstreamClient::with_options(
                 http_client.clone(),
                 base_url,
@@ -132,6 +151,7 @@ pub(crate) fn build_app_generation(
             // Every leaf reports the requests it sends to the debug-UI hub, which
             // is disabled when the debug UI is off.
             .with_monitor(monitor.clone())
+            .with_endpoint_health(endpoint_health, probe_timeout)
         };
     let upstream: Arc<dyn crate::upstream::UpstreamClient> = if routing_mode {
         let providers = config
@@ -167,7 +187,6 @@ pub(crate) fn build_app_generation(
                     provider.upstream_model.clone(),
                     provider.upstream_chat_kwargs.clone(),
                     fallback_providers,
-                    Duration::from_secs(config.upstream_failure_cooldown_secs),
                 )
                 .with_load_balance_group(provider.load_balance_group.clone())
             })
@@ -175,7 +194,6 @@ pub(crate) fn build_app_generation(
         // Build a synthetic provider + spec per ad-hoc route (G7). Each route is
         // a single-upstream client keyed by request-model name/glob; the glob
         // matcher was compiled at config time.
-        let cooldown = Duration::from_secs(config.upstream_failure_cooldown_secs);
         let mut route_providers = Vec::with_capacity(config.model_routes.len());
         let mut route_specs = Vec::with_capacity(config.model_routes.len());
         for (index, route) in config.model_routes.iter().enumerate() {
@@ -187,7 +205,6 @@ pub(crate) fn build_app_generation(
             route_providers.push(RouteUpstreamProvider::new(
                 format!("route-{}", route.name),
                 client,
-                cooldown,
             ));
             route_specs.push(ModelRouteSpec::new(
                 route.name.clone(),
@@ -232,15 +249,13 @@ pub(crate) fn build_app_generation(
                     provider.upstream_chat_kwargs.clone(),
                 )
             }));
-            Arc::new(FailoverUpstreamClient::new(
-                providers,
-                Duration::from_secs(config.upstream_failure_cooldown_secs),
-            ))
+            Arc::new(FailoverUpstreamClient::new(providers))
         }
     };
     let search = Arc::new(BraveSearchClient::new(http_client, config.clone()));
 
-    let gateway = Gateway::new(config, upstream, search, monitor, raw_output);
+    let gateway = Gateway::new(config, upstream, search, monitor, raw_output)
+        .with_upstream_health(Arc::clone(&upstream_health));
     let gateway = Arc::new(match previous {
         Some(previous) => gateway.with_runtime_state_from(previous),
         None => gateway,

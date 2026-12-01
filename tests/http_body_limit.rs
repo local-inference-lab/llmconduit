@@ -59,7 +59,7 @@ fn default_request_body_limit_is_10_mib() {
 
 #[tokio::test]
 async fn body_over_configured_limit_is_rejected_with_413() {
-    let app = llmconduit::build_app(config_with_limit(4096));
+    let app = llmconduit::build_app(config_with_limit(4096)).await;
     let body = chat_body(8192);
     assert!(
         body.len() > 4096,
@@ -80,7 +80,7 @@ async fn three_mib_body_within_default_limit_is_not_size_rejected() {
     // with 413. Under the 10 MiB default it must clear the size gate (then fail
     // downstream against the closed upstream) — any status but 413 proves the cap
     // did not fire.
-    let app = llmconduit::build_app(config_with_limit(10 * 1024 * 1024));
+    let app = llmconduit::build_app(config_with_limit(10 * 1024 * 1024)).await;
     let body = chat_body(3 * 1024 * 1024);
 
     let status = post_chat_status(app, body).await;
@@ -94,7 +94,7 @@ async fn content_length_over_limit_is_rejected_before_routing() {
     // 413 by the logging middleware BEFORE routing or body buffering, even on a
     // route that never reads a body. This is what makes the cap a real
     // memory-DoS bound rather than merely the JSON extractor's default.
-    let app = llmconduit::build_app(config_with_limit(4096));
+    let app = llmconduit::build_app(config_with_limit(4096)).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -119,7 +119,7 @@ async fn length_less_body_over_limit_on_raw_bytes_route_is_413_not_400() {
     // No Content-Length header (length-less / chunked) on the raw-`Bytes` route:
     // the capped buffered read must classify the oversize as 413, not the
     // generic 400 used for genuinely broken / truncated streams.
-    let app = llmconduit::build_app(config_with_limit(4096));
+    let app = llmconduit::build_app(config_with_limit(4096)).await;
     let response = app
         .oneshot(
             Request::builder()
@@ -145,7 +145,7 @@ async fn broken_under_limit_stream_is_400_not_413() {
     // stream, not an oversize: it must map to 400, not 413. Proves the
     // classification keys on the actual `LengthLimitError`, not on whether a
     // Content-Length was present.
-    let app = llmconduit::build_app(config_with_limit(1024 * 1024));
+    let app = llmconduit::build_app(config_with_limit(1024 * 1024)).await;
     let stream = futures::stream::iter(vec![
         Ok::<_, std::io::Error>(Bytes::from_static(b"partial")),
         Err(std::io::Error::other("connection reset")),

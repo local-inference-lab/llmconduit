@@ -338,7 +338,7 @@ mod integration {
             upstreams: Vec::new(),
             fallback_upstreams: Vec::new(),
             strict_routing: false,
-            upstream_failure_cooldown_secs: 30,
+            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::new(),
             model_routes: Vec::new(),
             template_family: None,
@@ -411,7 +411,7 @@ mod integration {
             .mount(&server)
             .await;
 
-        let app = llmconduit::build_app(config_for(&server.uri()));
+        let app = llmconduit::build_app(config_for(&server.uri())).await;
         let response = app
             .oneshot(
                 Request::builder()
@@ -525,7 +525,7 @@ mod integration {
         config.upstream_chat_kwargs =
             serde_json::Map::from_iter([("max_completion_tokens".to_string(), json!(250000))]);
 
-        let app = llmconduit::build_app(config);
+        let app = llmconduit::build_app(config).await;
         let response = app
             .oneshot(
                 Request::builder()
@@ -639,9 +639,8 @@ mod integration {
             upstream_chat_kwargs: serde_json::Map::new(),
             upstream_request_log_path: None,
         }];
-        config.upstream_failure_cooldown_secs = 3600;
 
-        let app = llmconduit::build_app(config);
+        let app = llmconduit::build_app(config).await;
         let response = app
             .oneshot(
                 Request::builder()
@@ -758,7 +757,7 @@ mod integration {
         let mut config = config_for(&server.uri());
         config.upstream_request_log_path = Some(log_path.clone());
 
-        let app = llmconduit::build_app(config);
+        let app = llmconduit::build_app(config).await;
         let response = app
             .oneshot(
                 Request::builder()

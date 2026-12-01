@@ -133,7 +133,7 @@ async fn upstream_request_log_redacts_image_data() {
     config.brave_api_key = None;
     config.upstream_base_url = format!("{}/v1", server.uri()).parse().expect("url");
     config.upstream_request_log_path = Some(log_path.clone());
-    let app = llmconduit::build_app(config);
+    let app = llmconduit::build_app(config).await;
 
     let body = json!({
         "model": "text-model",
@@ -325,7 +325,7 @@ async fn upstream_error_body_with_image_url_is_redacted_in_response_failed() {
     let mut config = test_config();
     config.brave_api_key = None;
     config.upstream_base_url = format!("{}/v1", server.uri()).parse().expect("url");
-    let (_app, gateway) = llmconduit::build_app_with_gateway(config);
+    let (_app, gateway) = llmconduit::build_app_with_gateway(config).await;
 
     let mut request = base_request(vec![user_message_with_image("look", TEST_IMAGE_DATA_URL)]);
     request.model = "text-model".to_string();
