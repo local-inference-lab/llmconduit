@@ -20,20 +20,20 @@ fn default_object() -> Value {
 // Shared constants
 // ---------------------------------------------------------------------------
 
-/// Marker prefix for a SYNTHETIC `thinking` block signature minted by this
+/// Marker prefix for a synthetic `thinking` block signature minted by this
 /// gateway when the upstream reasoning channel carried none (e.g. DeepSeek's
-/// `reasoning_content`, which has no signature field at all). Anthropic's real
+/// `reasoning_content`, which has no signature field at all). Anthropic's
 /// signatures are opaque values only Anthropic can mint -- a proxy can't
-/// produce a genuine one -- so this is a SHAPE-ONLY stand-in that satisfies
+/// produce a genuine one -- so this is a shape-only stand-in that satisfies
 /// clients expecting every `thinking` block to close with a non-empty
 /// `signature_delta`.
 ///
-/// Referenced by BOTH sides of the wire:
+/// Referenced by both sides of the wire:
 /// - egress (`adapters/responses_to_anthropic/mod.rs`): mints it when
-///   `flush_reasoning_as_thinking` has buffered text but no real signature.
+///   `flush_reasoning_as_thinking` has buffered text but no upstream signature.
 /// - ingress (`adapters/anthropic_to_responses.rs`): strips it back to `None`
 ///   on the way to an upstream, so a client that echoes a `thinking` block
-///   with this marker back as history is never re-forwarded as if it were a
+///   with this marker back as history never has it forwarded as if it were a
 ///   genuine Anthropic signature.
 pub(crate) const SYNTHETIC_SIGNATURE_PREFIX: &str = "llmconduit-synthetic-v1:";
 
@@ -193,7 +193,7 @@ pub enum AnthropicThinking {
     Disabled,
 }
 
-// Custom Deserialize for AnthropicSystemContent (string or array)
+// Custom Deserialize for AnthropicSystemContent (string or array).
 impl<'de> Deserialize<'de> for AnthropicSystemContent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -213,7 +213,7 @@ impl<'de> Deserialize<'de> for AnthropicSystemContent {
     }
 }
 
-// Custom Deserialize for AnthropicContent (string or array)
+// Custom Deserialize for AnthropicContent (string or array).
 impl<'de> Deserialize<'de> for AnthropicContent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

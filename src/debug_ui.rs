@@ -40,7 +40,7 @@ const DEBUG_APP_JS: &str = include_str!("debug_app.js");
 const RESNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Strict CSP for `/debug`. The script is served from `/debug/app.js`, so
-/// `script-src 'self'` needs NO `'unsafe-inline'`. Styles remain inline
+/// `script-src 'self'` needs no `'unsafe-inline'`. Styles remain inline
 /// (`<style>` in `debug.html`), so `style-src` keeps `'unsafe-inline'`.
 /// `connect-src` allows the WS upgrade. `img-src 'self'` covers the images
 /// served by `/debug/images/{hash}`.

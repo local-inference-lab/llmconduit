@@ -13,11 +13,9 @@ fn created_event() -> SseEvent {
     }
 }
 
-/// C3: `response.created` carrying the engine's early G3 estimate
-/// (`ResponseStub::estimated_input_tokens`), as `created_event` (`engine.rs`)
-/// produces once wired. The bare `created_event()` above deliberately omits
-/// the field, exercising the "no estimate available" fallback the vast
-/// majority of these fixtures don't care about.
+/// `response.created` carrying the engine's input-token estimate
+/// (`ResponseStub::estimated_input_tokens`). The bare `created_event()` above
+/// omits the field, exercising the "no estimate available" fallback.
 fn created_event_with_estimate(estimate: u64) -> SseEvent {
     SseEvent {
         event: "response.created".to_string(),
@@ -194,7 +192,7 @@ fn converts_simple_text_response() {
             "content_block_delta",
             "content_block_delta",
             "content_block_stop",
-            "message_delta", // terminal stop reason -- the ONLY message_delta (C1)
+            "message_delta", // terminal stop reason -- the only message_delta.
             "message_stop",
         ]
     );
@@ -217,24 +215,24 @@ fn converts_reasoning_then_text_response() {
     .flat_map(|e| converter.convert(e))
     .collect();
 
-    // Reasoning is deferred (G8): it is buffered (no progressive output-usage
-    // on the wire -- C1) until the following text forces a flush, so the
-    // `thinking` block opens contiguously with the reasoning it buffered.
-    // Exactly one terminal `message_delta` ends the stream (C1). No upstream
-    // signature was provided, so the thinking block closes with a synthetic
-    // one (C2, invariant 4) before the text block opens.
+    // Reasoning is deferred: it is buffered (no output-usage delta on the
+    // wire) until the following text forces a flush, so the `thinking` block
+    // opens contiguously with the reasoning it buffered. Exactly one terminal
+    // `message_delta` ends the stream. No upstream signature was provided, so
+    // the thinking block closes with a synthetic one before the text block
+    // opens.
     assert_eq!(
         event_types(&events),
         vec![
             "message_start",
-            "content_block_start", // thinking (flushed on text arrival)
-            "content_block_delta", // thinking delta
-            "content_block_delta", // synthetic signature delta (C2, no upstream sig)
-            "content_block_stop",  // close thinking before text
-            "content_block_start", // text
-            "content_block_delta", // text delta
-            "content_block_stop",  // close text
-            "message_delta",       // terminal stop reason -- the ONLY message_delta
+            "content_block_start", // thinking (flushed on text arrival).
+            "content_block_delta", // thinking delta.
+            "content_block_delta", // synthetic signature delta (no upstream sig).
+            "content_block_stop",  // close thinking before text.
+            "content_block_start", // text.
+            "content_block_delta", // text delta.
+            "content_block_stop",  // close text.
+            "message_delta",       // terminal stop reason -- the only message_delta.
             "message_stop",
         ]
     );
@@ -242,10 +240,10 @@ fn converts_reasoning_then_text_response() {
 
 #[test]
 fn unsigned_reasoning_gets_a_synthetic_signature() {
-    // C2: when the upstream reasoning channel carries no signature (the
-    // DeepSeek `reasoning_content` case -- no `signature_delta` events at
-    // all), the emitted thinking block must still close signed (invariant 4)
-    // with a NON-EMPTY, clearly-synthetic marker.
+    // When the upstream reasoning channel carries no signature (the DeepSeek
+    // `reasoning_content` case -- no `signature_delta` events at all), the
+    // emitted thinking block must still close signed with a non-empty,
+    // clearly-synthetic marker.
     fn run() -> Vec<AnthropicStreamEvent> {
         let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
         [
@@ -285,9 +283,9 @@ fn unsigned_reasoning_gets_a_synthetic_signature() {
         "synthetic signature must carry the recognizable marker prefix, got {signature:?}"
     );
 
-    // Determinism: the SAME canonical input run through a FRESH converter
+    // Determinism: the same canonical input run through a fresh converter
     // instance (a different, randomly-generated `message_id`) must produce
-    // the IDENTICAL synthetic signature -- no wall-clock/RNG involvement.
+    // the identical synthetic signature -- no wall-clock/RNG involvement.
     let events_again = run();
     let signature_again = events_again
         .iter()
@@ -360,7 +358,7 @@ fn converts_reasoning_signature_delta() {
 #[test]
 fn reasoning_only_incomplete_non_length_stays_thinking() {
     // A reasoning-only turn ending in `response.incomplete` with a reason
-    // OTHER than length/max-tokens (e.g. content_filter) is NOT a clean
+    // other than length/max-tokens (e.g. content_filter) is not a clean
     // stop, so it must flush as a thinking block, never be promoted to text.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
@@ -459,18 +457,18 @@ fn converts_function_call_response() {
         event_types(&events),
         vec![
             "message_start",
-            "content_block_start", // text
-            "content_block_delta", // text delta
-            "content_block_stop",  // close text
-            "content_block_start", // tool_use
-            "content_block_delta", // input_json_delta
-            "content_block_stop",  // close tool_use
-            "message_delta",       // terminal stop reason -- the ONLY message_delta
+            "content_block_start", // text.
+            "content_block_delta", // text delta.
+            "content_block_stop",  // close text.
+            "content_block_start", // tool_use.
+            "content_block_delta", // input_json_delta.
+            "content_block_stop",  // close tool_use.
+            "message_delta",       // terminal stop reason -- the only message_delta.
             "message_stop",
         ]
     );
 
-    // Verify stop_reason is tool_use
+    // Verify stop_reason is tool_use.
     let message_delta = events
         .iter()
         .find(|e| matches!(e, AnthropicStreamEvent::MessageDelta { .. }));
@@ -507,7 +505,7 @@ fn streams_function_call_argument_deltas_progressively() {
             "content_block_delta",
             "content_block_delta",
             "content_block_stop",
-            "message_delta", // terminal stop reason -- the ONLY message_delta
+            "message_delta", // terminal stop reason -- the only message_delta.
             "message_stop",
         ]
     );
@@ -556,7 +554,7 @@ fn converts_tool_use_only_response() {
     .flat_map(|e| converter.convert(e))
     .collect();
 
-    // Should have tool_use block with tool_use stop_reason
+    // Should have tool_use block with tool_use stop_reason.
     let has_tool_use = events.iter().any(|e| {
         matches!(
             e,
@@ -579,11 +577,11 @@ fn converts_failure_event() {
 
 #[test]
 fn emits_usage_from_completed_response() {
-    // C3: `response.created` carries the engine's early estimate (20) --
-    // `message_start.usage.input_tokens` must reflect it instead of the old
-    // hardcoded `0`. The terminal `message_delta` must still carry the REAL
-    // upstream count (12) from `response.completed`'s usage -- the estimate
-    // is a message_start-only stand-in, never a substitute for real usage.
+    // `response.created` carries the engine's estimate (20), and
+    // `message_start.usage.input_tokens` must reflect it. The terminal
+    // `message_delta` must carry the upstream count (12) from
+    // `response.completed`'s usage: the estimate is a message_start-only
+    // stand-in, never a substitute for reported usage.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
         created_event_with_estimate(20),
@@ -616,11 +614,9 @@ fn emits_usage_from_completed_response() {
 
 #[test]
 fn message_start_defaults_to_zero_input_tokens_when_no_estimate() {
-    // Residual/default path: a `response.created` that carries no
-    // `estimated_input_tokens` (the bare `created_event()` fixture, matching
-    // an engine event that predates C3 or otherwise omits it) must keep the
-    // pre-C3 behavior -- `message_start.usage.input_tokens` stays `Some(0)`,
-    // never `None` or a panic.
+    // A `response.created` that carries no `estimated_input_tokens` (the
+    // bare `created_event()` fixture) yields
+    // `message_start.usage.input_tokens == Some(0)`, never `None` or a panic.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events = converter.convert(&created_event());
 
@@ -636,11 +632,11 @@ fn message_start_defaults_to_zero_input_tokens_when_no_estimate() {
 
 #[test]
 fn terminal_delta_carries_reasoning_output_tokens() {
-    // C1: `record_output_delta` is bookkeeping-only now -- buffered reasoning
-    // must not emit any `message_delta` while the model is "thinking". The
-    // byte-count bookkeeping it still accumulates (`last_output_tokens`) must
-    // surface exactly once, on the terminal delta, so `output_tokens` is
-    // non-zero even though nothing was pushed to the wire mid-stream.
+    // `record_output_delta` is bookkeeping only: buffered reasoning must not
+    // emit any `message_delta` while the model is "thinking". The byte-count
+    // bookkeeping it accumulates (`last_output_tokens`) must surface exactly
+    // once, on the terminal delta, so `output_tokens` is non-zero even though
+    // nothing was pushed to the wire mid-stream.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let reasoning_events: Vec<AnthropicStreamEvent> = [
         created_event(),
@@ -724,9 +720,8 @@ fn suppressed_reasoning_contributes_to_fallback_output_tokens() {
 fn completed_without_upstream_usage_uses_bookkeeping_output_tokens() {
     // When upstream never reports usage (no `response.usage` on the terminal
     // event), the terminal `output_tokens` must still be non-zero -- sourced
-    // from the kept `last_output_tokens` byte-count bookkeeping (C1). There is
-    // no separate "progress" wire event anymore: this must be the ONE and
-    // ONLY message_delta in the stream.
+    // from the `last_output_tokens` byte-count bookkeeping. It must be the
+    // one and only message_delta in the stream.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
         created_event(),
@@ -798,23 +793,20 @@ fn collector_returns_final_usage() {
 
 #[test]
 fn collector_output_tokens_nonzero_without_upstream_usage() {
-    // Collector-level proof of the kept bookkeeping path (collector.rs:150-156,
-    // C1's doc comment): when the terminal upstream event carries NO `usage` at
-    // all (`completed_event()`, not `completed_event_with_usage`), the
-    // non-stream collector's final `output_tokens` must still be non-zero --
-    // sourced from the converter's `last_output_tokens` byte-count estimate,
-    // which rides the terminal `message_delta.usage.output_tokens` the
-    // collector reads at `AnthropicStreamEvent::MessageDelta` (collector.rs:154).
-    // A regression here (e.g. losing the bookkeeping, or the collector
-    // ignoring the terminal delta's usage) would silently zero out reported
-    // output_tokens for every upstream that doesn't report usage.
+    // When the terminal upstream event carries no `usage` at all
+    // (`completed_event()`, not `completed_event_with_usage`), the non-stream
+    // collector's final `output_tokens` must still be non-zero -- sourced from
+    // the converter's `last_output_tokens` byte-count estimate, which rides
+    // the terminal `message_delta.usage.output_tokens` the collector reads.
+    // Otherwise reported output_tokens would be zero for every upstream that
+    // does not report usage.
     let mut collector = AnthropicStreamCollector::new("claude-3".to_string());
     for event in [
         created_event(),
         item_added_event("message", "assistant"),
         text_delta_event("Hello world"),
         item_done_event("message", json!({})),
-        completed_event(), // no `response.usage` field
+        completed_event(), // no `response.usage` field.
     ] {
         collector.process(&event);
     }
@@ -886,7 +878,7 @@ fn skips_web_search_call_events() {
         item_added_event("message", "assistant"),
         text_delta_event("Searching..."),
         item_done_event("message", json!({})),
-        // web_search_call events should be skipped
+        // web_search_call events should be skipped.
         SseEvent {
             event: "response.output_item.added".to_string(),
             data: json!({
@@ -902,7 +894,7 @@ fn skips_web_search_call_events() {
             }),
         },
         // After internal web search, more text comes in a new turn
-        // (simulated by another item_added + delta)
+        // (simulated by another item_added + delta).
         item_added_event("message", "assistant"),
         text_delta_event("Here are the results."),
         item_done_event("message", json!({})),
@@ -912,7 +904,7 @@ fn skips_web_search_call_events() {
     .flat_map(|e| converter.convert(e))
     .collect();
 
-    // No tool_use events should appear for web_search_call
+    // No tool_use events should appear for web_search_call.
     let has_web_search_tool_use = events.iter().any(|e| {
         matches!(
             e,
@@ -1024,10 +1016,10 @@ fn client_tool_named_web_search_is_emitted_when_its_item_completes() {
 
 #[test]
 fn finalize_terminates_stream_when_upstream_ends_without_completed() {
-    // Regression: a web-search round-trip that stalls/aborts ends the
-    // upstream event stream without `response.completed`. Without an
-    // explicit finalize the client only ever sees `message_start` and
-    // hangs forever behind the SSE keep-alive.
+    // A web-search round-trip that stalls/aborts ends the upstream event
+    // stream without `response.completed`. Without an explicit finalize the
+    // client only ever sees `message_start` and hangs behind the SSE
+    // keep-alive.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let mut events: Vec<AnthropicStreamEvent> = [
         created_event(),
@@ -1095,11 +1087,10 @@ fn web_search_results_event(tool_use_id: &str, query: &str, results: Value) -> S
 
 #[test]
 fn web_search_results_emit_server_tool_use_then_result_block() {
-    // Regression: resp2chat ran Brave server-side but swallowed the call,
-    // so Claude Code reported "Did 0 searches" and listed no sources. The
-    // converter must surface the Anthropic server-side web-search blocks
-    // (`server_tool_use` + `web_search_tool_result`) so the client counts
-    // the search and renders source chips.
+    // The gateway runs Brave server-side and hides the model's own call, so
+    // the converter must surface the Anthropic server-side web-search blocks
+    // (`server_tool_use` + `web_search_tool_result`); otherwise Claude Code
+    // reports "Did 0 searches" and lists no sources.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let results = json!([
         {"type": "web_search_result", "url": "https://example.com/a", "title": "Site A"},
@@ -1165,14 +1156,11 @@ fn web_search_results_emit_server_tool_use_then_result_block() {
 
 #[test]
 fn web_search_stream_is_fully_conformant() {
-    // WebSearch surface, real converter run: server_tool_use +
-    // web_search_tool_result blocks are emitted directly (mod.rs:534) and never
-    // call `record_output_delta`, so this surface proves invariants 2/3/5
-    // hold even though NOTHING drives the progressive-usage bookkeeping the
-    // ClientToolUse/ReasoningText surfaces exercise -- C1 removed the
-    // progressive push globally, so the terminal message_delta is still the
-    // ONLY one in the stream. Neither block type is `thinking`, so invariant 4
-    // (signature requirement) never applies to them.
+    // WebSearch surface, converter run: `handle_web_search_results` emits the
+    // server_tool_use + web_search_tool_result blocks directly, without
+    // `record_output_delta`, and the terminal message_delta is the only one
+    // in the stream (invariants 2/3/5). Neither block type is `thinking`, so
+    // invariant 4 (signature requirement) does not apply to them.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let results = json!([
         {"type": "web_search_result", "url": "https://example.com/a", "title": "Site A"}
@@ -1195,10 +1183,10 @@ fn web_search_stream_is_fully_conformant() {
 
 #[test]
 fn post_web_search_reasoning_and_answer_are_preserved() {
-    // Regression: a web-search turn is reasoning -> web_search_results ->
-    // CONTINUATION reasoning -> text answer. The web_search_results block is
-    // additive and must NOT trip the late-reasoning drop gate, otherwise the
-    // legitimate post-search reasoning is silently dropped. Both the
+    // A web-search turn is reasoning -> web_search_results -> continuation
+    // reasoning -> text answer. The web_search_results block is additive and
+    // must not trip the late-reasoning drop gate, otherwise the legitimate
+    // post-search reasoning is silently dropped. Both the
     // post-search reasoning (as a thinking block) and the text answer must
     // survive.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
@@ -1210,7 +1198,7 @@ fn post_web_search_reasoning_and_answer_are_preserved() {
         item_added_event("reasoning", ""),
         reasoning_delta_event("Pre-search thought."),
         web_search_results_event("srvtoolu_1", "weather", results.clone()),
-        // Continuation reasoning AFTER the search results.
+        // Continuation reasoning after the search results.
         item_added_event("reasoning", ""),
         reasoning_delta_event("Post-search thought."),
         // The actual answer.
@@ -1261,7 +1249,7 @@ fn post_web_search_reasoning_and_answer_are_preserved() {
 #[test]
 fn web_search_count_is_reported_in_terminal_usage() {
     // Claude Code's "Did N searches" reads usage.server_tool_use
-    // .web_search_requests. resp2chat must report it so a server-side
+    // .web_search_requests. The gateway must report it so a server-side
     // search isn't shown as "Did 0 searches".
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let r = json!([{"type": "web_search_result", "url": "https://x", "title": "X"}]);
@@ -1319,12 +1307,11 @@ fn no_server_tool_use_usage_when_no_web_search() {
 
 #[test]
 fn finalize_is_noop_after_failure_event() {
-    // C4: `handle_failed` now marks the turn `completed`, so the stream ends
-    // AT `error` -- matching Anthropic's real mid-stream error shape (never
-    // followed by a synthetic `message_delta` + `message_stop`). The caller
-    // (`http.rs::stream_anthropic_response`) still unconditionally calls
-    // `finalize()` after the upstream loop ends; that call must be a no-op
-    // here, same as the already-completed-normally case below.
+    // `handle_failed` marks the turn `completed`, so the stream ends at
+    // `error` -- matching Anthropic's mid-stream error shape (never followed
+    // by a synthetic `message_delta` + `message_stop`). The HTTP streamer
+    // unconditionally calls `finalize()` after the upstream loop ends; that
+    // call must be a no-op here, same as after a normal completion.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let mut events = converter.convert(&created_event());
     events.extend(converter.convert(&failed_event("web search round limit exceeded")));
@@ -1340,24 +1327,22 @@ fn finalize_is_noop_after_failure_event() {
         "finalize() must be a no-op after a failure event"
     );
 
-    // Full harness proof: this is exactly the `Surface::Error` contract
-    // (conformance.rs invariant 6) -- reconciles the harness with the real
-    // converter/http-layer behavior instead of leaving it self-tested only.
+    // The converter's output satisfies the `Surface::Error` contract
+    // (conformance invariant 6).
     conformance::assert_stream_conformant(&events, conformance::Surface::Error);
 }
 
-// -- C1 conformance proof: a REAL converter run, checked against the harness
-// from Task 0B1 (`super::conformance`), not a hand-built event vector. --
+// -- Conformance of converter runs (not hand-built event vectors), checked
+// with `super::conformance`. --
 
 #[test]
 fn real_converter_reasoning_text_stream_satisfies_ordering_invariants() {
-    // C1 + C2 win, proven via the harness: a real reasoning+text converter run
-    // satisfies ALL invariants 1-5 (exactly one terminal message_delta with a
-    // stop_reason, never before the first content_block_start, never inside an
-    // open block, the thinking block is signed, stream ends message_delta ->
-    // message_stop). This turn carries no upstream reasoning signature (the
-    // DeepSeek `reasoning_content` case), so invariant 4 is satisfied by C2's
-    // synthesized signature, not a forwarded real one -- see
+    // A reasoning+text converter run satisfies invariants 1-5 (exactly one
+    // terminal message_delta with a stop_reason, never before the first
+    // content_block_start, never inside an open block, the thinking block is
+    // signed, stream ends message_delta -> message_stop). This turn carries
+    // no upstream reasoning signature (the DeepSeek `reasoning_content`
+    // case), so invariant 4 is satisfied by the synthesized signature -- see
     // `flush_reasoning_as_thinking` / `synthetic_signature`.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
@@ -1379,9 +1364,9 @@ fn real_converter_reasoning_text_stream_satisfies_ordering_invariants() {
 
 #[test]
 fn text_only_stream_is_fully_conformant() {
-    // C1 win, TextOnly surface: the simplest real converter run (no thinking
-    // block, no tool call) still satisfies every invariant -- zero progressive
-    // deltas, one terminal delta, correct start/stop ordering.
+    // TextOnly surface: the simplest converter run (no thinking block, no
+    // tool call) satisfies every invariant -- no non-terminal deltas, one
+    // terminal delta, correct start/stop ordering.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
         created_event(),
@@ -1400,11 +1385,9 @@ fn text_only_stream_is_fully_conformant() {
 
 #[test]
 fn client_tool_use_stream_is_fully_conformant() {
-    // C1 win, CLIENT tool_use surface (deliberately not web_search, which
-    // never calls `record_output_delta` -- see `conformance::Surface::ClientToolUse`
-    // doc comment). No thinking block is involved, so this surface is NOT
-    // blocked on C2: exactly zero progressive deltas, one terminal delta, full
-    // harness pass.
+    // Client tool_use surface (not the hosted web_search, which is
+    // `Surface::WebSearch`). No thinking block is involved: no non-terminal
+    // deltas, one terminal delta.
     let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
     let events: Vec<AnthropicStreamEvent> = [
         created_event(),

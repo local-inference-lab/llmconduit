@@ -1,22 +1,17 @@
-//! Canonical hop-by-hop header filter shared by both halves of the
-//! `/v1/completions` raw proxy (U6).
+//! Hop-by-hop header filter shared by both directions of a forwarded request.
 //!
-//! The raw proxy strips hop-by-hop headers in two independent directions: the
-//! outbound request (`upstream::should_proxy_request_header`) and the inbound
-//! response (`http::should_proxy_response_header`). Both directions must filter
-//! the *same* RFC 7230 §6.1 connection-header set; keeping two private copies of
-//! the list let them silently drift so request vs. response stripping could
-//! diverge. Hoisting one canonical `is_hop_by_hop_header`/`header_name_eq` pair
-//! here makes that drift impossible by construction while the wire behavior
-//! stays byte-identical. Each direction keeps its own extra filters
-//! (request also drops `authorization`/`host`/`content-length`; response drops
-//! `content-length`) at its own call site.
+//! A request forwarded to an upstream drops hop-by-hop headers twice: from the
+//! client's request (`upstream::should_proxy_request_header`) and from the
+//! upstream's response (`http::should_proxy_response_header`). Both directions
+//! use the one RFC 7230 §6.1 set defined here, so they cannot diverge. Each
+//! direction adds its own filters at its call site: the request also drops
+//! credential headers, `host` and `content-length`; the response drops
+//! `content-length`.
 
 use http::HeaderName;
 
-/// `true` when `name` is one of the RFC 7230 §6.1 hop-by-hop headers that a
-/// proxy MUST NOT forward. The list contents and order are FINAL for this task
-/// and shared verbatim by both proxy directions.
+/// `true` when `name` is one of the RFC 7230 §6.1 hop-by-hop headers, which a
+/// proxy must not forward.
 pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     [
         "connection",
@@ -68,7 +63,7 @@ mod tests {
     fn canonical_is_ascii_case_insensitive() {
         let name = HeaderName::from_static("transfer-encoding");
         assert!(is_hop_by_hop_header(&name));
-        // mixed/upper-case spellings of the same header still match
+        // Mixed and upper-case spellings of the same header match.
         assert!(header_name_eq(&name, "Transfer-Encoding"));
         assert!(header_name_eq(&name, "TRANSFER-ENCODING"));
     }

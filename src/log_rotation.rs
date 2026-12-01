@@ -41,8 +41,7 @@ pub fn cleanup_dump_files(dir: &Path, max_age: Duration, now: SystemTime) -> usi
 /// the removal-error-tolerance path deterministically (force `Err` for one
 /// eligible file and confirm cleanup still removes the rest, counting only the
 /// successes) without racing the filesystem. Production always passes
-/// [`fs::remove_file`]; this is the same `now`-injection seam the rest of the
-/// module already relies on, extended to the removal call.
+/// [`fs::remove_file`].
 pub fn cleanup_dump_files_with_remover(
     dir: &Path,
     max_age: Duration,
@@ -161,8 +160,8 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
-    // Smoke test of the core path; exhaustive behavior coverage lives in
-    // tests/port_logging.rs (the 8 ported claude-relay behaviors).
+    // Smoke test of the core path. The integration tests cover the skip rules
+    // and the error tolerance.
     #[test]
     fn deletes_eligible_file_older_than_cutoff() {
         let dir = std::env::temp_dir().join(format!(

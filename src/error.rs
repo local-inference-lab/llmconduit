@@ -72,8 +72,8 @@ pub struct AppError {
     pub status: StatusCode,
     pub message: String,
     pub client_message: String,
-    /// Optional STRUCTURED error code carried on the canonical Responses
-    /// `response.failed` event (its `error.code`). `None` keeps the historical
+    /// Optional structured error code carried on the canonical Responses
+    /// `response.failed` event (its `error.code`). `None` renders as the
     /// `"gateway_error"` default; a constructor like
     /// [`AppError::unknown_tool_repair_exhausted`] sets a specific machine code
     /// (e.g. `"invalid_tool_call"`) so a terminal failure is a structured event,
@@ -132,10 +132,10 @@ impl AppError {
         }
     }
 
-    /// E1: the upstream model returned a tool call whose name was NOT in the
+    /// The upstream model returned a tool call whose name was not in the
     /// offered tool set and could not self-correct within the bounded in-gateway
-    /// repair ceiling. Surfaces as a STRUCTURED terminal `response.failed`
-    /// (code `invalid_tool_call`) — NOT a raw mid-stream `?` abort — so all three
+    /// repair ceiling. Surfaces as a structured terminal `response.failed`
+    /// (code `invalid_tool_call`) — not a raw mid-stream `?` abort — so all three
     /// inbound converters render a clean terminal frame. The client message is
     /// deliberately generic (it does not echo the hallucinated tool name; the
     /// operator gets that via the `tracing::warn!` + monitor phase).
@@ -296,9 +296,10 @@ mod tests {
 
     #[test]
     fn unknown_tool_repair_exhausted_carries_structured_code() {
-        // E1: the bounded-repair terminal is a 502 upstream error tagged with a
+        // The bounded-repair terminal is a 502 upstream error tagged with a
         // structured `invalid_tool_call` code (rendered on the canonical
-        // `response.failed`), and its client message must NOT echo any tool name.
+        // `response.failed`). It does not come from an upstream attempt, so it
+        // carries no failure kind.
         let error = AppError::unknown_tool_repair_exhausted();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
         assert_eq!(error.code.as_deref(), Some("invalid_tool_call"));

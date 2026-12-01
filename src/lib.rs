@@ -118,14 +118,14 @@ pub(crate) fn build_app_generation(
     } else {
         MonitorHub::disabled()
     };
-    // Routing mode is engaged by explicit `upstreams` OR ad-hoc `model_routes`
-    // (G7); routes alone are enough to switch the gateway into the routing
+    // Routing mode is engaged by explicit `upstreams` or ad-hoc `model_routes`;
+    // routes alone are enough to switch the gateway into the routing
     // client so route-name/glob matching applies. Without `upstreams` the
     // top-level upstream is the routing client's one catalog provider.
     let routing_mode = !config.upstreams.is_empty() || !config.model_routes.is_empty();
     // Per-backend-model finalization policies (effort map, `template_family`
     // override, `upstream_chat_kwargs`), shared (cheap clone) across all leaf
-    // clients so each resolves against the FINAL provider model (T1). Built once
+    // clients so each resolves against the final provider model. Built once
     // from config; the leaf (`finalize_request_for_backend`) looks up the policy
     // for the model it actually POSTs to. Copy the scalar config knobs out so
     // the builder closure doesn't borrow `config` (moved into the Gateway below).
@@ -231,7 +231,7 @@ pub(crate) fn build_app_generation(
                     .collect(),
             ));
         }
-        // Build a synthetic provider + spec per ad-hoc route (G7). Each route is
+        // Build a synthetic provider + spec per ad-hoc route. Each route is
         // a single-upstream client keyed by request-model name/glob; the glob
         // matcher was compiled at config time. A route's upstream is sent the
         // route's own key and never the top-level `upstream_api_key`.

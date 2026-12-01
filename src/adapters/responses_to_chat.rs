@@ -332,8 +332,8 @@ pub fn lower_request_with_roles(
     if roles.is_some() {
         apply_role_rules(&mut messages, roles)?;
     } else {
-        // Preserve the fork's historical compatibility behavior unless a
-        // profile explicitly opts into the more general role-policy system.
+        // Without a profile role policy, the leading system messages are
+        // merged into one.
         hoist_system_messages(&mut messages);
     }
     let response_format = request
@@ -375,8 +375,8 @@ pub(crate) fn apply_role_rules(
     roles: Option<&RolesConfig>,
 ) -> AppResult<()> {
     // Two decoupled concerns: (1) per-message role rewrite + tag wrap, which is
-    // NOT idempotent (`wrap_role_tag` double-wraps) and so runs exactly once per
-    // message; (2) adjacency merge, which IS idempotent and may re-run before
+    // not idempotent (`wrap_role_tag` double-wraps) and so runs exactly once per
+    // message; (2) adjacency merge, which is idempotent and may re-run before
     // any upstream send. Keeping them separate lets the engine re-normalize
     // adjacency after injecting repair-round messages without re-wrapping tags.
     assign_roles(messages, roles)?;
@@ -434,7 +434,7 @@ fn assign_roles(messages: &mut Vec<ChatMessage>, roles: Option<&RolesConfig>) ->
     Ok(())
 }
 
-/// Collapse adjacent same-role runs for the configured roles. IDEMPOTENT (a
+/// Collapse adjacent same-role runs for the configured roles. Idempotent (a
 /// collapsed run is a lone message that re-collapses to itself; `\n\n` joins do
 /// not accumulate), so it is safe to re-run before every upstream send. Only
 /// content-only roles may be merged (enforced by `RolesConfig::validate`) since
@@ -451,9 +451,9 @@ pub(crate) fn merge_adjacent_if_configured(
     }
 }
 
-/// Shape ONE message being appended at the TAIL of an already-lowered chat
+/// Shape one message being appended at the tail of an already-lowered chat
 /// history. It is always "inline" (never index `0`/leading), so an engine-side
-/// repair injection honors the SAME profile role mapping + tag wrap as the main
+/// repair injection honors the same profile role mapping + tag wrap as the main
 /// lowering pass would have applied to an interleaved message of that role
 /// (e.g. an inline `system` note is rewritten to `developer`). Returns
 /// `Ok(None)` when the profile drops the role. Adjacency cleanup is left to a
@@ -581,8 +581,8 @@ fn normalize_chat_role(role: &str) -> String {
 }
 
 fn normalize_reasoning_effort(effort: Option<&str>) -> AppResult<Option<String>> {
-    // Carry the RAW canonical level through (trimmed + lowercased) so the upstream
-    // leaf — the single point that knows the FINAL provider model — can apply a
+    // Carry the raw canonical level through (trimmed + lowercased) so the upstream
+    // leaf — the single point that knows the final provider model — can apply a
     // per-model `reasoning_effort_map` (which needs `xhigh`/`max` kept distinct)
     // or clamp it to a backend's vocabulary. The clamp lives at the leaf
     // (`upstream::clamp_reasoning_effort`), not here.
@@ -637,7 +637,7 @@ fn validate_request(request: &ResponsesRequest) -> AppResult<()> {
     }
     // ImageGeneration tools are silently stripped (not sent to upstream).
     // Client-side MCP servers handle image generation via function tools.
-    // Validate tool_choice
+    // Validate tool_choice.
     match &request.tool_choice {
         Value::String(s) => match s.as_str() {
             "auto" | "none" => {}
@@ -1296,7 +1296,7 @@ mod tests {
 
     #[test]
     fn lowers_reasoning_effort_raw_for_the_leaf() {
-        // Lowering passes the canonical level through RAW (no clamp); the leaf
+        // Lowering passes the canonical level through raw (no clamp); the leaf
         // clamps or maps it. xhigh/max stay distinct here.
         for raw in ["none", "low", "medium", "high", "xhigh", "max"] {
             let mut req = base_test_request();
@@ -1505,8 +1505,7 @@ mod tests {
 
     #[test]
     fn duplicate_tool_name_rejected_case_insensitive() {
-        // The surviving (registry) check folds case: `echo` vs `ECHO` collide,
-        // which the removed case-sensitive `lower_tools` map never caught.
+        // The registry check folds case: `echo` and `ECHO` collide.
         let mut req = base_test_request();
         req.tools = vec![
             ToolSpec::Function {
@@ -1799,7 +1798,7 @@ mod tests {
         assert!(result.contains("text"));
     }
 
-    // --- C1 tests ---
+    // --- tool_choice validation ---
 
     #[test]
     fn test_validate_tool_choice_valid_strings() {
@@ -1859,7 +1858,7 @@ mod tests {
         assert!(validate_request(&req).is_err());
     }
 
-    // --- M1+M4 tests ---
+    // --- Tool-call message assembly ---
 
     #[test]
     fn test_append_tool_call_sequential_indices() {
@@ -1930,7 +1929,7 @@ mod tests {
         );
     }
 
-    // --- M2 test ---
+    // --- System-message hoisting ---
 
     #[test]
     fn test_hoist_preserves_mid_conversation_system_messages() {

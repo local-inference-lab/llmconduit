@@ -471,7 +471,7 @@ impl ChatCompletionStreamConverter {
                     "error": {
                         "message": response_error_message(&event.data),
                         // The OpenAI Chat error object carries a structured `code`
-                        // — surface the canonical terminal's code (e.g. E1's
+                        // — surface the canonical terminal's code (e.g.
                         // `invalid_tool_call`) rather than dropping it.
                         "code": response_error_code(&event.data),
                     }
@@ -928,8 +928,8 @@ fn response_error_message(data: &Value) -> String {
 }
 
 /// Structured machine `code` from a canonical `response.failed` event, mirroring
-/// [`response_error_message`]. The OpenAI Chat error object HAS a `code` field, so
-/// a structured terminal (e.g. E1's `invalid_tool_call` on repair exhaustion) is
+/// [`response_error_message`]. The OpenAI Chat error object has a `code` field, so
+/// a structured terminal (e.g. `invalid_tool_call` on repair exhaustion) is
 /// surfaced to Chat clients, not just the human message. Defaults to
 /// `gateway_error` (matching the engine's `failure_event` default) when absent.
 fn response_error_code(data: &Value) -> String {

@@ -1,12 +1,12 @@
 //! Crate-internal, test-only allocation probe shared across unit-test modules.
-//! There can be exactly ONE `#[global_allocator]` per crate, so this is the single
+//! There can be exactly one `#[global_allocator]` per crate, so this is the single
 //! home for the allocator-observing probe; modules that need to bound a hot path's
-//! heap use (the `sse_guard` reject-path) arm it rather than defining their own
-//! allocator.
+//! heap use (for example the `sse_guard` reject path) arm it rather than defining
+//! their own allocator.
 //!
-//! [`peak_alloc_during`] / [`peak_alloc_during_async`] report the largest SINGLE
+//! [`peak_alloc_during`] / [`peak_alloc_during_async`] report the largest single
 //! allocation `>= THRESHOLD` made on the current thread while armed. This catches
-//! a regression that materializes a whole body/chunk in ONE allocation
+//! code that materializes a whole body/chunk in one allocation
 //! (`Bytes::copy_from_slice`, `serde_json::from_slice::<Value>` over a 10 MiB
 //! body, `buf = carry ++ chunk`).
 //!
@@ -14,30 +14,30 @@
 //! leave the probe armed for later tests on the same thread.
 //!
 //! Inert by construction outside the probe: the global allocator does one
-//! thread-local `Cell` read per `alloc` and returns immediately unless THIS thread
-//! is armed, so the rest of the suite (and every release build — the whole module
-//! is `#[cfg(test)]`) pays nothing. Arming is THREAD-LOCAL, so tests running in
-//! parallel are never observed; only allocations on the arming thread between
-//! arm/disarm count.
+//! thread-local `Cell` read per `alloc` and returns immediately unless this thread
+//! is armed, so the rest of the suite pays almost nothing, and release builds
+//! exclude the whole `#[cfg(test)]` module. Arming is thread-local, so tests
+//! running in parallel are never observed; only allocations on the arming thread
+//! between arm/disarm count.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 thread_local! {
-    /// Whether THIS thread is currently inside an armed region.
+    /// Whether this thread is currently inside an armed region.
     static ARMED: Cell<bool> = const { Cell::new(false) };
     /// Only allocations `>= THRESHOLD` bytes count toward [`PEAK`] — filters out
-    /// incidental small allocations so the probe fires ONLY on a body/chunk-sized
+    /// incidental small allocations so the probe fires only on a body/chunk-sized
     /// copy.
     static THRESHOLD: Cell<usize> = const { Cell::new(usize::MAX) };
     /// High-water mark of the largest single recorded allocation, in bytes.
     static PEAK: Cell<usize> = const { Cell::new(0) };
-    /// Re-entrancy guard so any allocation made *inside* the hook (none today)
-    /// cannot recurse into recording.
+    /// Re-entrancy guard so an allocation made *inside* the hook (the hook makes
+    /// none) cannot recurse into recording.
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A passthrough `System` allocator that, only while the CURRENT thread is armed,
+/// A passthrough `System` allocator that, only while the current thread is armed,
 /// records the largest single allocation `>= threshold`.
 struct ProbeAlloc;
 
@@ -98,7 +98,7 @@ fn record_alloc(size: usize) {
 #[global_allocator]
 static GLOBAL: ProbeAlloc = ProbeAlloc;
 
-/// RAII arm guard: arms the current thread on construction and DISARMS on drop, so
+/// RAII arm guard: arms the current thread on construction and disarms on drop, so
 /// a panic inside the measured closure cannot leave the probe armed for later tests
 /// on the same thread. Resets the peak on arm.
 struct ArmGuard;
@@ -118,8 +118,8 @@ impl Drop for ArmGuard {
     }
 }
 
-/// Run `body` with the probe armed; return the largest SINGLE allocation
-/// `>= threshold` (0 if none). Allocations BEFORE the call are not counted. The
+/// Run `body` with the probe armed; return the largest single allocation
+/// `>= threshold` (0 if none). Allocations before the call are not counted. The
 /// RAII guard disarms even if `body` panics.
 pub(crate) fn peak_alloc_during<R>(threshold: usize, body: impl FnOnce() -> R) -> (R, usize) {
     let _guard = ArmGuard::arm(threshold);
@@ -129,8 +129,8 @@ pub(crate) fn peak_alloc_during<R>(threshold: usize, body: impl FnOnce() -> R) -
 }
 
 /// `async` sibling of [`peak_alloc_during`]: arm across an `.await`-driven section.
-/// Sound under the default current-thread `#[tokio::test]` runtime, where polling
-/// happens inline on the arming thread.
+/// Sound only on a current-thread runtime (the `#[tokio::test]` default), where
+/// polling happens inline on the arming thread.
 pub(crate) async fn peak_alloc_during_async<F, R>(threshold: usize, fut: F) -> (R, usize)
 where
     F: std::future::Future<Output = R>,

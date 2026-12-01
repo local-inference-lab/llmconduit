@@ -1,15 +1,15 @@
 //! Streamed tool-call delta gate.
 //!
-//! An upstream may stream `function_call_arguments` deltas for a tool call BEFORE
-//! the function name arrives (sparse chunks). A HALLUCINATED tool call — a name
-//! the model emitted that was NOT in the offered tool set this turn — must never
+//! An upstream may stream `function_call_arguments` deltas for a tool call before
+//! the function name arrives (sparse chunks). A hallucinated tool call — a name
+//! the model emitted that was not in the offered tool set this turn — must never
 //! reach the client: both its name and its streamed argument fragments stay
 //! hidden so the engine can soft-reject + repair without the client ever seeing
 //! the bad call.
 //!
 //! Because a leading argument fragment can arrive while the name is still `None`,
-//! the gate BUFFERS leading deltas per `call_id` until the engine can classify the
-//! resolved name, then either DROPS them (hidden tool) or FLUSHES them in order (a
+//! the gate buffers leading deltas per `call_id` until the engine can classify the
+//! resolved name, then either drops them (hidden tool) or flushes them in order (a
 //! client-visible tool, whose later deltas then forward straight through).
 //!
 //! Classification lives in the engine (it owns the `ToolRegistry`); the gate is a
@@ -21,20 +21,20 @@
 //!
 //! The decision is allocation-free on the hot path: a resolved, client-visible
 //! tool with nothing buffered (the common case — the name arrives with the first
-//! delta) returns [`DeltaDecision::One`] with NO map entry, and a flush MOVES the
+//! delta) returns [`DeltaDecision::One`] with no map entry, and a flush moves the
 //! already-allocated pending buffer out of the gate ([`DeltaDecision::Flush`]) so
 //! the engine iterates it in place — no fresh per-delta allocation either way.
 
 use std::collections::HashMap;
 
-/// Per-call cap on still-name-unknown buffered tool-call argument bytes (G4
-/// round-2 #4 DoS guard). 256 KiB is far above any real leading
+/// Per-call cap on still-name-unknown buffered tool-call argument bytes (a DoS
+/// guard). 256 KiB is far above any real leading
 /// arguments-before-name fragment (tool names arrive within the first chunk or
 /// two) while bounding a single hostile call.
 const MAX_PENDING_TOOL_DELTA_BYTES_PER_CALL: usize = 256 * 1024;
 
-/// Total cap across ALL still-pending buffers in one upstream turn (G4 round-2
-/// #4). Bounds the aggregate even if an upstream opens many nameless calls.
+/// Total cap across all still-pending buffers in one upstream turn. Bounds the
+/// aggregate even if an upstream opens many nameless calls.
 const MAX_PENDING_TOOL_DELTA_BYTES_TOTAL: usize = 1024 * 1024;
 
 /// Buffered leading `function_call_arguments` deltas for one `call_id` whose tool
@@ -61,7 +61,7 @@ pub(crate) struct DeltaEmission {
 }
 
 /// What the engine should emit for a single gated delta. Kept allocation-free on
-/// the hot path: `None`/`One` never touch the heap, and `Flush` MOVES the
+/// the hot path: `None`/`One` never touch the heap, and `Flush` moves the
 /// already-buffered fragments out of the gate so they are iterated in place
 /// rather than copied into a fresh `Vec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +74,7 @@ pub(crate) enum DeltaDecision {
     /// A client-visible tool's name just resolved: emit the buffered leading
     /// fragments in order under `call_id`, then the optional `trailing`
     /// triggering delta (its `(name, delta)` — it shares `call_id`, so the id is
-    /// NOT duplicated here; the engine pairs it with `call_id`). `buffered` is the
+    /// not duplicated here; the engine pairs it with `call_id`). `buffered` is the
     /// gate's own moved-out buffer (no copy). Used both for the in-stream resolve
     /// (with `trailing`) and the turn-end flush (without).
     Flush {
@@ -116,7 +116,7 @@ impl ToolDeltaGate {
     /// allocation-free [`DeltaDecision`] the engine should emit. `hidden` is the
     /// engine's classification of the (possibly still-`None`) tool name:
     /// - `None` — name not yet resolved: buffer this leading fragment.
-    /// - `Some(true)` — hidden tool (unknown/hallucinated or server-side): drop
+    /// - `Some(true)` — hidden tool (a name not in the offered tool set): drop
     ///   any buffered fragments and this delta. The client never sees it.
     /// - `Some(false)` — client-visible tool: flush any buffered fragments in
     ///   order, then forward this delta.
@@ -130,7 +130,7 @@ impl ToolDeltaGate {
         match hidden {
             // Name not yet resolved: buffer this leading fragment until the engine
             // can classify it (the name arrives in this or a later chunk) or the
-            // turn ends. Enforce a per-call AND total pending-byte cap so an
+            // turn ends. Enforce a per-call and total pending-byte cap so an
             // upstream that streams endless args-before-name cannot exhaust
             // memory; exceeding it fails the turn cleanly.
             None => {
@@ -151,7 +151,7 @@ impl ToolDeltaGate {
                 self.pending_buffer_bytes += delta_bytes;
                 Ok(DeltaDecision::None)
             }
-            // Resolved to a HIDDEN tool (unknown/hallucinated): discard any
+            // Resolved to a hidden tool (unknown/hallucinated): discard any
             // buffered leading fragments and drop this delta. Buffered bytes
             // leave the pending pool.
             Some(true) => {
@@ -161,10 +161,10 @@ impl ToolDeltaGate {
                 }
                 Ok(DeltaDecision::None)
             }
-            // Resolved to a client-VISIBLE tool: flush any buffered leading
+            // Resolved to a client-visible tool: flush any buffered leading
             // fragments in order, then this delta. With nothing buffered (the
             // common case — the name arrived with the first delta) there is no map
-            // entry, so collapse to the allocation-free `One`, MOVING `call_id`
+            // entry, so collapse to the allocation-free `One`, moving `call_id`
             // into the emission.
             Some(false) => {
                 if let Some(pending) = self.buffer.remove(call_id.as_str()) {
@@ -187,8 +187,8 @@ impl ToolDeltaGate {
         }
     }
 
-    /// Flush the still-pending buffer for a client-VISIBLE tool whose arguments
-    /// streamed entirely before its name (G4 round-2 #5).
+    /// Flush the still-pending buffer for a client-visible tool whose arguments
+    /// streamed entirely before its name.
     ///
     /// Such a tool's name arrived name-only, so no delta ever triggered the flush
     /// in [`Self::on_delta`]; its leading deltas are still buffered. The engine
@@ -197,10 +197,10 @@ impl ToolDeltaGate {
     /// deltas, in order, before the public items and the
     /// `function_call_arguments.done`. Returns [`DeltaDecision::None`] if the call
     /// has no pending buffer (already flushed/dropped, or never seen); otherwise a
-    /// [`DeltaDecision::Flush`] that MOVES the buffer out (no copy) with no
+    /// [`DeltaDecision::Flush`] that moves the buffer out (no copy) with no
     /// `trailing` delta.
     ///
-    /// The engine does NOT call this for a hidden/hallucinated call (it is never
+    /// The engine does not call this for a hidden/hallucinated call (it is never
     /// in `finalized.tool_calls`), so a buffered unknown-tool call whose name
     /// arrived name-only is simply abandoned when the gate drops at turn end —
     /// its leading deltas never reach the client.
@@ -334,7 +334,7 @@ mod tests {
             DeltaDecision::None
         );
         // Name resolves to a visible tool: a single `Flush` carries the moved
-        // buffer + the triggering delta. Emit order: buffered IN ORDER, then the
+        // buffer + the triggering delta. Emit order: buffered in order, then the
         // trigger.
         let decision = gate
             .on_delta("c1".into(), Some("lookup".into()), "}".into(), Some(false))
@@ -355,7 +355,7 @@ mod tests {
                 em("c1", Some("lookup"), "}"),
             ]
         );
-        // Now resolved: later deltas forward straight through as a bare `One`.
+        // Once resolved, later deltas forward straight through as a bare `One`.
         let out = gate
             .on_delta(
                 "c1".into(),
@@ -406,10 +406,10 @@ mod tests {
     #[test]
     fn name_only_call_buffer_is_only_released_by_an_explicit_flush() {
         // A call whose args streamed entirely before its name leaves its leading
-        // deltas buffered (no `on_delta` ever resolved them). NOTHING was emitted
+        // deltas buffered (no `on_delta` ever resolved them). Nothing was emitted
         // live for it. Whether those buffered deltas reach the client is therefore
-        // the ENGINE's choice: it calls `flush_pending_client_tool` ONLY for
-        // visible `finalized.tool_calls`, and SKIPS it for a rejected/hallucinated
+        // the engine's choice: it calls `flush_pending_client_tool` only for
+        // visible `finalized.tool_calls`, and skips it for a rejected/hallucinated
         // call (and for the whole batch when it is tainted) — so a hidden
         // name-only call's buffer is simply abandoned and never streamed.
         let mut gate = ToolDeltaGate::new();
@@ -424,7 +424,7 @@ mod tests {
             DeltaDecision::None
         );
         // No live emission happened; the buffer is only released if the engine
-        // explicitly flushes (which it does NOT for a hidden/rejected call).
+        // explicitly flushes (which it does not for a hidden/rejected call).
         let decision = gate.flush_pending_client_tool("c1");
         assert!(matches!(decision, DeltaDecision::Flush { .. }));
     }
@@ -485,10 +485,10 @@ mod tests {
 
     #[test]
     fn dropping_hidden_tool_reclaims_full_total_budget() {
-        // Genuinely sensitive to the per-call subtraction in the `Some(true)`
-        // arm: fill the total pending budget EXACTLY, then drop one call and
+        // Sensitive to the per-call subtraction in the `Some(true)` arm: fill
+        // the total pending budget exactly, then drop one call and
         // prove its bytes were reclaimed by successfully buffering that exact
-        // amount again. If reclamation were removed the final buffer would push
+        // amount again. Without the reclamation the final buffer would push
         // the aggregate to TOTAL + PER_CALL and overflow instead.
         let mut gate = ToolDeltaGate::new();
         let chunk = "y".repeat(MAX_PENDING_TOOL_DELTA_BYTES_PER_CALL);
@@ -511,7 +511,7 @@ mod tests {
                 .unwrap(),
             DeltaDecision::None
         );
-        // Exactly the reclaimed capacity is now free: a fresh call buffering a
+        // Exactly the reclaimed capacity is free: a fresh call buffering a
         // full PER_CALL chunk must succeed (would overflow without reclaim).
         assert_eq!(
             gate.on_delta("reclaimed".into(), None, chunk.clone(), None)
@@ -540,7 +540,7 @@ mod tests {
                 DeltaDecision::None
             );
         }
-        // Flush c0 (a name-only visible tool): emits its buffer AND frees it.
+        // Flush c0 (a name-only visible tool): emits its buffer and frees it.
         let decision = gate.flush_pending_client_tool("c0");
         assert_eq!(
             decision,
@@ -562,8 +562,8 @@ mod tests {
     #[test]
     fn per_call_cap_accumulates_across_many_small_deltas() {
         // Exercises the running-`bytes` accumulation path (vs. the single-huge
-        // delta in `per_call_pending_byte_cap_overflows`): MANY 1-byte nameless
-        // deltas fill EXACTLY to the per-call cap, all returning `None`, and the
+        // delta in `per_call_pending_byte_cap_overflows`): many 1-byte nameless
+        // deltas fill exactly to the per-call cap, all returning `None`, and the
         // very next 1-byte delta overflows at the identical boundary.
         let mut gate = ToolDeltaGate::new();
         for _ in 0..MAX_PENDING_TOOL_DELTA_BYTES_PER_CALL {

@@ -1,8 +1,8 @@
-//! Upstream SSE per-frame DoS guard (G6).
+//! Upstream SSE per-frame DoS guard.
 //!
-//! The `eventsource-stream` parser used to read the upstream SSE response
+//! The `eventsource-stream` parser that reads the upstream SSE response
 //! buffers every byte it receives until it sees an event boundary (a blank
-//! line) and does NOT cap that buffer, so a hostile/buggy upstream streaming an
+//! line) and does not cap that buffer, so a hostile/buggy upstream streaming an
 //! oversized or never-terminated frame would grow memory without bound. This
 //! module is the focused, pure byte-accounting guard that bounds the bytes
 //! accumulated between SSE event boundaries before they reach the parser, plus
@@ -32,8 +32,8 @@ pub(crate) fn default_max_sse_frame_bytes() -> usize {
     DEFAULT_MAX_SSE_FRAME_BYTES
 }
 
-/// Pure, synchronous per-frame byte-accounting guard for the upstream SSE read
-/// (G6). Feed it each incoming byte chunk in order; it tracks the number of
+/// Pure, synchronous per-frame byte-accounting guard for the upstream SSE read.
+/// Feed it each incoming byte chunk in order; it tracks the number of
 /// bytes accumulated **since the last SSE event boundary** and returns an
 /// `AppError` the moment that running count exceeds the cap — i.e. as soon as an
 /// oversized or never-terminated (no blank-line) frame would force the
@@ -45,32 +45,33 @@ pub(crate) fn default_max_sse_frame_bytes() -> usize {
 #[derive(Debug)]
 pub(crate) struct SseFrameGuard {
     max_frame_bytes: usize,
-    /// INVARIANT: `since_boundary` = bytes of the current in-progress frame that
-    /// are CONFIRMED not part of a pending boundary (every such byte counted
+    /// Invariant: `since_boundary` = bytes of the current in-progress frame that
+    /// are confirmed not part of a pending boundary (every such byte counted
     /// exactly once). `carry` = the trailing <=3 bytes of the stream so far that
-    /// form a (possibly empty) PREFIX of an SSE boundary and are therefore NOT
+    /// form a (possibly empty) prefix of an SSE boundary and are therefore not
     /// yet charged: on the next chunk they either complete a boundary (→ reset,
     /// never charged) or are disambiguated as ordinary frame bytes (→ charged
     /// then). Holding the ambiguous tail uncharged is what makes the verdict
-    /// chunking-INDEPENDENT.
+    /// chunking-independent.
     since_boundary: usize,
-    /// Deferred boundary-prefix tail (`\n`, `\r`, `\r\n`, or `\r\n\r`). Fixed tiny
-    /// window — never grows beyond 3 bytes; uncharged until disambiguated.
+    /// Deferred boundary-prefix tail (a proper prefix of a blank-line boundary,
+    /// such as `\n`, `\r`, `\r\n`, or `\r\n\r`). Fixed tiny window — never grows
+    /// beyond 3 bytes; uncharged until disambiguated.
     carry: Vec<u8>,
-    /// Set when the stream is currently INSIDE a maximal run of consecutive EOLs
+    /// Set when the stream is currently inside a maximal run of consecutive EOLs
     /// that began at a completed frame boundary. After a blank line (boundary =
-    /// two EOLs) any ADDITIONAL consecutive EOLs are extra empty lines that
+    /// two EOLs) any additional consecutive EOLs are extra empty lines that
     /// `eventsource-stream` dispatches as empty events / skips, so they belong to
-    /// NO data frame and must be charged to neither. When this is true, a leading
+    /// no data frame and must be charged to neither. When this is true, a leading
     /// EOL on the next chunk continues that empty-line run (consumed, uncharged)
     /// rather than being charged into the next frame; the `carry` then holds the
     /// run's trailing partial EOL (a lone `\r` whose CR/CRLF nature is still
     /// ambiguous) instead of a boundary-prefix. Cleared the moment a non-EOL byte
     /// (real frame content) ends the run.
     in_eol_run: bool,
-    /// High-water mark of the bytes this guard has ever OWNED in its deferred carry
-    /// across all `accept`/`finish` calls. After T5 the scan borrows each chunk and
-    /// the only buffer the guard owns is the carry (`<=3` bytes), so this stays
+    /// High-water mark of the bytes this guard has ever owned in its deferred carry
+    /// across all `accept`/`finish` calls. The scan borrows each chunk and the
+    /// only buffer the guard owns is the carry (`<=3` bytes), so this stays
     /// tiny no matter how large a single oversized chunk is — the test seam that
     /// proves the guard never materializes an O(chunk) buffer.
     #[cfg(test)]
@@ -81,10 +82,10 @@ impl SseFrameGuard {
     /// Build a guard with the given per-frame ceiling (floored at 1 KiB so a
     /// misconfigured tiny cap cannot reject every normal frame).
     ///
-    /// `in_eol_run` starts TRUE: the stream begins AS IF immediately after a frame
-    /// boundary, so any LEADING EOLs (an empty/blank-line SSE event, or stray
-    /// separators before the first `data:`) are an empty-line run charged to NO
-    /// frame — exactly like extra blank lines BETWEEN frames. (Starting it false
+    /// `in_eol_run` starts true: the stream begins as if immediately after a frame
+    /// boundary, so any leading EOLs (an empty/blank-line SSE event, or stray
+    /// separators before the first `data:`) are an empty-line run charged to no
+    /// frame — exactly like extra blank lines between frames. (Starting it false
     /// would charge a leading EOL into the first real frame, falsely rejecting a
     /// frame otherwise exactly at cap.) A stream that opens directly on real
     /// content ends the (zero-length) leading run at byte 0, so this is a no-op for
@@ -100,30 +101,29 @@ impl SseFrameGuard {
         }
     }
 
-    /// The effective (floored) per-frame cap this guard enforces. Test-only today
-    /// (the production path threads the cap in via `new`); the `#[cfg(test)]` gate
-    /// drops once production code reads the floor directly.
+    /// The effective (floored) per-frame cap this guard enforces. Test-only:
+    /// production code passes the cap to `new` and never reads it back.
     #[cfg(test)]
     pub(crate) fn max_frame_bytes(&self) -> usize {
         self.max_frame_bytes
     }
 
     /// High-water mark of bytes this guard has ever owned in its deferred carry.
-    /// Test seam for the T5 guarantee that an oversized chunk is rejected without
+    /// Test seam for the guarantee that an oversized chunk is rejected without
     /// the guard materializing an O(chunk) buffer (the carry stays `<=3` bytes).
     #[cfg(test)]
     pub(crate) fn peak_owned_carry_bytes(&self) -> usize {
         self.peak_owned_carry_bytes
     }
 
-    /// Account for one incoming chunk. Returns `Err` the moment ANY single SSE
+    /// Account for one incoming chunk. Returns `Err` the moment any single SSE
     /// frame — the bytes between two boundaries, terminated or not — would exceed
     /// the cap (the caller must stop and surface the error — never silently
     /// truncate). Each boundary resets the running count, so a well-formed (even
     /// large-but-bounded-per-event) stream always passes.
     ///
     /// The scan searches `carry + chunk` (so a boundary straddling the chunk edge
-    /// is detected). `carry` is the previously-DEFERRED boundary-prefix tail
+    /// is detected). `carry` is the boundary-prefix tail deferred by the prior call
     /// (uncharged), so the scan both charges it (when it turns out to be ordinary
     /// frame bytes) and re-derives a fresh deferred tail — all in one pass. This
     /// keeps the verdict independent of how the stream is split into chunks.
@@ -132,7 +132,7 @@ impl SseFrameGuard {
         self.scan(chunk, false)
     }
 
-    /// Finalize accounting when the upstream byte stream ENDS. Any bytes still held
+    /// Finalize accounting when the upstream byte stream ends. Any bytes still held
     /// in the deferred boundary-prefix carry could not be completed into a frame
     /// boundary (no more bytes will arrive), so a dangling single EOL is charged as
     /// part of the still-open, unterminated frame and a final cap check is emitted:
@@ -157,9 +157,9 @@ impl SseFrameGuard {
             self.max_frame_bytes,
             at_eof,
         );
-        // Snapshot the owned-buffer high-water mark BEFORE branching on the result,
+        // Snapshot the owned-buffer high-water mark before branching on the result,
         // so the seam observes every owned `Vec` the scanner materialized (via the
-        // `JoinedBuf::collect_from` choke-point) on the cap-EXCEEDED path too — not
+        // `JoinedBuf::collect_from` choke-point) on the cap-exceeded path too — not
         // only after a successful scan. The scan borrows the chunk, so the only
         // buffer it ever owns is the deferred <=3-byte carry; a test asserts this
         // stays tiny regardless of how large a chunk we just scanned.
@@ -175,7 +175,7 @@ impl SseFrameGuard {
         } = result.map_err(|observed| {
             AppError::upstream(format!(
                 "upstream SSE frame exceeded {} bytes before an event boundary \
-                         (saw {observed}); rejecting to bound memory (G6)",
+                         (saw {observed}); rejecting to bound memory",
                 self.max_frame_bytes
             ))
         })?;
@@ -188,7 +188,7 @@ impl SseFrameGuard {
 
 /// Wrap an upstream byte stream so the bytes accumulated **between SSE event
 /// boundaries** never exceed `max_frame_bytes` before being handed to the
-/// `eventsource-stream` parser (G6 DoS guard).
+/// `eventsource-stream` parser.
 ///
 /// SSE events are separated by a blank line (`\n\n`, `\r\n\r\n`, or `\r\r`). The
 /// `eventsource-stream` parser buffers everything it receives until it sees such
@@ -205,7 +205,7 @@ impl SseFrameGuard {
 /// Normal-sized streaming is untouched: each well-formed event resets the
 /// counter at its boundary.
 ///
-/// On stream END the adapter FINALIZES the guard ([`SseFrameGuard::finish`]):
+/// On stream end the adapter finalizes the guard ([`SseFrameGuard::finish`]):
 /// any pending boundary-prefix carry is charged and a final cap check is emitted,
 /// so an unterminated over-cap frame is rejected even if EOF arrives before a
 /// trailing separator byte could be disambiguated. This is why a plain `.map` is
@@ -215,11 +215,9 @@ impl SseFrameGuard {
 ///
 /// Cancellation is preserved: this is a lazy stream adapter that only advances
 /// when polled. The caller's `tx.closed()`/timeout selects still cancel the
-/// whole chain by dropping it; nothing here blocks or spawns. The raw `*.delta`
-/// path and AppError-not-truncation contract are unchanged: every rejection still
-/// travels the transport-error channel as an `std::io::Error` whose message is the
-/// `AppError`'s, which `stream_success_response` re-wraps — output is never
-/// silently truncated.
+/// whole chain by dropping it; nothing here blocks or spawns. Output is never
+/// silently truncated: every rejection surfaces as an error item, never as a
+/// clean end of stream.
 pub(crate) fn bounded_sse_byte_stream<S>(
     stream: S,
     max_frame_bytes: usize,
@@ -233,8 +231,8 @@ where
         while let Some(result) = stream.next().await {
             let bytes = match result {
                 // `reqwest::Response::bytes_stream()` already yields `Bytes`, so we
-                // take ownership directly — no `copy_from_slice` (T5). The guard
-                // scans the BORROWED bytes below; the SAME ref-counted `Bytes` is
+                // take ownership directly, without `copy_from_slice`. The guard
+                // scans the borrowed bytes below; the same ref-counted `Bytes` is
                 // then handed downstream, so no chunk-sized buffer is ever copied.
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -244,9 +242,9 @@ where
                     return;
                 }
             };
-            // Reject BEFORE forwarding so the parser never sees the over-cap bytes.
-            // The cap is enforced against the borrowed slice, before the chunk is
-            // forwarded — an oversized frame is rejected without copying it.
+            // Reject before forwarding so the parser never sees the over-cap bytes.
+            // The cap is enforced against the borrowed slice, so an oversized
+            // frame is rejected without copying it.
             if let Err(err) = guard.accept(&bytes) {
                 yield Err(std::io::Error::other(err.to_string()));
                 return;
@@ -266,7 +264,7 @@ where
 /// `eventsource-stream`'s `end-of-line = ( cr lf / cr / lf )` (CRLF matched
 /// greedily, longest-first). Returns:
 ///   * `EolToken::Complete(len)` — a fully-determined EOL of `len` bytes;
-///   * `EolToken::IncompleteCr` — `buf[i]` is a CR that is the LAST byte of `buf`
+///   * `EolToken::IncompleteCr` — `buf[i]` is a CR that is the last byte of `buf`
 ///     and `at_eof` is false, so we cannot yet tell `\r` (CR) from `\r\n` (CRLF);
 ///   * `EolToken::None` — `buf[i]` is not an EOL byte.
 ///
@@ -282,8 +280,8 @@ enum EolToken {
 /// A read-only, index-addressable byte sequence the SSE scanner walks one byte at
 /// a time. The point of the abstraction is that the production scan never needs
 /// the bytes contiguous: it can read across the seam of the tiny deferred carry
-/// and the BORROWED upstream chunk without copying the chunk into a guard-owned
-/// buffer (T5). A plain `&[u8]` is the trivial impl, so the white-box tests pass
+/// and the borrowed upstream chunk without copying the chunk into a guard-owned
+/// buffer. A plain `&[u8]` is the trivial impl, so the white-box tests pass
 /// byte literals unchanged; [`JoinedBuf`] is the carry-plus-chunk view used in
 /// production.
 trait ByteSource {
@@ -341,7 +339,7 @@ impl<const N: usize> ByteSource for [u8; N] {
 
 /// A non-owning view over the logical concatenation `head ++ tail`, where `head`
 /// is the tiny (<=3-byte) deferred boundary-prefix carry and `tail` is the
-/// BORROWED upstream chunk. Indexing maps into `head` then `tail`; nothing is
+/// borrowed upstream chunk. Indexing maps into `head` then `tail`; nothing is
 /// copied. This is what lets the guard cap an oversized frame while only ever
 /// owning the carry, never an O(chunk) buffer.
 struct JoinedBuf<'a> {
@@ -382,13 +380,14 @@ impl ByteSource for JoinedBuf<'_> {
         }
     }
 
-    /// The production scanner's ONE owned-buffer exit: every `Vec` the scanner
+    /// The production scanner's one owned-buffer exit: every `Vec` the scanner
     /// materializes from the carry+chunk view goes through here (the carry it
     /// defers on each return path). Routing it through a single choke-point lets
-    /// the guard observe the owned-byte high-water mark on EVERY path — the
+    /// the guard observe the owned-byte high-water mark on every path — the
     /// would-be-reject path included — not only after a successful scan. The
-    /// default impl already copies just the requested suffix (the <=3-byte carry);
-    /// we only add the `#[cfg(test)]` bookkeeping. Zero release cost.
+    /// body matches the default impl (it copies just the requested suffix, the
+    /// <=3-byte carry) plus `#[cfg(test)]` bookkeeping, so release builds pay
+    /// nothing for the seam.
     fn collect_from(&self, from: usize) -> Vec<u8> {
         let out = {
             let n = self.len();
@@ -407,8 +406,8 @@ impl ByteSource for JoinedBuf<'_> {
 }
 
 // High-water mark of bytes the production scanner has materialized (via
-// [`JoinedBuf::collect_from`]) on the CURRENT thread since the last reset. The
-// guard snapshots it after EVERY `scan` — on the success AND error paths — so the
+// [`JoinedBuf::collect_from`]) on the current thread since the last reset. The
+// guard snapshots it after every `scan` — on the success and error paths — so the
 // owned-byte seam observes the reject path too, not just a persisted carry.
 // Thread-local so parallel tests do not contend; `#[cfg(test)]`-only.
 #[cfg(test)]
@@ -457,17 +456,17 @@ struct ScanState {
     in_eol_run: bool,
 }
 
-/// Advance past a MAXIMAL run of complete EOL tokens in `buf` starting at `from`,
+/// Advance past a maximal run of complete EOL tokens in `buf` starting at `from`,
 /// returning `(end, stop)` where `end` is the index just past the last complete
-/// EOL consumed and `stop` says WHY the run ended:
+/// EOL consumed and `stop` says why the run ended:
 ///   * [`EolRunStop::Content`] — `buf[end]` is a non-EOL byte (real frame content);
 ///   * [`EolRunStop::BufferEnd`] — the run reached the end of `buf` cleanly (the
-///     last token was a complete EOL); a leading EOL on the NEXT chunk continues it;
+///     last token was a complete EOL); a leading EOL on the next chunk continues it;
 ///   * [`EolRunStop::IncompleteCr`] — the run stopped on a trailing lone `\r` whose
 ///     CR-vs-CRLF nature is unresolved mid-stream (`!at_eof`); that `\r` is itself
 ///     another empty-line EOL and is deferred uncharged into the carry.
 ///
-/// Every byte consumed here is an empty-line EOL that belongs to NO data frame, so
+/// Every byte consumed here is an empty-line EOL that belongs to no data frame, so
 /// the caller charges none of them.
 fn eol_run_end(buf: &(impl ByteSource + ?Sized), from: usize, at_eof: bool) -> (usize, EolRunStop) {
     let mut i = from;
@@ -492,42 +491,42 @@ enum EolRunStop {
     IncompleteCr,
 }
 
-/// Single robust pass that bounds EVERY SSE frame in `carry + chunk` and returns
+/// Single robust pass that bounds every SSE frame in `carry + chunk` and returns
 /// the updated [`ScanState`] (running count, freshly-deferred tail, and whether we
 /// ended inside an empty-line EOL run).
 ///
-/// A frame boundary is a BLANK LINE = two consecutive `end-of-line`s, tokenized
+/// A frame boundary is a blank line = two consecutive `end-of-line`s, tokenized
 /// exactly like the `eventsource-stream` parser (`end-of-line = cr lf / cr / lf`,
 /// CRLF greedy). So the boundary byte-sequences are, by length: `\n\n`, `\n\r`,
 /// `\r\r` (2); `\n\r\n`, `\r\n\n`, `\r\n\r`, `\r\r\n` (3); `\r\n\r\n` (4) — every
 /// mixed combo must be recognized, not just `\n\n`/`\r\r`/`\r\n\r\n`.
 ///
-/// `carry` is the tail DEFERRED by the previous call (uncharged). We walk the
+/// `carry` is the tail deferred by the previous call (uncharged). We walk the
 /// logical concatenation `carry ++ chunk` via a non-owning [`JoinedBuf`] view (the
-/// chunk is borrowed, never copied — T5) so a boundary straddling the chunk edge
+/// chunk is borrowed, never copied) so a boundary straddling the chunk edge
 /// is detected, then walk it boundary by boundary:
 ///   * For each completed boundary, the bytes of `buf` since the current frame
-///     started are now CONFIRMED frame bytes (a boundary follows them): charge
+///     started are confirmed frame bytes (a boundary follows them): charge
 ///     them to `since_boundary` and check the cap, then reset `since_boundary` to
-///     0 for the next frame. (This naturally subsumes the old `carry` bytes — they
-///     are charged here exactly once, the first time they are confirmed.)
-///   * Immediately AFTER each boundary, consume the MAXIMAL run of additional
+///     0 for the next frame. (This naturally subsumes the incoming `carry` bytes —
+///     they are charged here exactly once, the first time they are confirmed.)
+///   * Immediately after each boundary, consume the maximal run of additional
 ///     consecutive EOLs: those are extra empty lines that the parser dispatches as
 ///     empty events / skips, so they belong to no frame and resume scanning from
 ///     the end of the run with `since_boundary` still 0. A run that straddles the
 ///     chunk edge is finished on the next chunk via `in_eol_run` (a leading EOL
 ///     there continues it, uncharged) so it is never charged.
 ///   * After the last boundary/run, the trailing segment is split: when `!at_eof`,
-///     its longest suffix that is a PROPER PREFIX of a boundary is deferred
+///     its longest suffix that is a proper prefix of a boundary is deferred
 ///     uncharged into the new carry and the remainder is charged; when `at_eof`
 ///     there is no future byte to disambiguate, so the entire trailing segment is
 ///     charged (a dangling single EOL is part of the still-open, unterminated
-///     frame) — UNLESS we are still inside an EOL run, in which case a trailing EOL
+///     frame) — unless we are still inside an EOL run, in which case a trailing EOL
 ///     is one more empty line and stays uncharged. (An unterminated *frame* must be
 ///     charged at EOF, but an inter-frame empty line must not.)
 ///
 /// Correctness properties:
-///   * A trailing byte that merely STARTS a boundary is never charged until the
+///   * A trailing byte that merely starts a boundary is never charged until the
 ///     next chunk disambiguates it, so an ambiguous tail cannot trip the cap (and
 ///     the verdict does not depend on the chunk split).
 ///   * A deferred boundary-prefix carry that never completes is charged to the
@@ -552,9 +551,9 @@ fn scan_frames_since_boundary(
         carry.len() <= 3 && boundary_prefix_suffix_len(carry.as_slice()) == carry.len(),
         "carry must be a pure boundary prefix of <=3 bytes"
     );
-    // The scan walks the logical concatenation `carry ++ chunk` WITHOUT copying the
-    // chunk: `carry` is the tiny (<=3-byte) deferred prefix, `chunk` is borrowed
-    // (T5). An oversized frame is therefore cap-rejected while the guard only ever
+    // The scan walks the logical concatenation `carry ++ chunk` without copying the
+    // chunk: `carry` is the tiny (<=3-byte) deferred prefix, `chunk` is borrowed.
+    // An oversized frame is therefore cap-rejected while the guard only ever
     // owns the carry, never an O(chunk) buffer.
     let buf = JoinedBuf {
         head: &carry,
@@ -567,7 +566,7 @@ fn scan_frames_since_boundary(
     let mut scan = 0usize;
 
     // If the previous chunk ended inside an empty-line EOL run, finish consuming it
-    // FIRST: a leading EOL here is one more empty line (charged to nothing), not the
+    // first: a leading EOL here is one more empty line (charged to nothing), not the
     // first byte of the next frame. Only when the run ends do we begin the frame.
     if in_eol_run {
         match eol_run_end(&buf, 0, at_eof) {
@@ -605,22 +604,22 @@ fn scan_frames_since_boundary(
         // each reported boundary starts at/after the current frame's start, and a
         // mid-stream `carry` is never itself a complete boundary (it was deferred
         // precisely because its trailing CR was an unresolved last byte, i.e.
-        // `next_boundary(carry, 0, false) == None`). A boundary may now legitimately
-        // END at `carry.len()` when the FIRST chunk byte merely RESOLVES that
+        // `next_boundary(carry, 0, false) == None`). A boundary may legitimately
+        // end at `carry.len()` when the first chunk byte merely resolves that
         // trailing CR (e.g. carry `\r\r` + chunk `d` → boundary `[0,2)`), which is a
         // first detection, not a re-reset.
         debug_assert!(
             bs >= seg_start,
             "boundary start {bs} precedes frame start {seg_start} — double reset"
         );
-        // Bytes [seg_start, bs) are now confirmed frame bytes (a boundary follows).
+        // Bytes [seg_start, bs) are confirmed frame bytes (a boundary follows).
         let confirmed = bs.saturating_sub(seg_start);
         since_boundary = since_boundary.saturating_add(confirmed);
         if since_boundary > cap {
             return Err(since_boundary);
         }
         // Boundary terminates the frame: the count resets for the next frame. Then
-        // consume any ADDITIONAL consecutive EOLs (extra empty lines) so their bytes
+        // consume any additional consecutive EOLs (extra empty lines) so their bytes
         // are charged to no frame.
         since_boundary = 0;
         match eol_run_end(&buf, be, at_eof) {
@@ -674,7 +673,7 @@ fn scan_frames_since_boundary(
     })
 }
 
-/// Length of the longest suffix of `buf` that is a PROPER prefix of an SSE
+/// Length of the longest suffix of `buf` that is a proper prefix of an SSE
 /// blank-line boundary (two `end-of-line`s) — i.e. bytes that might still grow
 /// into / complete a boundary on the next chunk and so must be deferred
 /// uncharged. With CRLF-greedy EOL tokenization the proper boundary prefixes,
@@ -685,7 +684,7 @@ fn scan_frames_since_boundary(
 ///   * `\r\r` (2) — CR EOL plus a pending CR (→ `\r\r\n` or `\r`+`\r`);
 ///   * a lone trailing `\r` or `\n` (1).
 ///
-/// A two-EOL boundary that is already COMPLETE and unambiguous (`\n\n`, `\r\n\n`,
+/// A two-EOL boundary that is already complete and unambiguous (`\n\n`, `\r\n\n`,
 /// `\n\r\n`, `\r\r\n`, `\r\n\r\n`) is consumed by [`next_boundary`] before the
 /// tail is examined, so it never reaches here. The ambiguous-length boundaries
 /// (`\n\r`, `\r\r`, `\r\n\r`) are deferred here precisely because a trailing CR
@@ -724,7 +723,7 @@ fn boundary_prefix_suffix_len(buf: &(impl ByteSource + ?Sized)) -> usize {
 /// Find the next SSE blank-line boundary in `buf` at or after `from`, returning
 /// its `(start, end)` byte range, or `None` if none completes. A boundary is two
 /// consecutive `end-of-line`s, each tokenized greedily as `cr lf / cr / lf` (see
-/// [`eol_token_at`]); the `(start, end)` range covers BOTH EOLs (so the bytes of
+/// [`eol_token_at`]); the `(start, end)` range covers both EOLs (so the bytes of
 /// the separator itself are never charged to either adjacent frame). A trailing
 /// lone CR that cannot yet be disambiguated (`!at_eof`) does not complete a
 /// boundary — it is deferred into the carry instead.
@@ -755,7 +754,7 @@ fn next_boundary(
             // boundary is not yet complete; defer (it lives in the carry).
             EolToken::IncompleteCr => return None,
             // First byte was an EOL but the next is ordinary content: not a blank
-            // line. Resume scanning AFTER this EOL (the content may yet end in a
+            // line. Resume scanning after this EOL (the content may yet end in a
             // real boundary).
             EolToken::None => {
                 i += first_len;

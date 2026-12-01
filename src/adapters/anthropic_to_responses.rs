@@ -36,9 +36,9 @@ pub fn convert_request(request: AnthropicRequest) -> AppResult<ResponsesRequest>
         Some(AnthropicThinking::Enabled { .. } | AnthropicThinking::Adaptive { .. })
     );
     let (reasoning, extra_body) = convert_thinking(&request.thinking);
-    // Route Anthropic stop_sequences through the same normalize_stop gate as the
-    // Chat path so OPENAI_MAX_STOP_SEQUENCES=4 → 400 (and empty-drop) apply here too.
-    // Assign to the typed field instead of smuggling raw into extra_body["stop"].
+    // Route Anthropic stop_sequences through the same `normalize_stop` gate as the
+    // Chat path so the `OPENAI_MAX_STOP_SEQUENCES` 400 and the empty-drop apply here
+    // too. The result goes on the typed field, not into extra_body["stop"].
     let stop = crate::models::chat::normalize_stop(request.stop_sequences)?;
     let tool_choice = convert_tool_choice(request.tool_choice);
     let metadata = convert_metadata(request.metadata)?;
@@ -143,7 +143,7 @@ fn convert_output_config(output_config: Option<Value>) -> AppResult<Option<TextC
 /// the explicit budget; it is likewise ignored when reasoning is off. The raw
 /// effort string is passed through unvalidated — lowering
 /// (`responses_to_chat::normalize_reasoning_effort`) only normalizes
-/// case/whitespace, and the upstream LEAF (`upstream::finalize_request_for_backend`)
+/// case/whitespace, and the upstream leaf (`upstream::finalize_request_for_backend`)
 /// then maps it per-model (`reasoning_effort_map`) or clamps unsupported values
 /// like `max`/`xhigh`, keeping this conversion pure.
 fn apply_output_config_effort(
@@ -166,11 +166,10 @@ fn apply_output_config_effort(
 /// Pull the raw `output_config.effort` string out of the request. Any non-empty
 /// value (trimmed) passes through verbatim as canonical `reasoning.effort`;
 /// effort normalization is single-sourced in
-/// `responses_to_chat::normalize_reasoning_effort` (trim + lowercase only — it
-/// no longer clamps/maps), and the per-model clamp/map happens at the upstream
-/// leaf in `upstream::finalize_request_for_backend`. Only missing/empty/
-/// non-string values are dropped here so they cannot clobber a budget-derived
-/// effort.
+/// `responses_to_chat::normalize_reasoning_effort` (trim + lowercase only),
+/// and the per-model clamp/map happens at the upstream leaf in
+/// `upstream::finalize_request_for_backend`. Only missing/empty/non-string
+/// values are dropped here so they cannot clobber a budget-derived effort.
 fn output_config_effort(output_config: &Option<Value>) -> Option<String> {
     let effort = output_config
         .as_ref()?
@@ -338,14 +337,14 @@ fn convert_message(
                             content: Some(vec![ReasoningContentItem::ReasoningText {
                                 text: thinking.clone(),
                             }]),
-                            // Strip empty AND our own synthetic marker (C2):
-                            // a client that round-trips a thinking block we
-                            // signed ourselves (no real upstream signature)
-                            // must never have it re-forwarded upstream as if
-                            // it were a genuine Anthropic signature -- a
-                            // proxy can't mint one, and it's meaningless
-                            // (possibly misleading) to any upstream. Genuine,
-                            // non-empty signatures still forward unchanged.
+                            // Strip empty signatures and the gateway's own
+                            // synthetic marker: a client that round-trips a
+                            // thinking block the egress converter signed (no
+                            // upstream signature) must never have it forwarded
+                            // upstream as if it were a genuine Anthropic
+                            // signature -- a proxy can't mint one, and it is
+                            // meaningless (possibly misleading) to any upstream.
+                            // Genuine, non-empty signatures forward unchanged.
                             encrypted_content: signature
                                 .as_ref()
                                 .filter(|signature| {
@@ -928,7 +927,7 @@ mod tests {
         };
 
         let result = convert_request(request).expect("convert");
-        // user text, assistant text, function_call, function_call_output
+        // user text, assistant text, function_call, function_call_output.
         assert_eq!(result.input.len(), 4);
 
         let user_msg = &result.input[0];
@@ -1183,13 +1182,12 @@ mod tests {
 
     #[test]
     fn ingress_strips_synthetic_thinking_signature_but_forwards_real_ones() {
-        // C2 round-trip (AGENTS.md "no new wire field without a round-trip
-        // test"): a client that echoes back one of OUR OWN synthetic-marked
+        // A client that echoes back one of the gateway's own synthetic-marked
         // thinking signatures (minted by the egress converter when the
         // upstream reasoning channel carried none, see
         // `SYNTHETIC_SIGNATURE_PREFIX`) as history must never have it
-        // re-forwarded upstream as if it were a genuine Anthropic signature.
-        // A real signature must still forward unchanged.
+        // forwarded upstream as if it were a genuine Anthropic signature.
+        // A genuine signature must forward unchanged.
         let synthetic_signature = format!("{SYNTHETIC_SIGNATURE_PREFIX}deadbeef");
         let request = AnthropicRequest {
             model: "claude-3-5-sonnet-20241022".to_string(),

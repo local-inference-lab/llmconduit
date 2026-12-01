@@ -1,16 +1,16 @@
 //! Image-URI redaction primitives shared across every logging surface.
 //!
 //! The inbound request trace (`http::redact_payload_secrets`), the upstream
-//! JSONL request log and upstream error text all route through the SAME
+//! JSONL request log and upstream error text all route through the same
 //! redactor so a `data:` image payload or a signed image URL cannot leak to a
-//! log (AGENTS.md redact rule). Keeping the URI semantics in one module means
-//! there is exactly one definition of "what is a sensitive URI run" to audit.
+//! log. Keeping the URI semantics in one module means there is exactly one
+//! definition of "what is a sensitive URI run" to audit.
 //! The debug UI (`/debug`) is not a log: it shows payloads as sent.
 
-/// URI prefixes that could carry raw image data or a signed image URL, in BOTH
-/// raw and JSON-escaped (`\/`) forms (G4 round-3 #4). Matched case-insensitively
-/// (round-2 #2). `data:` base64 payloads have no slash to escape. Order matters
-/// only for disambiguation; we pick the earliest match regardless.
+/// URI prefixes that could carry raw image data or a signed image URL, in both
+/// raw and JSON-escaped (`\/`) forms. Matched case-insensitively. `data:` base64
+/// payloads have no slash to escape. Array order is irrelevant: the earliest
+/// match in the text wins.
 const SENSITIVE_URI_PREFIXES: [&str; 5] = [
     "data:",
     "https://",
@@ -20,9 +20,9 @@ const SENSITIVE_URI_PREFIXES: [&str; 5] = [
 ];
 
 /// Whether `c` ends a sensitive URI run. A `data:` base64 URL contains a `,`
-/// SEPARATING the media type from the payload, so `,` must not terminate it;
+/// separating the media type from the payload, so `,` must not terminate it;
 /// only whitespace/quote/bracket bounds a `data:` run. For an `http(s)` URL a
-/// comma/paren also bounds it in prose/JSON. A backslash is NOT a delimiter so
+/// comma/paren also bounds it in prose/JSON. A backslash is not a delimiter so
 /// JSON-escaped `\/` inside a URL is consumed as part of the run.
 fn is_uri_run_delimiter(c: char, is_data: bool) -> bool {
     c.is_whitespace()
@@ -30,13 +30,12 @@ fn is_uri_run_delimiter(c: char, is_data: bool) -> bool {
         || (!is_data && matches!(c, ')' | ','))
 }
 
-/// THE single image-redaction primitive (G4 round-4 consolidation). Replaces
-/// every `data:` and `http(s)` URI run — case-insensitive, raw AND JSON-escaped
-/// (`\/`) form, including signed-URL query tokens — with `<redacted uri>`. This
-/// is the one place the URI semantics live; ALL logging surfaces route through
-/// it (inbound trace, upstream JSONL, upstream error text), so request image
-/// bytes / signed URLs cannot leak to a log (AGENTS.md redact rule). Does NOT
-/// truncate.
+/// The single image-redaction primitive. Replaces every `data:` and `http(s)`
+/// URI run — case-insensitive, raw and JSON-escaped (`\/`) form, including
+/// signed-URL query tokens — with `<redacted uri>`. This is the one place the
+/// URI semantics live; all logging surfaces route through it (inbound trace,
+/// upstream JSONL, upstream error text), so request image bytes / signed URLs
+/// cannot leak to a log. Does not truncate.
 pub fn redact_image_uris(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -68,11 +67,11 @@ pub fn redact_image_uris(text: &str) -> String {
     out
 }
 
-/// Recursively redact image URIs in every string within a JSON value (G4
-/// round-4 consolidation). Used by the request-logging surfaces (inbound trace
-/// `redact_payload_secrets`, upstream JSONL) so a `data:`/signed `image_url`
-/// anywhere in the body — string field, content-part, nested object/array — is
-/// stripped before serialization, regardless of key name.
+/// Recursively redact image URIs in every string within a JSON value. Used by
+/// the request-logging surfaces (inbound trace, upstream JSONL) so a
+/// `data:`/signed `image_url` anywhere in the body — string field,
+/// content-part, nested object/array — is stripped before serialization,
+/// regardless of key name.
 pub fn redact_image_uris_in_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => {
@@ -95,7 +94,7 @@ pub fn redact_image_uris_in_value(value: &mut serde_json::Value) {
     }
 }
 
-/// Recursively redact SENSITIVE-KEY values in a JSON value — the shared walker
+/// Recursively redact sensitive-key values in a JSON value — the shared walker
 /// behind `http::redact_payload_secrets`, so every logged surface applies the
 /// same redaction. Any object key satisfying [`is_sensitive_payload_key`] has
 /// its value replaced with the literal string `"[redacted]"`, regardless of
@@ -228,10 +227,10 @@ mod tests {
 
     #[test]
     fn redact_image_uris_in_value_strips_nested_image_fields() {
-        // Round-4 #2/#3: the shared JSON redactor used by inbound trace + upstream
-        // JSONL must strip data:/signed image URLs anywhere in the body —
-        // including nested content-part arrays and object fields — by VALUE, not
-        // by key name, leaving non-image content intact.
+        // The shared JSON redactor used by inbound trace + upstream JSONL must
+        // strip data:/signed image URLs anywhere in the body — including nested
+        // content-part arrays and object fields — by value, not by key name,
+        // leaving non-image content intact.
         let mut value = serde_json::json!({
             "model": "glm-5.1",
             "messages": [{
@@ -269,7 +268,7 @@ mod tests {
 
     #[test]
     fn redact_image_uris_handles_multibyte_around_uris() {
-        // Round-5: the core redactor walks UNTRUSTED text; multibyte chars
+        // The core redactor walks untrusted text; multibyte chars
         // adjacent to / before / inside a URI must not panic and must preserve
         // non-image content. `é`/`☕`/`café` straddle byte boundaries near the
         // `data:`/`http` scan points.

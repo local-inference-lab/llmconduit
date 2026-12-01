@@ -62,36 +62,36 @@ use uuid::Uuid;
 
 const MODEL_FALLBACK_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// E1: absolute ceiling on in-gateway repair rounds for hallucinated (unoffered)
-/// tool calls — mirrors `WEB_SEARCH_ROUNDS_HARD_CEILING`. Default 1 (one
-/// self-correction attempt); 2 is the practical maximum (a model that cannot
-/// recover in two rounds will not in ten). MUST NOT exceed 2.
+/// Absolute ceiling on in-gateway repair rounds for hallucinated (unoffered)
+/// tool calls, the counterpart of `WEB_SEARCH_ROUNDS_HARD_CEILING`. One round
+/// gives the model a single self-correction attempt; a model that cannot
+/// recover in two rounds will not in ten, so the value must not exceed 2.
 const UNKNOWN_TOOL_REPAIR_CEILING: usize = 1;
 
-/// E1: HARD cap on the distinct `{provider, served_model}` keys tracked by the
+/// Hard cap on the distinct `{provider, served_model}` keys tracked by the
 /// always-on unknown-tool-call counter. The labels can be attacker-influenced
 /// (a request model name flows into `served_model`), so once the map is full a
 /// fresh key folds into the bounded [`UNKNOWN_TOOL_COUNTER_OVERFLOW_KEY`] catch-all
-/// instead of growing without bound (AGENTS.md: bounded structures only). The
-/// outcome dimension is already bounded ({repaired, exhausted}).
+/// instead of growing without bound. The outcome dimension is already bounded
+/// ({repaired, exhausted}).
 const MAX_UNKNOWN_TOOL_COUNTER_KEYS: usize = 256;
 
-/// E1: the bounded catch-all `{provider, served_model}` a counter key folds into
+/// The bounded catch-all `{provider, served_model}` a counter key folds into
 /// once [`MAX_UNKNOWN_TOOL_COUNTER_KEYS`] distinct keys are tracked.
 const UNKNOWN_TOOL_COUNTER_OVERFLOW_KEY: &str = "__other__";
 
-/// E1: synthetic tool result injected for a VALID call that was tainted (NOT run)
+/// Synthetic tool result injected for a valid call that was tainted (not run)
 /// because a sibling call in the same batch referenced an unoffered tool.
 const TAINTED_TOOL_RESULT: &str = "not_executed: another tool call in this turn referenced a tool that is not available, \
      so no tool in this batch was executed. Re-issue only valid tool calls.";
 
-/// E1: closed-tool-set prevention note (option C) injected as a system message in
-/// the repair round so the model stops inventing tool names.
+/// Closed-tool-set note injected as a system message in the repair round so
+/// the model stops inventing tool names.
 const CLOSED_TOOL_SET_NOTE: &str = "You may only call tools that are explicitly provided in this request. Do not invent or \
      guess tool names. If a `ToolSearch` tool is provided, call it to request any additional \
      tools you need before using them.";
 
-/// E1: outcome of an unknown-tool soft-reject turn, for the always-on
+/// Outcome of an unknown-tool soft-reject turn, for the always-on
 /// `unknown_tool_call_total{provider,served_model,outcome}` counter. Bounded by
 /// construction — exactly two variants, never labeled by raw tool name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,7 +114,7 @@ impl UnknownToolOutcome {
     }
 }
 
-/// E1: key for the bounded unknown-tool-call counter.
+/// Key for the bounded unknown-tool-call counter.
 type UnknownToolCounterKey = (String, String, UnknownToolOutcome);
 
 #[derive(Clone)]
@@ -128,7 +128,7 @@ pub struct Gateway {
     /// endpoint so the next configuration generation can carry it over.
     upstream_health: Arc<HealthRegistry>,
     /// Throttle state for the "requested model not served → fell back to the
-    /// default catalog model" WARN. Every request resolves the model TWICE (the
+    /// default catalog model" WARN. Every request resolves the model twice (the
     /// HTTP layer to label the response, then the engine to drive the upstream
     /// call), so without throttling a persistent mismatch logs the same WARN
     /// twice per request forever. Keyed by requested model; fires at most once
@@ -137,7 +137,7 @@ pub struct Gateway {
     /// Always-on bounded counter for hallucinated unoffered tool calls, keyed
     /// `{provider, served_model, outcome}`, independent of `--with-debug-ui`.
     /// The `tracing::warn!` at the reject site is the primary operator signal
-    /// and this is the bounded count. Raw tool names are NEVER labels
+    /// and this is the bounded count. Raw tool names are never labels
     /// (cardinality). `Arc<Mutex<..>>` so a cloned `Gateway` shares one count,
     /// mirroring `model_fallback_warned`.
     unknown_tool_call_counts: Arc<std::sync::Mutex<BTreeMap<UnknownToolCounterKey, u64>>>,
@@ -154,12 +154,12 @@ struct UpstreamModelCatalog {
     ids: Vec<String>,
     ids_by_key: HashMap<String, Vec<String>>,
     /// Per-model context-window length (keyed by upstream catalog id) parsed
-    /// from `/v1/models`. T9 moved ROUTING-mode budgeting to the routing
-    /// layer's `BackendCandidatePlan` (conservative MIN over per-provider
-    /// limits); this engine catalog is the NON-ROUTING resolver (the single
-    /// provider's catalog, which IS the served model's limit) and the fallback
-    /// when the candidate plan has no known limits (all-unknown / catalog-load
-    /// failure). `normalize_upstream_model`'s ladder uses only the id fields.
+    /// from `/v1/models`. Routing-mode budgeting reads the routing layer's
+    /// `BackendCandidatePlan` (conservative minimum over per-provider limits);
+    /// this engine catalog is the non-routing resolver (the single provider's
+    /// catalog, which is the served model's limit) and the fallback when the
+    /// candidate plan has no known limits (all-unknown / catalog-load failure).
+    /// `normalize_upstream_model`'s ladder uses only the id fields.
     context_limit_by_id: HashMap<String, i64>,
 }
 
@@ -225,9 +225,9 @@ impl UpstreamModelCatalog {
 }
 
 /// Fixed token reserve subtracted from a model's context window when capping an
-/// explicitly-requested output budget (G3 pre-flight budgeting). Mirrors
-/// claude-relay's `_completion_token_margin = 128`: a deliberately
-/// model-independent constant reserve, NOT a per-tokenizer computation.
+/// explicitly-requested output budget (pre-flight context budgeting). A
+/// deliberately model-independent constant reserve, not a per-tokenizer
+/// computation.
 const CONTEXT_BUDGET_MARGIN_TOKENS: i64 = 128;
 
 /// The local size heuristic found no remaining context budget. This is a
@@ -236,50 +236,29 @@ const CONTEXT_BUDGET_MARGIN_TOKENS: i64 = 128;
 #[derive(Debug)]
 struct ContextBudgetError;
 
-/// Build the chat request whose serialized bytes the G3 estimate counts: the
-/// LOWERED payload (`messages`/`tools`/`response_format`) passed through the SAME
-/// `sanitize_chat_request` the upstream leaf applies before POSTing
-/// (`flatten_content` from config). This is the terminal layer — nothing
-/// transforms the body below `sanitize_chat_request`, so this is the closest
-/// stable byte-size proxy for the actual wire body (e.g. multi-part text content
-/// is flattened to a bare string here exactly as on the wire).
-///
-/// The ADDITIVE fields the leaf merges later (`extra_body`/`upstream_chat_kwargs`,
-/// G2 family `chat_template_kwargs`, `temperature`/`stop`/penalties) are
-/// deliberately OMITTED — they only ever GROW the real payload, so leaving them
-/// out keeps the serialized-size proxy conservative and keeps G3 out of the
-/// kwargs-merge seam (whose entanglement caused the original G3 thrash). This
-/// byte-size relationship is not a lower-bound proof for every tokenizer.
-///
-/// `reasoning_effort` is ALSO omitted: a per-model `reasoning_effort_map` clears
-/// the top-level field at the leaf and relays effort through the additive
-/// `chat_template_kwargs` instead, so the field is not guaranteed on the wire.
-/// Omitting it can only shrink the serialized-size proxy in both the mapped
-/// (cleared) and unmapped (kept) cases.
-/// Additive upstream-request fields that the G3 estimate and the dispatch loop
-/// parameterize differently (T9). The COMMON base (`messages`/`tools`/
-/// `response_format`/`tool_choice`/`stream`/`stream_options`/`parallel_tool_calls`)
+/// Additive upstream-request fields that the pre-flight input-token estimate
+/// and the dispatch loop parameterize differently. The common base
+/// (`messages`/`tools`/`response_format`/`tool_choice`/`stream`/`stream_options`)
 /// is shared via [`build_upstream_chat_request`]; these additives are the seam
 /// where the estimate deliberately uses conservative empty values while dispatch
 /// uses the real values.
 ///
 /// Why the estimate omits what it omits:
-/// - `reasoning_effort`: a per-model `reasoning_effort_map` CLEARS the top-level
+/// - `reasoning_effort`: a per-model `reasoning_effort_map` clears the top-level
 ///   field at the leaf for mapped models, so it is not guaranteed on the wire.
 ///   Including it would inflate the proxy for mapped models; omitting can only
 ///   shrink it.
-/// - `max_output_tokens`: budgeting CAPS this down, so the real payload carries
+/// - `max_output_tokens`: budgeting caps this down, so the real payload carries
 ///   the (smaller) capped value. Including the uncapped request value could
 ///   over-count. Omitting is safe.
 /// - `stop` / `temperature` / `top_p` / `frequency_penalty` / `presence_penalty`
 ///   / `extra_body`: the additive leaf merges (`upstream_chat_kwargs`,
-///   `chat_template_kwargs`) happen at `finalize_request_for_backend`, AFTER the
-///   `run_turn` build, so `extra_body` here is pre-leaf-merge and does NOT
+///   `chat_template_kwargs`) happen at `finalize_request_for_backend`, after the
+///   `run_turn` build, so `extra_body` here is pre-leaf-merge and does not
 ///   include the kwargs that grow the payload. The proxy omits these scalars;
 ///   they only ever grow the real payload.
 /// - `model`: the real model id is always on the wire, so the estimate uses the
-///   real id (safe — it can only make the estimate LARGER, never over-count vs.
-///   the wire since the wire carries the same id).
+///   real id and counts the same bytes the wire carries.
 #[derive(Clone)]
 struct UpstreamRequestAdditives {
     model: String,
@@ -295,8 +274,9 @@ struct UpstreamRequestAdditives {
 }
 
 impl UpstreamRequestAdditives {
-    /// Lower-bound-safe additives for the G3 estimate: real `model` (on the
-    /// wire), everything else empty/None (see [`UpstreamRequestAdditives`]).
+    /// Lower-bound-safe additives for the input-token estimate: real `model`
+    /// (on the wire), everything else empty/None (see
+    /// [`UpstreamRequestAdditives`]).
     fn for_estimate(model: String) -> Self {
         Self {
             model,
@@ -313,9 +293,9 @@ impl UpstreamRequestAdditives {
     }
 }
 
-/// The ONE first-upstream-request builder (T9): shared by the G3 estimate and
-/// the `run_turn` dispatch loop so the request shape has a single source of
-/// truth. The COMMON base (`messages`/`tools`/`response_format`/`tool_choice`)
+/// The single first-upstream-request builder, shared by the input-token
+/// estimate and the `run_turn` dispatch loop so the request shape has one source
+/// of truth. The common base (`messages`/`tools`/`response_format`/`tool_choice`)
 /// is identical for both callers; the [`UpstreamRequestAdditives`] parameter is
 /// the seam where the estimate uses lower-bound-safe empties and dispatch uses
 /// the real values. `tool_choice` is passed in because the dispatch loop mutates
@@ -351,14 +331,14 @@ fn build_upstream_chat_request(
     }
 }
 
-/// Build the G3 estimate request from the LOWERED payload: the COMMON base via
-/// [`build_upstream_chat_request`] with lower-bound-safe additives
+/// Build the input-token estimate request from the lowered payload: the common
+/// base via [`build_upstream_chat_request`] with lower-bound-safe additives
 /// ([`UpstreamRequestAdditives::for_estimate`]), then `sanitize_chat_request`
 /// (the terminal leaf transform — nothing transforms the body below it, so
 /// it is the closest stable proxy for the wire body). Private: only
-/// `estimate_input_tokens` calls it. The G3 test oracle (T9) builds its OWN
-/// independent normalization of the recorded request — it does NOT call this
-/// fn, so estimator-vs-oracle drift is detectable. `resolved_model` is the
+/// `estimate_input_tokens` calls it. The integration tests check the estimate
+/// against their own normalization of the recorded request rather than calling
+/// this function, so estimator drift is detectable. `resolved_model` is the
 /// backend model id the leaf POSTs, so the proxy includes that real id.
 fn estimate_request_from_lowered(
     messages: &[ChatMessage],
@@ -379,31 +359,31 @@ fn estimate_request_from_lowered(
     sanitize_chat_request(request, flatten_content)
 }
 
-/// Coarse, deterministic estimate of the input tokens
-/// the FIRST upstream turn will consume. Originally G3 pre-flight budgeting
-/// only; C3 additionally rides this value onto `response.created`
-/// (`created_event`) so the Anthropic streaming converter can seed
-/// `message_start.usage.input_tokens` with a plausible non-zero number instead
-/// of a hardcoded `0` (the real upstream tokenizer count is not known until
-/// `response.completed`'s usage arrives, well after `message_start` is sent).
+/// Coarse, deterministic estimate of the input tokens the first upstream turn
+/// will consume. It feeds pre-flight context budgeting and also rides onto
+/// `response.created` (`created_event`) so the Anthropic streaming converter
+/// can seed `message_start.usage.input_tokens` with a plausible non-zero number
+/// (the real upstream tokenizer count is not known until `response.completed`'s
+/// usage arrives, well after `message_start` is sent).
 ///
-/// Option B, terminal layer: the estimate counts the EXACT serialized bytes the
-/// leaf POSTs — the lowered payload after `sanitize_chat_request`
-/// (`estimate_request_from_lowered`) — NOT the canonical `ResponsesRequest` and
-/// NOT the pre-sanitize lowered messages. Because no transform exists below
-/// `sanitize_chat_request`, no field (dropped `Message` subfields,
-/// `text.verbosity`, `reasoning.summary`, raw `ToolSpec`, `ImageGenerationCall`,
-/// or leaf content-flattening of multi-part text) can inflate the estimate.
-/// `ceil(serialized_bytes / 4)` is an intentional coarse heuristic, not a
-/// tokenizer. Tokenizers can compress some inputs below that ratio or expand
-/// others above it, so this value may cap an explicit output budget
-/// conservatively but must never be the sole reason to reject a request.
+/// The estimate counts the serialized bytes of the lowered payload after
+/// `sanitize_chat_request` (`estimate_request_from_lowered`) — not the canonical
+/// `ResponsesRequest` and not the pre-sanitize lowered messages. Because no
+/// transform exists below `sanitize_chat_request`, no field (dropped `Message`
+/// subfields, `text.verbosity`, `reasoning.summary`, raw `ToolSpec`,
+/// `ImageGenerationCall`, or leaf content-flattening of multi-part text) can
+/// inflate the estimate. `ceil(serialized_bytes / 4)` is an intentional coarse
+/// heuristic, not a tokenizer. Tokenizers can compress some inputs below that
+/// ratio or expand others above it, so this value may cap an explicit output
+/// budget conservatively but must never be the sole reason to reject a request.
 ///
-/// The serialized request omits only additive per-provider config/family kwargs
-/// merged at the leaf (G2), but byte length is not a proof about tokenizer
-/// output. Any under-count is absorbed by G1's reactive shrink-and-retry; a
-/// would-be local overflow is deferred to that exact provider path. The estimate
-/// covers the first upstream turn only; later tool-loop turns rely on G1.
+/// The serialized request omits the additive per-provider config/family kwargs
+/// merged at the leaf and the scalars listed on [`UpstreamRequestAdditives`], and
+/// byte length is not a proof about tokenizer output. Any under-count is absorbed
+/// by the leaf's reactive shrink-and-retry on upstream context overflow; a
+/// would-be local overflow is deferred to that provider path. The estimate
+/// covers the first upstream turn only; later tool-loop turns rely on the
+/// reactive retry.
 fn estimate_input_tokens(
     lowered: &LoweredTurn,
     flatten_content: bool,
@@ -417,9 +397,7 @@ fn estimate_input_tokens(
         resolved_model,
     );
     // `serde_json` serialization is deterministic for this type, so the byte
-    // count (and thus the estimate) is stable. The G3 test oracle (T9) builds
-    // an INDEPENDENT normalization of the recorded request — it does not call
-    // this fn — so estimator-vs-oracle drift surfaces as a test failure.
+    // count (and thus the estimate) is stable.
     let bytes = serde_json::to_vec(&request).map(|v| v.len()).unwrap_or(0);
     // ceil(bytes / 4): ~4 bytes per token is the standard coarse approximation.
     bytes.div_ceil(4) as i64
@@ -430,13 +408,13 @@ fn estimate_input_tokens(
 ///
 /// Pure and unit-testable; `Err` means the heuristic found no remaining budget,
 /// and the call site defers to the provider tokenizer rather than returning a
-/// false-positive 400. Rules (mirroring claude-relay
-/// `_cap_max_completion_tokens`):
+/// false-positive 400. Rules:
 /// - `available = context_limit - estimated_input_tokens - margin`.
 /// - `available <= 0` ⇒ `Err` (input + margin already exhausts the context).
 /// - an explicit positive request is capped to `min(requested, available)`;
-///   it is NEVER raised, and an absent/non-positive request is left untouched
-///   (G3 never synthesizes a cap — G1 stays the reactive net).
+///   it is never raised, and an absent/non-positive request is left untouched
+///   (budgeting never synthesizes a cap — the leaf's reactive shrink-and-retry
+///   stays the safety net).
 fn budget_explicit_max_output_tokens(
     requested: Option<i64>,
     context_limit: i64,
@@ -452,13 +430,13 @@ fn budget_explicit_max_output_tokens(
     })
 }
 
-/// Conservative floor for G3 pre-flight budgeting (T9): the STRICTEST context
-/// window across the candidate set's KNOWN per-model limits (the min). A
+/// Conservative floor for pre-flight context budgeting: the strictest context
+/// window across the candidate set's known per-model limits (the min). A
 /// failover to a smaller-window model then constrains the output-budget cap to
 /// the tightest backend that could serve.
-/// Candidates with no reported window (`None`) are skipped (unknown ⇒ no-op,
-/// matching pre-T9). Returns `None` when the set is empty OR no candidate
-/// reports a window ⇒ budgeting no-ops entirely.
+/// Candidates with no reported window (`None`) are skipped (unknown ⇒ no-op).
+/// Returns `None` when the set is empty or no candidate reports a window ⇒
+/// budgeting no-ops entirely.
 fn candidate_context_floor(plan: &crate::upstream::BackendCandidatePlan) -> Option<i64> {
     plan.candidates
         .iter()
@@ -584,7 +562,7 @@ impl Gateway {
         }
     }
 
-    /// E1: record one unknown-tool-call outcome into the bounded always-on
+    /// Record one unknown-tool-call outcome into the bounded always-on
     /// counter. Folds a fresh `{provider, served_model}` into the bounded
     /// overflow key once the map is full, so the key space cannot grow without
     /// bound under attacker-influenced labels.
@@ -611,7 +589,7 @@ impl Gateway {
         *counts.entry(key).or_insert(0) += 1;
     }
 
-    /// E1: snapshot of the unknown-tool-call counter (`{provider, served_model,
+    /// Snapshot of the unknown-tool-call counter (`{provider, served_model,
     /// outcome} -> count`). Exposed for tests / introspection.
     pub fn unknown_tool_call_counts(&self) -> BTreeMap<UnknownToolCounterKey, u64> {
         self.unknown_tool_call_counts
@@ -716,8 +694,7 @@ impl Gateway {
 
     /// Forward one gated `function_call_arguments` delta: mirror it to the
     /// monitor hub and stream it as an SSE event. This is the single emission
-    /// path the [`ToolDeltaGate`] feeds — previously inlined (and duplicated)
-    /// across the fast path, the `Emit`/flush branches, and the turn-end flush.
+    /// path the [`ToolDeltaGate`] feeds.
     async fn emit_function_call_delta(
         &self,
         response_id: &str,
@@ -730,9 +707,8 @@ impl Gateway {
             delta,
         } = emission;
         // The monitor and the SSE event each consume an owned `call_id`/`delta`
-        // for this one fragment, so one clone of each is inherent here — the
-        // pre-T3 inline code cloned identically at every emission site. `call_id`
-        // and `delta` are then MOVED into the SSE event (their last use).
+        // for this one fragment, so one clone of each is inherent here. `call_id`
+        // and `delta` are then moved into the SSE event (their last use).
         self.monitor.emit_with(response_id, || {
             MonitorEventKind::FunctionCallArgumentsDelta {
                 call_id: call_id.clone(),
@@ -766,9 +742,8 @@ impl Gateway {
                 trailing,
             } => {
                 // One `call_id.clone()` per buffered fragment: each fragment is a
-                // distinct emission that needs its own owned id, exactly as the
-                // pre-T3 inline loop did (parity, no regression). The trailing
-                // delta is the id's last use, so it MOVES `call_id` (no clone).
+                // distinct emission that needs its own owned id. The trailing
+                // delta is the id's last use, so it moves `call_id` (no clone).
                 for (name, delta) in buffered {
                     self.emit_function_call_delta(
                         response_id,
@@ -823,76 +798,60 @@ impl Gateway {
                 );
             }
         }
-        // Lower the canonical request to the upstream chat payload BEFORE
+        // Lower the canonical request to the upstream chat payload before
         // budgeting. The `?` surfaces any lowering/validation error (invalid
         // tool_choice, unsupported `previous_response_id`, duplicate tools, …)
-        // exactly as before, so the client sees the same canonical error;
-        // budgeting only runs on a successful lowering (never a new error path).
-        // `lower_request_with_roles` is a pure transform, so computing it here is
-        // safe.
+        // as the canonical client error; budgeting only runs on a successful
+        // lowering and never adds an error path.
         let roles = self
             .config
             .resolve_roles_config_for_resolved_model(&request.model, &resolved_model);
         let lowered = lower_request_with_roles(&request, roles)?;
 
-        // G3 pre-flight context budgeting (T9: candidate-set seam). Estimate
-        // over the LOWERED upstream payload (`lowered.messages`/`tools`/scalars)
-        // so no canonical field can inflate the estimate, then budget against
-        // the CONSERVATIVE MIN of the per-candidate context windows the
-        // routing/failover layer reports for the resolved model's pre-first-chunk
-        // candidate set (the primary + its failover chain + the routing target).
-        // The MIN is the strictest window across the chain, so a failover to a
-        // smaller-window model cannot overflow; candidates with no reported
-        // window (`None`) are skipped (unknown ⇒ no-op, matching pre-T9). If NO
-        // candidate reports a window (non-routing single upstream / all-unknown
-        // / empty set), fall back to the engine's non-routing catalog limit for
-        // `resolved_model` (the single provider's window — the served model's
-        // limit, correct in non-routing mode). If that is also unknown,
-        // budgeting no-ops. Cap an explicitly requested `max_output_tokens` down
-        // to what still fits after the estimated input + fixed margin. If the
-        // byte heuristic says no budget remains, defer instead of rejecting:
-        // only the provider tokenizer can decide true overflow. We mutate ONLY
-        // the typed field, which flows through to the chat request build and
-        // wins over conflicting default max-token aliases.
+        // Pre-flight context budgeting. Estimate over the lowered upstream
+        // payload (`lowered.messages`/`tools`/scalars) so no canonical field can
+        // inflate the estimate, then budget against the conservative minimum of
+        // the per-candidate context windows the routing/failover layer reports
+        // for the resolved model's pre-first-chunk candidate set (the primary +
+        // its failover chain + the routing target). The minimum is the strictest
+        // window across the chain, so a failover to a smaller-window model
+        // cannot overflow; candidates with no reported window (`None`) are
+        // skipped (unknown ⇒ no-op). If no candidate reports a window
+        // (non-routing single upstream / all-unknown / empty set), fall back to
+        // the engine's non-routing catalog limit for `resolved_model` (the
+        // single provider's window — the served model's limit, correct in
+        // non-routing mode). If that is also unknown, budgeting no-ops. Cap an
+        // explicitly requested `max_output_tokens` down to what still fits
+        // after the estimated input + fixed margin. If the byte heuristic says
+        // no budget remains, defer instead of rejecting: only the provider
+        // tokenizer can decide true overflow. Only the typed field is mutated;
+        // it flows through to the chat request build and wins over conflicting
+        // default max-token aliases.
         let candidate_plan = self.upstream.backend_candidate_plan(&resolved_model).await;
-        // T9: the candidate plan is the authoritative resolver in routing/
-        // failover mode. The engine's own `/v1/models` catalog is a budgeting
-        // fallback ONLY in plain single-provider mode (where it IS the single
-        // served provider); in any other mode an all-unknown candidate plan
-        // must NO-OP rather than budget against the engine union, which could
-        // mask a failover target's smaller window or budget a routed model
-        // against the wrong window.
+        // The candidate plan is the authoritative resolver in routing/failover
+        // mode. The engine's own `/v1/models` catalog is a budgeting fallback
+        // only in plain single-provider mode (where it is the single served
+        // provider); in any other mode an all-unknown candidate plan must no-op
+        // rather than budget against the engine union, which could mask a
+        // failover target's smaller window or budget a routed model against
+        // the wrong window.
         let mut limit = candidate_context_floor(&candidate_plan);
         if limit.is_none() && self.config.is_plain_single_provider() {
             limit = self.upstream_model_context_limit(&resolved_model).await;
         }
-        // C3: compute the estimate UNCONDITIONALLY now, not only when a context
-        // `limit` is known -- it also rides the `response.created` SSE event
+        // The estimate is computed unconditionally, not only when a context
+        // `limit` is known: it also rides the `response.created` SSE event
         // (`run_turn` below) so the Anthropic streaming converter can seed
         // `message_start.usage.input_tokens` with a plausible non-zero value
-        // instead of a hardcoded `0` (the real upstream tokenizer count isn't
-        // known this early).
+        // (the real upstream tokenizer count isn't known this early).
         //
-        // CR1.2 (reviewed, accepted as-is): this is NOT free -- it's a
-        // `messages.to_vec()` + `tools.to_vec()` clone of the lowered payload
-        // (incl. any multimodal content) plus a `serde_json` serialize, and it
-        // now runs even for requests where `limit` is `None` (routing/
-        // multi-provider configs, or a single provider whose context window
-        // could not be resolved) and whose egress never reads the field
-        // (Chat/Responses egress convert/strip it away -- see
-        // `http.rs::responses_wire_event_data`, CR1.1). We cannot skip the
-        // compute for that combination: `stream_responses` is
-        // the single funnel for all three egress surfaces (Anthropic/Chat/
-        // Responses) and has no visibility into which one the caller
-        // (`http.rs`, one layer up) will use to drain the returned stream --
-        // that would require threading an egress hint down through this fn,
-        // `run_turn`, and `created_event`, which is a bigger, riskier change
-        // than a LOW-priority finding justifies.
-        // The common case (plain single-provider, `limit` resolved) already
-        // paid this cost pre-C3 for budgeting, so the incremental cost is
-        // bounded to the `limit.is_none()` minority, once per top-level turn
-        // (not per streamed chunk) -- accepted rather than churned for a LOW
-        // finding.
+        // The cost is a `messages.to_vec()` + `tools.to_vec()` clone of the
+        // lowered payload (incl. any multimodal content) plus a `serde_json`
+        // serialize, once per top-level turn. It is paid even when `limit` is
+        // `None` and the egress never reads the field (Chat and Responses
+        // egress drop it; see `responses_wire_event_data` in `http.rs`),
+        // because `stream_responses` is the single funnel for all three egress
+        // surfaces and does not know which one drains the returned stream.
         let estimated_input_tokens =
             estimate_input_tokens(&lowered, self.config.flatten_content, &resolved_model);
         if let Some(limit) = limit {
@@ -930,8 +889,8 @@ impl Gateway {
                     lowered.tool_registry,
                     lowered.response_format,
                     lowered.reasoning_effort,
-                    // C3: the early G3 estimate, threaded through so `run_turn` can
-                    // stamp it onto `response.created` (see `created_event` below).
+                    // Threaded through so `run_turn` can stamp the estimate onto
+                    // `response.created` (see `created_event` below).
                     estimated_input_tokens,
                     resolved_model,
                     tx.clone(),
@@ -986,12 +945,12 @@ impl Gateway {
         mut tool_registry: crate::adapters::responses_to_chat::ToolRegistry,
         response_format: Option<Value>,
         reasoning_effort: Option<String>,
-        // C3: the pre-spawn G3 estimate (`estimate_input_tokens`) for THIS turn's
+        // The pre-spawn estimate (`estimate_input_tokens`) for this turn's
         // lowered payload, computed once by the caller (`stream_responses`).
         // Stamped onto `response.created` (`created_event`, below) so the Anthropic
         // streaming converter can seed a non-zero `message_start.usage.input_tokens`
-        // instead of a hardcoded `0` — see that fn's doc comment for why the REAL
-        // upstream count can't be used this early.
+        // — see that function's doc comment for why the real upstream count can't
+        // be used this early.
         estimated_input_tokens: i64,
         upstream_model: String,
         tx: mpsc::Sender<SseEvent>,
@@ -1029,11 +988,11 @@ impl Gateway {
 
         let mut accumulated_usage = AccumulatedUsage::default();
         let mut web_search_rounds = 0usize;
-        // E1: independent counter for in-gateway repair rounds triggered by a
+        // Independent counter for in-gateway repair rounds triggered by a
         // hallucinated (unoffered) tool call, bounded by
-        // `UNKNOWN_TOOL_REPAIR_CEILING`. SEPARATE from the web-search ceiling
+        // `UNKNOWN_TOOL_REPAIR_CEILING`. Separate from the web-search ceiling
         // (a model can mix both). `pending_repair` is set after a
-        // repair round is injected so a SUBSEQUENT clean round counts as a
+        // repair round is injected so a subsequent clean round counts as a
         // `Repaired` outcome exactly once.
         let mut unknown_tool_repair_rounds = 0usize;
         let mut pending_repair = false;
@@ -1047,23 +1006,22 @@ impl Gateway {
         #[allow(unused_assignments)]
         let mut last_finish_reason: Option<String> = None;
         let mut last_stop_sequence: Option<String>;
-        // T1: `template_family` + `upstream_chat_kwargs` profile resolution moved
-        // to the upstream LEAF (`finalize_request_for_backend`), where the FINAL
-        // per-provider model is known after routing/failover/exposed-alias remap.
-        // The engine no longer pre-resolves these against the pre-routing
-        // `upstream_model`, so a routed/failover cross-family target gets its OWN
-        // family/kwargs rather than the alias's. The engine still captures the
-        // client's EXPLICIT `chat_template_kwargs` here (PRE-MERGE) and threads it
-        // on the `BackendChatRequest` wrapper: the leaf cannot re-derive it from
-        // the merged `extra_body`, and re-asserting it (not the provider/global
+        // `template_family` and `upstream_chat_kwargs` profiles are resolved at
+        // the upstream leaf (`finalize_request_for_backend`), where the final
+        // per-provider model is known after routing/failover/exposed-alias remap,
+        // so a routed/failover cross-family target gets its own family/kwargs
+        // rather than the alias's. The engine captures the client's explicit
+        // `chat_template_kwargs` here, before any merge, and threads it on the
+        // `BackendChatRequest` wrapper: the leaf cannot re-derive it from the
+        // merged `extra_body`, and re-asserting it (not the provider/global
         // blend) over the forced family default preserves client-wins precedence.
         let client_chat_template_kwargs = request
             .extra_body
             .get("chat_template_kwargs")
             .and_then(Value::as_object)
             .cloned();
-        // `build_upstream_extra_body` now runs with EMPTY defaults: the
-        // profile/global `upstream_chat_kwargs` merge at the leaf. It still
+        // `build_upstream_extra_body` runs with empty defaults here: the
+        // profile/global `upstream_chat_kwargs` merge at the leaf. The call
         // performs the request-extra normalization (remove typed-field defaults
         // shadowed by explicit request fields, deep-merge `request.extra_body`).
         let upstream_extra_body = build_upstream_extra_body(
@@ -1072,15 +1030,15 @@ impl Gateway {
             &response_format,
             &reasoning_effort,
         );
-        // `reasoning_effort` here is the RAW canonical level (lowering no longer
-        // clamps it). It flows onto the upstream request as-is; the leaf — the
-        // single point that knows the FINAL provider model after routing/failover
+        // `reasoning_effort` here is the raw canonical level (lowering does not
+        // clamp it). It flows onto the upstream request as-is; the leaf — the
+        // single point that knows the final provider model after routing/failover
         // — either maps it (`reasoning_effort_map`) or clamps it to the backend's
         // vocabulary in `finalize_request_for_backend`.
-        // The profile role policy for this resolved model — the SAME config the
+        // The profile role policy for this resolved model — the same config the
         // initial lowering used (`resolve_roles_config_for_resolved_model`,
         // pre-spawn). Drives the pre-send adjacency merge + repair-note shaping
-        // below. `None` for a model with no `roles` profile (legacy passthrough).
+        // below. `None` for a model with no `roles` profile (roles pass through).
         let roles = self
             .config
             .resolve_roles_config_for_resolved_model(&request.model, &upstream_model);
@@ -1088,17 +1046,16 @@ impl Gateway {
             if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
-            // Idempotent role-adjacency normalization before EVERY upstream
+            // Idempotent role-adjacency normalization before every upstream
             // send: fold any repair-injected same-role run (e.g. a rewritten
             // `developer` note) into its neighbor. A no-op on the first round
             // (the lowering already merged the list); merge is idempotent.
             merge_adjacent_if_configured(&mut current_messages, roles);
             let taken_messages = std::mem::take(&mut current_messages);
-            // T9: the ONE first-upstream-request builder, shared with the G3
-            // estimate. The common base is identical; the additives carry the
-            // real dispatch values (vs. the estimate's lower-bound-safe
-            // empties). `current_tool_choice` mutates across turns (forced
-            // `tool_choice` on turn 1 only).
+            // The same builder the input-token estimate uses. The common base
+            // is identical; the additives carry the real dispatch values (vs.
+            // the estimate's lower-bound-safe empties). `current_tool_choice`
+            // mutates across turns (forced `tool_choice` on turn 1 only).
             let upstream_request = build_upstream_chat_request(
                 taken_messages,
                 (!tools.is_empty()).then_some(tools.clone()),
@@ -1146,9 +1103,9 @@ impl Gateway {
             let turn_base = accumulated_usage;
             // Per-upstream-turn gate over streamed tool-call argument deltas. It
             // buffers leading deltas (keyed by call_id) until the engine
-            // classifies the resolved tool name (`hidden` below), then DROPS
+            // classifies the resolved tool name (`hidden` below), then drops
             // hidden ones (a hallucinated tool not in the offered set) or
-            // FLUSHES client-visible ones in order — so a hallucinated tool's
+            // flushes client-visible ones in order — so a hallucinated tool's
             // arguments can never leak even when a sparse upstream streams
             // arguments before the name. The gate is a pure decision machine; the
             // engine forwards its emissions via `emit_function_call_delta`.
@@ -1256,7 +1213,7 @@ impl Gateway {
                             // Classify the (possibly still-`None`) resolved tool
                             // name against the offered registry: `None` while the
                             // name is unknown (gate buffers), `Some(true)` for a
-                            // HIDDEN tool — a hallucinated name not in the
+                            // hidden tool — a hallucinated name not in the
                             // offered set (gate drops its buffered + later
                             // deltas, so the client never sees it),
                             // `Some(false)` for a client-visible tool (gate
@@ -1334,14 +1291,14 @@ impl Gateway {
             last_finish_reason = finalized.finish_reason.clone();
             last_stop_sequence = finalized.stop_sequence.clone();
             current_messages = upstream_request.messages;
-            // A CLIENT tool whose arguments streamed entirely before its name
+            // A client tool whose arguments streamed entirely before its name
             // (name arrived name-only, so no delta ever triggered the flush)
             // still has its leading deltas buffered as `Pending`. Flush them
             // now — in order, before the public items and the
             // `function_call_arguments.done` emitted by `handle_tool_calls` — so
             // the client receives all of its tool-arg deltas.
             //
-            // E1: SKIP this flush entirely when the batch is TAINTED (any
+            // The flush is skipped entirely when the batch is tainted (any
             // rejected/hallucinated call present). The whole batch is discarded —
             // no tool is handed off — so a name-only valid tool's buffered deltas
             // must be dropped too, not streamed to the client (the gate drops them
@@ -1380,15 +1337,16 @@ impl Gateway {
             if let Some(message) = finalized.internal_assistant_message.clone() {
                 push_shaped(&mut current_messages, message, roles)?;
             }
-            // E1: bounded soft-reject repair for hallucinated (unoffered) tool
-            // calls. A TAINTED batch (any rejected call) executes NO server tool
-            // and hands off NO client tool; instead we inject a synthetic tool
-            // result per call + a closed-tool-set note and run ONE bounded
-            // in-gateway repair round (same loop, same provider — NOT a failover,
-            // NOT a token-duplicating retry) so the model can self-correct. Past
-            // the ceiling we end the turn with a STRUCTURED terminal failure (NOT
-            // a raw `?` abort); any already-streamed text was emitted by
-            // `emit_completed_public_items` above and is never retracted.
+            // Bounded soft-reject repair for hallucinated (unoffered) tool
+            // calls. A tainted batch (any rejected call) executes no server tool
+            // and hands off no client tool; instead a synthetic tool result per
+            // call and a closed-tool-set note are injected and one bounded
+            // in-gateway repair round runs (same loop, same provider — not a
+            // failover, not a token-duplicating retry) so the model can
+            // self-correct. Past the ceiling the turn ends with a structured
+            // terminal failure (not a raw `?` abort); any already-streamed text
+            // was emitted by `emit_completed_public_items` above and is never
+            // retracted.
             if !finalized.rejected_tool_calls.is_empty() {
                 // Provider attribution for the always-on observability.
                 // `served_model` is the resolved upstream model.
@@ -1398,8 +1356,8 @@ impl Gateway {
                     .iter()
                     .map(|rejected| rejected.name.as_str())
                     .collect();
-                // Always-on WARN — the incident this guards was invisible in
-                // journalctl (the old hard-error surfaced only to the client).
+                // Always-on WARN so a hallucinated tool call is visible in the
+                // server log, not only to the client.
                 tracing::warn!(
                     response_id = %response_id,
                     provider = %provider,
@@ -1420,7 +1378,7 @@ impl Gateway {
                     });
 
                 if unknown_tool_repair_rounds >= UNKNOWN_TOOL_REPAIR_CEILING {
-                    // Exhausted: emit a STRUCTURED terminal failure. The
+                    // Exhausted: emit a structured terminal failure. The
                     // spawn-closure renders the returned error as the canonical
                     // `response.failed` (code `invalid_tool_call`), which the three
                     // inbound converters render in their own format.
@@ -1447,7 +1405,7 @@ impl Gateway {
                     return Err(AppError::unknown_tool_repair_exhausted());
                 }
 
-                // Under the ceiling: inject a synthetic tool result for EVERY call
+                // Under the ceiling: inject a synthetic tool result for every call
                 // in the tainted batch (so the chat history stays well-formed —
                 // each replayed tool_call gets a matching tool result) + the
                 // closed-tool-set note, then run another round. The internal
@@ -1478,20 +1436,20 @@ impl Gateway {
                     )?;
                 }
                 // Author the closed-tool-set note as a `system` message, then run
-                // it through the SAME profile role mapping an interleaved system
+                // it through the same profile role mapping an interleaved system
                 // message would get (tail ⇒ inline). For the DeepSeek profile this
                 // rewrites it to `developer`, preserving the "exactly one leading
                 // system message" invariant the backend template expects; the
                 // pre-send merge above folds it into any adjacent developer run.
                 push_shaped(&mut current_messages, closed_tool_set_note(), roles)?;
                 // Relax any forced `tool_choice` so the model can answer in prose
-                // or re-issue a VALID tool call rather than be forced back into a
+                // or re-issue a valid tool call rather than be forced back into a
                 // tool it may not actually have.
                 current_tool_choice = Value::String("auto".to_string());
                 continue;
             }
-            // Reached here ⇒ this round had NO rejected tool calls. If a prior
-            // round triggered a repair, the model has now self-corrected — count
+            // Reached here ⇒ this round had no rejected tool calls. If a prior
+            // round triggered a repair, the model has self-corrected — count
             // the `Repaired` outcome exactly once.
             if pending_repair {
                 pending_repair = false;
@@ -1516,10 +1474,10 @@ impl Gateway {
             )
             .await?;
             // Decide whether to continue the tool loop. `handle_tool_calls`
-            // already handed off any CLIENT-tool batch (and a mixed batch is
+            // already handed off any client-tool batch (and a mixed batch is
             // rejected before reaching here), so a batch that ran at all and
-            // contains no client tool is a pure SERVER-tool batch (web_search).
-            // Its results are now in the chat history, so relax any forced
+            // contains no client tool is a pure server-tool batch (web_search).
+            // Its results are in the chat history, so relax any forced
             // `tool_choice` to `auto` (let the model answer or call again) and
             // bump the round ceiling so a tool-only loop cannot run forever.
             let can_search = self.config.brave_api_key.is_some();
@@ -1561,7 +1519,7 @@ impl Gateway {
                         tool_registry.remove_web_search();
                     }
                 }
-                // Results are now in the message history; let the model answer
+                // Results are in the message history; let the model answer
                 // (or call a server tool again) instead of being forced.
                 current_tool_choice = Value::String("auto".to_string());
                 continue;
@@ -1573,12 +1531,12 @@ impl Gateway {
         let completed_output = response_output.clone();
         let metadata = request.metadata.clone();
         let usage = accumulated_usage.into_response_usage();
-        // T7: typed terminal reason from the upstream finish_reason. `length` ⇒
+        // Typed terminal reason from the upstream finish_reason. `length` ⇒
         // incomplete; everything else ⇒ completed. The typed reason is carried
         // on the resource so the Anthropic converter gates reasoning-promotion
         // on `reason.is_clean_stop()` (stop only), not on the event-type string
-        // — a future non-stop terminal reason arriving as `response.completed`
-        // can no longer wrongly promote.
+        // — a non-stop terminal reason arriving as `response.completed` must
+        // not promote.
         let terminal_reason = crate::models::responses::TerminalReason::from_finish_reason(
             last_finish_reason.as_deref(),
         );
@@ -1637,20 +1595,20 @@ impl Gateway {
                 return Ok(model.to_string());
             }
         };
-        // Precedence (mirrors `RoutingModelCatalog::resolve`, G7; route-match
+        // Precedence (mirrors `RoutingModelCatalog::resolve`; route-match
         // uses the shared `config::route_matches` primitive):
         //   1. exact catalog id (an exact id always wins),
         //   2. ad-hoc route match (exact name or glob) -> pass the model through
-        //      UNCHANGED so the routing client dispatches the route instead of
+        //      unchanged so the routing client dispatches the route instead of
         //      collapsing an unknown route name to the catalog default,
         //   3. unique canonical-key catalog match,
         //   4. default catalog id.
         // The ladder is duplicated here vs `RoutingModelCatalog::resolve` because
         // the engine normalizes against its own `UpstreamModelCatalog` (which also
-        // carries G3 context limits for G3 budgeting) rather than the routing
-        // client's catalog. Without step 2, a mixed `upstreams` + `model_routes`
-        // config would pre-normalize a route-only model to the catalog default
-        // here and the route would never fire.
+        // carries the context limits for pre-flight budgeting) rather than the
+        // routing client's catalog. Without step 2, a mixed `upstreams` +
+        // `model_routes` config would pre-normalize a route-only model to the
+        // catalog default here and the route would never fire.
         if let Some(exact) = catalog.exact_id(model) {
             if exact != model {
                 tracing::info!(
@@ -1692,7 +1650,7 @@ impl Gateway {
             return Ok(canonical);
         }
         // No exact id, ad-hoc route, or canonical-key match: fall back to the
-        // first catalog model (claude-relay parity). A NON-BLANK requested model
+        // first catalog model. A non-blank requested model
         // that lands here is a genuine mismatch — the loaded backend model
         // differs from what the client asked for — so surface it at WARN. A
         // blank/absent model defaulting to the first catalog id is expected and
@@ -1754,9 +1712,9 @@ impl Gateway {
     }
 
     /// Context-window length the upstream reports for the resolved catalog
-    /// model id, for G3 pre-flight budgeting's NON-ROUTING fallback (T9). The
+    /// model id, for pre-flight budgeting's non-routing fallback. The
     /// primary budgeting path is `candidate_context_floor` over the routing
-    /// layer's `BackendCandidatePlan` (conservative MIN across the failover
+    /// layer's `BackendCandidatePlan` (conservative minimum across the failover
     /// chain); this is the fallback when the plan has no known limits
     /// (non-routing single upstream / all-unknown / catalog-load failure). A
     /// catalog-load failure is non-fatal (logged) and yields `None` so budgeting
@@ -1881,7 +1839,7 @@ impl Gateway {
         Ok(())
     }
 
-    /// Generic server-tool dispatcher. Classifies EVERY tool call as
+    /// Generic server-tool dispatcher. Classifies every tool call as
     /// server-runnable or client-handed-off, rejects a mixed batch up front,
     /// then either hands all calls to the client or runs all server tools
     /// sequentially in the order returned by the model.
@@ -1906,7 +1864,7 @@ impl Gateway {
         let can_search = self.config.brave_api_key.is_some();
         // A single classification pass over the batch: every call is either a
         // server tool this gateway runs, or a client tool handed off. This is
-        // the ONE place the server/client split is decided (review risk #1).
+        // the one place the server/client split is decided.
         let is_server_tool = |call: &ResolvedToolCall| match call.kind {
             ToolKind::WebSearch => can_search,
             _ => false,
@@ -1961,7 +1919,7 @@ impl Gateway {
             }
             return Ok(());
         }
-        // Server tools only: execute SEQUENTIALLY, in order, never in parallel.
+        // Server tools only: execute sequentially, in order, never in parallel.
         for tool_call in &finalized.tool_calls {
             self.run_web_search(
                 response_id,
@@ -1977,7 +1935,7 @@ impl Gateway {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)] // distinct mutable tool-loop state threaded per turn
+    #[allow(clippy::too_many_arguments)] // Distinct mutable tool-loop state threaded per turn.
     async fn run_web_search(
         &self,
         response_id: &str,
@@ -2124,8 +2082,8 @@ impl Gateway {
     }
 }
 
-/// E1: classify a streamed tool name as HIDDEN from the client (the
-/// [`ToolDeltaGate`] drops its argument deltas) vs client-visible. A name NOT in
+/// Classify a streamed tool name as hidden from the client (the
+/// [`ToolDeltaGate`] drops its argument deltas) vs client-visible. A name not in
 /// the offered registry is hidden (a hallucinated/unoffered tool — the client
 /// must not see it before the engine soft-rejects it); every offered tool is
 /// visible (forwarded — `web_search` rendering is decided downstream by the
@@ -2155,7 +2113,7 @@ fn client_tool_name(
     }
 }
 
-/// E1: a synthetic `tool`-role chat message keyed to `call_id`, injected into the
+/// A synthetic `tool`-role chat message keyed to `call_id`, injected into the
 /// repair round so the upstream history stays well-formed (every replayed
 /// tool_call has a matching tool result). Mirrors the web-search tool-result
 /// shape.
@@ -2171,8 +2129,8 @@ fn synthetic_tool_result(call_id: String, content: String) -> ChatMessage {
     }
 }
 
-/// E1: closed-tool-set prevention note (option C) injected as a `system` message
-/// in the repair round.
+/// The closed-tool-set note ([`CLOSED_TOOL_SET_NOTE`]) as a `system` message for
+/// the repair round.
 fn closed_tool_set_note() -> ChatMessage {
     ChatMessage {
         role: "system".to_string(),
@@ -2188,7 +2146,7 @@ fn closed_tool_set_note() -> ChatMessage {
 /// Shape an internally-appended tail message through the profile role policy
 /// (always inline — never the conversation-leading message) and push it, so
 /// gateway-injected history (the repair note, synthetic/real tool results, the
-/// internal assistant turn) honors the SAME role mapping the lowering pass
+/// internal assistant turn) honors the same role mapping the lowering pass
 /// applied to the request tail. `Action::Drop` skips the message. This keeps
 /// injected roles consistent with the request for arbitrary role policies (e.g.
 /// a `tool`->`user` rewrite), not just always-permitted roles; the pre-send
@@ -2594,10 +2552,6 @@ mod tests {
             "internal server error"
         );
     }
-
-    // G2 model-family detection + `chat_template_kwargs` injection now lives in
-    // the upstream client (it must run against the FINAL per-provider model,
-    // which routing/failover only know there). See `src/upstream.rs` tests.
 }
 
 fn extract_web_search_query(
@@ -2635,14 +2589,13 @@ fn created_event(response_id: &str, estimated_input_tokens: i64) -> SseEvent {
             payload: ResponseCreatedPayload {
                 response: ResponseStub {
                     id: response_id.to_string(),
-                    // C3: ride the early G3 estimate onto `response.created` so the
-                    // Anthropic streaming converter can seed `message_start` with a
-                    // non-zero `input_tokens` instead of a hardcoded `0` -- the real
-                    // upstream tokenizer count arrives LATE (`response.completed`'s
-                    // `usage`, after `message_start` has already gone out) and
-                    // always overrides this estimate at the terminal event. `try_into`
-                    // never actually fails (`estimate_input_tokens` is a non-negative
-                    // byte count) but stays total rather than panicking.
+                    // The estimate rides on `response.created` so the Anthropic
+                    // streaming converter can seed `message_start` with a non-zero
+                    // `input_tokens`. The real upstream tokenizer count arrives late
+                    // (`response.completed`'s `usage`, after `message_start` has
+                    // gone out) and always overrides this estimate at the terminal
+                    // event. `try_into` never fails (`estimate_input_tokens` is a
+                    // non-negative byte count) but stays total rather than panicking.
                     estimated_input_tokens: estimated_input_tokens.try_into().ok(),
                 },
             },
@@ -2962,9 +2915,9 @@ fn failure_event(error: &AppError) -> SseEvent {
             payload: FailedPayload {
                 response: FailedResponse {
                     error: FailedError {
-                        // E1: surface a structured machine code when the error
+                        // Surface a structured machine code when the error
                         // carries one (e.g. `invalid_tool_call` for an exhausted
-                        // unknown-tool repair); otherwise the historical default.
+                        // unknown-tool repair); otherwise `gateway_error`.
                         code: error
                             .code
                             .clone()

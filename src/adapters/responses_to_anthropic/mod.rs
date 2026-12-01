@@ -32,7 +32,7 @@ use reasoning::ReasoningEgressState;
 const ESTIMATED_OUTPUT_TOKEN_BYTES: usize = 4;
 
 /// Name of the server-side web-search tool. Brave runs server-side, so the
-/// model's own `web_search` call is NOT surfaced to the Anthropic client as a
+/// model's own `web_search` call is not surfaced to the Anthropic client as a
 /// regular `tool_use` block -- the search is rendered via the additive
 /// `response.web_search_results` event (`server_tool_use` +
 /// `web_search_tool_result`). The streamed `function_call_arguments` for this
@@ -68,9 +68,9 @@ pub struct AnthropicStreamConverter {
     open_block: Option<ContentBlockState>,
     started: bool,
     completed: bool,
-    // C3: seeded from the EARLY `response.created` estimate (`handle_created`)
-    // so `message_start` carries a plausible non-zero value, then OVERWRITTEN
-    // with the REAL upstream count once `response.completed`/`response.incomplete`
+    // Seeded from the `response.created` estimate (`handle_created`) so
+    // `message_start` carries a plausible non-zero value, then overwritten with
+    // the upstream count once `response.completed`/`response.incomplete`
     // arrives (`handle_completed`). Also the fallback terminal usage `finalize`
     // sends when no clean terminal event ever arrives.
     pending_input_tokens: Option<u64>,
@@ -79,11 +79,11 @@ pub struct AnthropicStreamConverter {
     web_search_count: u64,
     emitted_tool_call_ids: HashSet<String>,
     closed_tool_call_ids: HashSet<String>,
-    // Deferred reasoning (G8) state machine (T8): owns the buffer, signature,
+    // Deferred-reasoning state machine: owns the buffer, signature,
     // late-reasoning gate, tool-call flag, and the promote/hold decisions. See
-    // `reasoning::ReasoningEgressState`. Block EMISSION stays on the converter
-    // (it owns block indices + `open_block`); the converter delegates the
-    // buffer/hold/promote DECISIONS to `self.reasoning`.
+    // `reasoning::ReasoningEgressState`. Block emission stays on the converter
+    // (it owns block indices and `open_block`); the converter delegates the
+    // buffer/hold/promote decisions to `self.reasoning`.
     reasoning: ReasoningEgressState,
     /// Keep backend reasoning available to the parser while omitting it from an
     /// Anthropic response whose request did not enable thinking.
@@ -164,16 +164,11 @@ impl AnthropicStreamConverter {
     fn ensure_started(&mut self, output: &mut Vec<AnthropicStreamEvent>) {
         if !self.started {
             self.started = true;
-            // C4 (deviation #4): vLLM native emits NO `ping` before
-            // `message_start`. Do not push
-            // `AnthropicStreamEvent::Ping` here to byte-match. This is safe for
-            // SSE keep-alive: `http.rs::stream_anthropic_response` (and the
-            // sibling Chat/Responses streamers) already wrap the response in
-            // `axum::response::sse::KeepAlive::new()`, which sends its own
-            // transport-level `: keep-alive` comment frames independent of the
-            // Anthropic event vocabulary -- so dropping this event does not
-            // remove keep-alive coverage. The `Ping` variant itself is kept
-            // (not deleted) as a still-valid representable wire shape.
+            // No `AnthropicStreamEvent::Ping` precedes `message_start`: a vLLM
+            // native Anthropic stream emits none, and this stream matches it.
+            // Keep-alive does not depend on it, because the HTTP streamers wrap
+            // the response in `axum::response::sse::KeepAlive`, which sends
+            // transport-level `: keep-alive` comment frames.
             output.push(AnthropicStreamEvent::MessageStart {
                 message: AnthropicMessageStart {
                     id: self.message_id.clone(),
@@ -195,18 +190,14 @@ impl AnthropicStreamConverter {
     }
 
     fn handle_created(&mut self, data: &Value, output: &mut Vec<AnthropicStreamEvent>) {
-        // C3: seed `pending_input_tokens` from the engine's EARLY estimate
-        // (`response.created.response.estimated_input_tokens`, threaded by
-        // `engine.rs::created_event`) BEFORE `ensure_started` reads it, so
-        // `message_start.usage.input_tokens` is a plausible non-zero value
-        // instead of the previous hardcoded `0`. Guarded on `is_none()` so a
-        // real upstream count is never clobbered by a stale estimate --
-        // `response.created` fires once, at the very start of the turn, so
-        // this guard is defensive rather than load-bearing today. This is an
-        // ESTIMATE (~4 bytes/token, see `estimate_input_tokens`), NOT the exact
-        // tokenizer count -- the terminal `message_delta` / non-stream usage
-        // always overrides it with the REAL upstream count once
-        // `response.completed` arrives (`handle_completed`, below).
+        // Seed `pending_input_tokens` from the engine's estimate
+        // (`response.created.response.estimated_input_tokens`) before
+        // `ensure_started` reads it, so `message_start.usage.input_tokens` is a
+        // plausible non-zero value. The `is_none()` guard keeps an upstream
+        // count from being replaced by the estimate. The estimate is a
+        // byte-length heuristic, not a tokenizer count; the terminal
+        // `message_delta` and the non-stream usage carry the upstream count
+        // once `response.completed` arrives (`handle_completed`).
         if self.pending_input_tokens.is_none() {
             self.pending_input_tokens = response_estimated_input_tokens(data);
         }
@@ -279,9 +270,8 @@ impl AnthropicStreamConverter {
         if self.reasoning.is_late_reasoning() {
             return;
         }
-        // Defer: buffer the reasoning. Output-token bookkeeping still
-        // accumulates (record_output_delta), but it no longer pushes a
-        // progressive `message_delta` -- see that function's doc comment.
+        // Defer: buffer the reasoning. Output-token bookkeeping accumulates
+        // (`record_output_delta`) without emitting a `message_delta`.
         self.record_output_delta(delta);
         self.reasoning.push_reasoning(delta);
     }
@@ -448,27 +438,24 @@ impl AnthropicStreamConverter {
     ///
     /// The converter only emits `message_delta` + `message_stop` when it sees a
     /// `response.completed` event. If the upstream turn ends any other way with
-    /// NO explicit terminal signal at all (a dropped/stalled engine task, an
+    /// no explicit terminal signal at all (a dropped/stalled engine task, an
     /// aborted web-search round-trip), the client would otherwise be left
     /// waiting on a connection that eventually just closes with no parseable
-    /// terminal event. Callers MUST invoke this once the upstream event stream
+    /// terminal event. Callers must invoke this once the upstream event stream
     /// is exhausted so every connection ends with a terminal event.
     ///
-    /// C4: an explicit `response.failed` is NOT one of those "no signal" cases
-    /// any more -- `handle_failed` now marks the turn `completed` itself, so
-    /// this becomes a no-op after a failure and the stream ends at `error`
-    /// (matching Anthropic's real error-stream shape: a mid-stream error is
-    /// terminal on its own, never followed by a synthetic `message_delta` +
-    /// `message_stop`). See `handle_failed` for the rationale.
+    /// An explicit `response.failed` is a terminal signal: `handle_failed`
+    /// marks the turn `completed`, so this is a no-op after a failure and the
+    /// stream ends at `error`. See `handle_failed` for the rationale.
     pub fn finalize(&mut self) -> Vec<AnthropicStreamEvent> {
         let mut output = Vec::new();
         if self.completed {
             return output;
         }
         self.ensure_started(&mut output);
-        // No clean terminal event arrived (engine error / stalled turn). The
-        // reference treats a missing finish_reason as "do not promote": flush any
-        // buffered reasoning as a thinking block rather than guessing it was the
+        // No clean terminal event arrived (engine error / stalled turn). A
+        // missing finish reason means "do not promote": flush any buffered
+        // reasoning as a thinking block rather than guessing it was the
         // answer. Promotion is reserved for a clean `response.completed`.
         self.flush_reasoning_as_thinking(&mut output);
         self.close_open_block(&mut output);
@@ -501,17 +488,14 @@ impl AnthropicStreamConverter {
     ) {
         self.completed = true;
         let mapped_stop_reason = response_stop_reason(data);
-        // T7: resolve any buffered reasoning before closing out, promoting a
-        // reasoning-only turn to text ONLY on a CLEAN STOP (`terminal_reason:
+        // Resolve any buffered reasoning before closing out, promoting a
+        // reasoning-only turn to text only on a clean stop (`terminal_reason:
         // stop`). The gate reads the typed terminal reason the engine carries
-        // on the resource (not the event-type string), so a future non-stop
-        // terminal reason arriving as `response.completed` can no longer
-        // wrongly promote — `response.incomplete` is never a clean stop, and a
-        // non-`stop` `response.completed` (e.g. `content_filter`) is not
-        // either. Fallback: if the typed reason is absent (older event / a
-        // non-terminal resource), only a literal `response.completed` is
-        // treated as a clean stop (preserves the pre-T7 behavior for any path
-        // the engine did not tag).
+        // on the resource, not the event-type string, so a non-`stop` reason
+        // arriving as `response.completed` (e.g. `content_filter`) does not
+        // promote, and `response.incomplete` is never a clean stop. When the
+        // typed reason is absent, only a literal `response.completed` is
+        // treated as a clean stop.
         let clean_stop = response_terminal_reason(data)
             .map(|reason| reason.is_clean_stop())
             .unwrap_or_else(|| event_type == "response.completed");
@@ -554,21 +538,14 @@ impl AnthropicStreamConverter {
         output.push(AnthropicStreamEvent::MessageStop);
     }
 
-    // C4 (deviation "error-terminal shape"): a real Anthropic stream ends AT
-    // the `error` event on a mid-stream failure -- there is no following
-    // `message_delta` / `message_stop` (see the SDKs' streaming error
-    // handling, and the standalone `event: error` example in Anthropic's
-    // streaming docs, which is never followed by a stop pair). Mark the turn
-    // `completed` here so the caller's unconditional trailing `finalize()`
-    // call (`http.rs::stream_anthropic_response`) becomes a no-op instead of
-    // appending a synthetic terminal delta + stop after the error. This does
-    // NOT reopen a hang risk: the SSE task in `http.rs` always finishes (and
-    // drops its `mpsc::Sender`) once the upstream event loop + `finalize()`
-    // both return, regardless of how many events `finalize()` emits, which is
-    // what actually closes the HTTP stream -- the trailing pair was never
-    // load-bearing for that. Also reconciles the conformance harness's
-    // `Surface::Error` contract (`conformance.rs` invariant 6: the stream must
-    // end WITH the `error` event), which this now satisfies for real.
+    // An Anthropic stream ends at the `error` event on a mid-stream failure,
+    // with no following `message_delta` / `message_stop`. Marking the turn
+    // `completed` makes the caller's unconditional trailing `finalize()` a
+    // no-op instead of appending a synthetic terminal delta and stop after
+    // the error. The HTTP stream still closes: the SSE task finishes and drops
+    // its sender once the upstream event loop and `finalize()` return, however
+    // many events `finalize()` emits. This is the shape the conformance
+    // checker requires of `Surface::Error` (the stream ends with `error`).
     fn handle_failed(&mut self, data: &Value, output: &mut Vec<AnthropicStreamEvent>) {
         let message = data
             .get("response")
@@ -588,7 +565,7 @@ impl AnthropicStreamConverter {
 
     /// Surface a server-side web search to the Anthropic client.
     ///
-    /// resp2chat runs Brave server-side, so the client never sees the model's
+    /// The gateway runs Brave server-side, so the client never sees the model's
     /// own tool call. Without explicit `server_tool_use` + `web_search_tool_result`
     /// blocks, Claude Code reports "Did 0 searches" and renders no source
     /// citations. This mirrors Anthropic's native web-search streaming shape:
@@ -597,12 +574,12 @@ impl AnthropicStreamConverter {
     /// turn still ends with `end_turn` (the search is resolved server-side), so
     /// `has_tool_calls` is intentionally left untouched.
     ///
-    /// A web-search round is additive, NOT real text/tool output: a normal turn
-    /// is reasoning -> web_search_call -> `web_search_results` -> CONTINUATION
-    /// reasoning -> text answer. So this block must NOT trip the late-reasoning
+    /// A web-search round is additive, not text/tool output: a normal turn
+    /// is reasoning -> web_search_call -> `web_search_results` -> continuation
+    /// reasoning -> text answer. So this block must not trip the late-reasoning
     /// gate (`content_started`) -- doing so would drop the legitimate
     /// post-search continuation reasoning. It still flushes any buffered
-    /// PRE-search reasoning as a `thinking` block (genuine CoT that preceded the
+    /// pre-search reasoning as a `thinking` block (genuine CoT that preceded the
     /// search) and records the search via `web_search_count` (tracked separately
     /// from `content_started`, which keys only on real text/tool content). The
     /// continuation reasoning that follows is buffered and handled normally
@@ -674,12 +651,9 @@ impl AnthropicStreamConverter {
                 thinking: String::new(),
             },
         });
-        // `take_buffer` returns the concatenated text; emit each ORIGINAL chunk
-        // as its own delta to preserve the exact stream shape. Re-split by the
-        // recorded chunks: take_buffer concatenates, so instead iterate the
-        // buffer's chunks directly via take_signature + per-chunk emit. Also
-        // accumulate the concatenation as we go (one pass, no extra clone) so
-        // an unsigned block can derive a synthetic signature below.
+        // Emit each buffered chunk as its own delta to preserve the upstream
+        // chunking, and accumulate the concatenation in the same pass so an
+        // unsigned block can derive a synthetic signature below.
         let buffer = std::mem::take(&mut self.reasoning.reasoning_buffer);
         let mut thinking_text = String::new();
         for chunk in buffer {
@@ -690,13 +664,12 @@ impl AnthropicStreamConverter {
             });
         }
         // Every emitted thinking block must close with a non-empty signature_delta.
-        // A real upstream signature (vLLM native, an Anthropic-history replay)
+        // An upstream signature (vLLM native, an Anthropic-history replay)
         // forwards unchanged. When the reasoning channel carried none (e.g.
         // DeepSeek's `reasoning_content`), synthesize a deterministic
-        // stand-in -- see `synthetic_signature` for why it must NOT depend on
-        // `message_id`. Stripped back out on Anthropic ingress
-        // (`anthropic_to_responses.rs`) so a client echo-back is never
-        // re-forwarded upstream as a genuine signature.
+        // stand-in -- see `synthetic_signature` for why it must not depend on
+        // `message_id`. The Anthropic ingress adapter strips it so a client
+        // echo-back is never forwarded upstream as a genuine signature.
         let signature = self
             .reasoning
             .take_signature()
@@ -712,15 +685,14 @@ impl AnthropicStreamConverter {
     ///
     /// If reasoning was the *only* output this turn (no text or tool blocks),
     /// the backend put the answer in the reasoning channel: promote it to a
-    /// `text` block so the client renders it -- but ONLY on a CLEAN STOP (a
-    /// true `finish_reason:stop`, surfaced as `terminal_reason: stop` since
-    /// T7) and only when it is not genuine chain-of-thought (no signature).
-    /// EVERY other terminal reason -- `length` (`response.incomplete`), a
-    /// future `content_filter` arriving as `response.completed`, or any
-    /// non-`stop` reason -- is not a clean stop, so `clean_stop` is false and
-    /// the buffer stays a `thinking` block. Once any content has started,
-    /// leftover reasoning is just a normal preface and is flushed as a
-    /// `thinking` block.
+    /// `text` block so the client renders it -- but only on a clean stop
+    /// (`finish_reason: stop`, surfaced as `terminal_reason: stop`) and only
+    /// when it is not genuine chain-of-thought (no signature). Every other
+    /// terminal reason -- `length` (`response.incomplete`), `content_filter`
+    /// arriving as `response.completed`, or any other non-`stop` reason -- is
+    /// not a clean stop, so `clean_stop` is false and the buffer stays a
+    /// `thinking` block. Once any content has started, leftover reasoning is
+    /// just a normal preface and is flushed as a `thinking` block.
     fn flush_reasoning_terminal(
         &mut self,
         clean_stop: bool,
@@ -768,17 +740,13 @@ impl AnthropicStreamConverter {
 
     /// Update output-token bookkeeping for a streamed delta chunk.
     ///
-    /// Bookkeeping-ONLY (deviation #1 fix): this used to also push a progressive
-    /// `message_delta` onto the wire for every chunk, which produced a
-    /// `message_delta` storm (10+ events in a typical reasoning+text turn) --
-    /// real Anthropic streams (and strict client SDKs) expect exactly ONE
-    /// terminal `message_delta`. The byte-count estimate is still worth keeping,
-    /// though: `last_output_tokens` is the only source for the terminal delta's
-    /// `output_tokens` when upstream usage is absent, read by both the streaming
-    /// terminal paths (`handle_completed` / `finalize`) and the non-stream
-    /// collector (`collector.rs:150-156`). Dropping the bookkeeping alongside the
-    /// removed push would silently zero out `output_tokens` on every upstream
-    /// that doesn't report usage.
+    /// Bookkeeping only: no `message_delta` is emitted per chunk, because
+    /// Anthropic streams (and strict client SDKs) expect exactly one terminal
+    /// `message_delta`. The byte-count estimate in `last_output_tokens` is the
+    /// only source for the terminal delta's `output_tokens` when upstream usage
+    /// is absent; the streaming terminal paths (`handle_completed` /
+    /// `finalize`) read it and the non-stream collector receives it on the
+    /// terminal `message_delta`.
     fn record_output_delta(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
@@ -871,25 +839,23 @@ impl AnthropicStreamConverter {
 }
 
 /// Deterministic synthetic signature for a `thinking` block whose upstream
-/// reasoning channel carried none (C2, deviation #2). Hashes ONLY the
-/// buffered thinking text -- deliberately NOT `self.message_id`, which is a
-/// fresh random UUID per `AnthropicStreamConverter::new` call and would make
-/// the identical canonical input produce a different signature on every
-/// converter instance. Hashing just the text keeps the "same input -> same
-/// synthetic signature" contract true across independent converter runs
-/// (what tests assert on), while still never touching wall-clock time or an
-/// RNG. This is a SHAPE-only marker, not a real Anthropic signature -- see
-/// `SYNTHETIC_SIGNATURE_PREFIX`.
+/// reasoning channel carried none. Hashes only the buffered thinking text --
+/// deliberately not `self.message_id`, which is a fresh random UUID per
+/// `AnthropicStreamConverter::new` call and would make the identical
+/// canonical input produce a different signature on every converter
+/// instance. Hashing just the text keeps the "same input -> same synthetic
+/// signature" contract true across independent converter runs, without
+/// touching wall-clock time or an RNG. This is a shape-only marker, not an
+/// Anthropic signature -- see `SYNTHETIC_SIGNATURE_PREFIX`.
 fn synthetic_signature(thinking_text: &str) -> String {
     let digest = Sha256::digest(thinking_text.as_bytes());
     format!("{SYNTHETIC_SIGNATURE_PREFIX}{}", hex::encode(digest))
 }
 
-/// C3: the EARLY estimate the engine threads onto `response.created`
-/// (`ResponseStub::estimated_input_tokens`) -- `None` when the event doesn't
-/// carry one (e.g. the bare `created_event()` fixture most converter tests
-/// use), in which case `message_start.usage.input_tokens` stays the prior
-/// hardcoded `Some(0)` fallback via `ensure_started`.
+/// The input-token estimate the engine sets on `response.created`
+/// (`ResponseStub::estimated_input_tokens`). `None` when the event carries
+/// none, in which case `ensure_started` reports
+/// `message_start.usage.input_tokens` as `Some(0)`.
 fn response_estimated_input_tokens(data: &Value) -> Option<u64> {
     data.get("response")?
         .get("estimated_input_tokens")?
@@ -937,20 +903,16 @@ fn response_stop_reason(data: &Value) -> Option<String> {
     None
 }
 
-/// Typed terminal reason the engine carries on the terminal resource (T7).
-/// `None` only when the field is ABSENT (a non-terminal resource, or an older
-/// event that the engine did not tag — the caller falls back to the event-type
-/// string). A PRESENT-but-unrecognized reason maps to `Other` (non-clean), NOT
-/// `None` — so a future reason the converter doesn't know still gates as
-/// non-clean rather than falling back to the event-type string (T7 R1 fix).
-/// Reads `data.response.terminal_reason`.
+/// Typed terminal reason the engine carries on the terminal resource, read
+/// from `data.response.terminal_reason`. `None` only when the field is absent
+/// (the caller then falls back to the event-type string). A present but
+/// unrecognized reason maps to `Other` (non-clean), not `None`, so a reason
+/// the converter does not know still gates as non-clean.
 fn response_terminal_reason(data: &Value) -> Option<crate::models::responses::TerminalReason> {
     use crate::models::responses::TerminalReason;
     data.get("response")
         .and_then(|response| response.get("terminal_reason"))
         .and_then(Value::as_str)
-        // Delegate to the canonical string→variant map (the sole authoritative
-        // mapping). PRESENT-but-unrecognized ⇒ `Other` (non-clean, never falls
-        // back to the event-type string); ABSENT ⇒ `None` (T7 R1 invariant).
+        // `from_finish_reason` is the single string→variant map.
         .map(|reason| TerminalReason::from_finish_reason(Some(reason)))
 }

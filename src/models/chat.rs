@@ -224,7 +224,7 @@ pub struct ChatChunkChoice {
     pub finish_reason: Option<String>,
     /// vLLM extension: the stop token that ended generation. A string is the
     /// matched stop *string*; an integer is a stop token id (incl. EOS). Only a
-    /// string is a real stop-sequence match we can surface to Anthropic.
+    /// string is a stop-sequence match that can be surfaced to Anthropic.
     #[serde(default)]
     pub stop_reason: Option<Value>,
 }
@@ -243,8 +243,8 @@ pub struct ChatDelta {
 
 impl ChatDelta {
     pub fn reasoning_delta(&self) -> Option<&str> {
-        // Treat empty reasoning_content as absent so we fall through to alternate
-        // fields when an upstream emits an empty placeholder alongside the real text.
+        // Treat empty reasoning_content as absent so the alternate fields are
+        // read when an upstream emits an empty placeholder alongside the text.
         if let Some(text) = self
             .reasoning_content
             .as_deref()

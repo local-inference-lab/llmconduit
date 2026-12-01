@@ -60,10 +60,10 @@ pub type UpstreamStream =
 
 /// One entry of the upstream `/v1/models` catalog: the model id plus its
 /// context-window length (`None` when the upstream reports no positive context
-/// length for it). Ids and context limits are derived from a SINGLE
-/// `/v1/models` snapshot so they always describe the same provider/state (G3:
-/// a separate context-limit fetch could otherwise pair one provider's ids with
-/// another's limits under failover).
+/// length for it). Ids and context limits are derived from a single
+/// `/v1/models` snapshot so they always describe the same provider and state:
+/// a separate context-limit fetch could pair one provider's ids with another's
+/// limits under failover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamModelEntry {
     pub id: String,
@@ -81,10 +81,10 @@ pub struct BackendCandidate {
 
 /// Typed backend-candidate plan: the routing/failover layer's answer to "which
 /// backends could serve this request pre-first-chunk, and what context window
-/// does each report?" Pre-flight budgeting consumes the candidate CONTEXT
-/// LIMITS (conservative MIN — the strictest window across the failover chain —
-/// so a failover to a smaller model cannot overflow; unknown ⇒ no-op) instead
-/// of budgeting against the pre-routing `resolved_model`.
+/// does each report?" Pre-flight budgeting consumes the candidate context
+/// limits (the conservative minimum — the strictest window across the failover
+/// chain — so a failover to a smaller model cannot overflow; unknown ⇒ no-op)
+/// instead of budgeting against the pre-routing `resolved_model`.
 ///
 /// Empty `candidates` means the candidate set is unknown; context budgeting
 /// then no-ops.
@@ -264,7 +264,7 @@ pub trait UpstreamClient: Send + Sync {
     /// The upstream model catalog (ids + per-model context length) from a single
     /// `/v1/models` snapshot. The default impl reads `list_models()` once and
     /// parses both the id list and the context-window length per entry, so model
-    /// routing/normalization and G3 pre-flight context budgeting always read a
+    /// routing/normalization and pre-flight context budgeting always read a
     /// consistent provider state. Clients whose `list_models()` is unavailable
     /// surface the error; entries without a positive context length carry
     /// `context_limit: None` (budgeting no-ops for them).
@@ -322,18 +322,18 @@ pub struct ReqwestUpstreamClient {
     request_logger: Option<UpstreamRequestLogger>,
     flatten_content: bool,
     /// Floor for the shrink-and-retry completion budget on a context-window
-    /// overflow (G1). A retry never reduces `max_completion_tokens` below this.
+    /// overflow. A retry never reduces `max_completion_tokens` below this.
     min_completion_tokens: i64,
-    /// Per-frame byte ceiling for the upstream SSE read path (G6 DoS guard).
+    /// Per-frame byte ceiling for the upstream SSE read path (a DoS guard).
     /// Bounds bytes accumulated between event boundaries so a hostile/buggy
     /// upstream cannot grow the parser buffer without bound; an oversized or
     /// unterminated frame is rejected as an `AppError`.
     max_sse_frame_bytes: usize,
     /// Per-backend-model finalization policies (effort map, `template_family`
     /// override, `upstream_chat_kwargs`), keyed by resolved model id. Applied at
-    /// this leaf because it is the single point that sees the FINAL provider
-    /// model after routing/failover/exposed-alias remap (T1). Shared (cheap
-    /// clone) across all providers; empty when no profile defines any.
+    /// this leaf because it is the single point that sees the final provider
+    /// model after routing/failover/exposed-alias remap. Shared (cheap clone)
+    /// across all providers; empty when no profile defines any.
     finalization_policies: BackendFinalizationPolicies,
     /// `true` only when this leaf is the engine's upstream directly, with no
     /// routing or failover wrapper to name the serving provider. The leaf then
@@ -488,11 +488,10 @@ impl RoutingUpstreamProvider {
     }
 }
 
-/// A synthetic upstream backing one or more ad-hoc model routes (G7). Unlike a
+/// A synthetic upstream backing one or more ad-hoc model routes. Unlike a
 /// catalog provider, a route provider is matched by request-model *name* (in
 /// `ModelRouteSpec`), never enumerated into the `/v1/models` union, so routes
-/// stay invisible to the model listing exactly like claude-relay's
-/// `model_routes`.
+/// stay invisible to the model listing.
 #[derive(Debug, Clone)]
 pub struct RouteUpstreamProvider {
     name: String,
@@ -515,7 +514,7 @@ impl RouteUpstreamProvider {
     }
 }
 
-/// A compiled ad-hoc model route (G7): a request-model name/glob that maps to a
+/// A compiled ad-hoc model route: a request-model name/glob that maps to a
 /// `RouteUpstreamProvider` and an optional upstream-model rewrite.
 #[derive(Debug, Clone)]
 pub struct ModelRouteSpec {
@@ -554,7 +553,7 @@ pub struct RoutingUpstreamClient {
     providers: Vec<RoutingUpstreamProvider>,
     balance: LoadBalancer,
     strict_routing: bool,
-    /// Synthetic providers backing ad-hoc model routes (G7), indexed by
+    /// Synthetic providers backing ad-hoc model routes, indexed by
     /// `ModelRouteSpec::route_provider_index`. Kept separate from catalog
     /// `providers` so routes never enter the `/v1/models` union.
     route_providers: Vec<RouteUpstreamProvider>,
@@ -579,13 +578,13 @@ struct RoutingModelCatalog {
     provider_catalogs: Vec<RoutingProviderModelCatalog>,
     union_entries: Vec<Value>,
     union_ids: Vec<String>,
-    /// Context-window length keyed by union model id, parsed from the SAME
+    /// Context-window length keyed by union model id, parsed from the same
     /// first-seen `/v1/models` entry that populated `union_entries`/`union_ids`.
     /// `supported_model_catalog` reads it directly so the union catalog is parsed
     /// once at assembly rather than reparsed from `union_entries` per call.
     union_context_limit_by_id: HashMap<String, i64>,
     ids_by_key: HashMap<String, Vec<RoutingModelCandidate>>,
-    /// Ad-hoc routes (G7), cloned from the client on each assembly. Matched
+    /// Ad-hoc routes, cloned from the client on each assembly. Matched
     /// purely by request-model name, independent of the catalog, so routes still
     /// resolve when no upstream model list is available.
     routes: Vec<ModelRouteSpec>,
@@ -595,10 +594,10 @@ struct RoutingModelCatalog {
 struct RoutingProviderModelCatalog {
     candidates: Vec<RoutingModelCandidate>,
     /// Per-model context-window length for this provider's catalog, keyed by
-    /// model id (parsed from the SAME `/v1/models` snapshot as `candidates`).
-    /// G3 pre-flight budgeting reads this via `backend_candidate_plan` so it
-    /// budgets against the REAL per-provider window (T9), not the pre-routing
-    /// union default.
+    /// model id (parsed from the same `/v1/models` snapshot as `candidates`).
+    /// Pre-flight budgeting reads this via `backend_candidate_plan` so it
+    /// budgets against the per-provider window, not the pre-routing union
+    /// default.
     context_limit_by_id: HashMap<String, i64>,
 }
 
@@ -612,8 +611,8 @@ struct RoutingModelCandidate {
 /// Outcome of resolving a request model: either a catalog candidate (served by a
 /// `RoutingUpstreamProvider`) or an ad-hoc route candidate (served by a
 /// `RouteUpstreamProvider`). Routes slot strictly between an exact catalog id
-/// and the canonical-key/default fallbacks (G7), so an exact model id always
-/// beats a glob route.
+/// and the canonical-key/default fallbacks, so an exact model id always beats
+/// a glob route.
 #[derive(Debug, Clone)]
 enum RoutingResolution {
     Catalog(RoutingModelCandidate),
@@ -631,7 +630,7 @@ enum RoutingModelTarget {
 
 /// Which `RoutingModelCatalog::resolve` rule matched a request model. Carried
 /// out to the dispatch site purely for diagnostics: a `Default` match means the
-/// requested model was NOT served by any upstream and we fell back to the first
+/// requested model was not served by any upstream and we fell back to the first
 /// catalog model — worth a WARN so an operator notices a model-name mismatch
 /// (e.g. the loaded vLLM model differs from what clients request). The rest are
 /// expected and log at INFO or below.
@@ -655,7 +654,7 @@ struct RoutingFallbackExposedModel {
 
 /// Cheap case-insensitive scan for a potential image-URI marker (`data:` /
 /// `http`) in serialized request bytes, so the log fast-path only pays the
-/// redaction round-trip when an image URL might be present (G4 round-4 #3).
+/// redaction round-trip when an image URL might be present.
 fn bytes_contain_image_uri(bytes: &[u8]) -> bool {
     bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"data:"))
         || bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"http"))
@@ -676,13 +675,13 @@ impl UpstreamRequestLogger {
     }
 
     async fn log<T: serde::Serialize>(&self, request: &T) -> std::io::Result<()> {
-        // The JSONL request log is written to DISK and would otherwise
+        // The JSONL request log is written to disk and would otherwise
         // serialize raw `data:` image bytes / signed `image_url`s for image
         // requests, which are forwarded to the upstream as sent. The common
-        // no-image request serializes directly (format unchanged); only when
-        // the serialized bytes contain an image-URI marker do we re-redact via
-        // a CLONED JSON value through the shared redactor, so the on-disk log
-        // never carries request image content.
+        // no-image request serializes directly; only when the serialized bytes
+        // contain an image-URI marker is a cloned JSON value redacted through
+        // the shared redactor, so the on-disk log never carries request image
+        // content.
         let mut payload = serde_json::to_vec(request).map_err(std::io::Error::other)?;
         if bytes_contain_image_uri(&payload) {
             let mut value = serde_json::to_value(request).map_err(std::io::Error::other)?;
@@ -724,7 +723,7 @@ impl ReqwestUpstreamClient {
         )
     }
 
-    /// Construct with an explicit upstream SSE per-frame cap (G6). The simpler
+    /// Construct with an explicit upstream SSE per-frame cap. The simpler
     /// `new` delegates here with the default ceiling; callers that need to
     /// thread a configured/lowered cap (e.g. the DI root or a test) use this.
     #[allow(clippy::too_many_arguments)]
@@ -845,8 +844,7 @@ impl ReqwestUpstreamClient {
 
     /// Attach the per-backend-model finalization policies (effort map,
     /// `template_family` override, `upstream_chat_kwargs`; built once from
-    /// config). Threaded post-construction so the `with_options` signature is
-    /// unchanged.
+    /// config).
     pub(crate) fn with_finalization_policies(
         mut self,
         policies: BackendFinalizationPolicies,
@@ -990,7 +988,7 @@ impl ReqwestUpstreamClient {
         header_timeout: Option<Duration>,
     ) -> AppResult<UpstreamStream> {
         // First attempt. On a non-2xx whose body indicates a context/completion
-        // token-limit overflow, shrink `max_completion_tokens` and retry ONCE.
+        // token-limit overflow, shrink `max_completion_tokens` and retry once.
         // This happens before any SSE chunk is parsed/yielded downstream, so it
         // can never duplicate already-streamed tokens, and it stays inside the
         // leaf client so the failover/routing layers never see a context-limit
@@ -1012,7 +1010,7 @@ impl ReqwestUpstreamClient {
             let mut retried = request.clone();
             retried.max_output_tokens = Some(retry.max_completion_tokens);
             // The reduced budget lives on the typed `max_output_tokens` field
-            // (serialized as `max_tokens`). Any max-token ALIAS that flowed into
+            // (serialized as `max_tokens`). Any max-token alias that flowed into
             // `extra_body` (`max_tokens`, `max_completion_tokens`,
             // `max_output_tokens`) would serialize alongside and let the upstream
             // honor the stale oversized value, defeating the retry. Mirror the
@@ -1232,7 +1230,7 @@ impl ReqwestUpstreamClient {
     ) -> AppResult<UpstreamStream> {
         self.refuse_unreachable()?;
         let url = self.endpoint_url("chat/completions")?;
-        // Finalize at THIS leaf: the single point that sees the FINAL provider
+        // Finalize at this leaf: the single point that sees the final provider
         // model after routing/failover/exposed-alias remap, with provider kwargs
         // already merged by `request_for_provider`. Resolves the per-model
         // `upstream_chat_kwargs` (global base + per-model) + `template_family`
@@ -1830,7 +1828,7 @@ impl RoutingUpstreamClient {
         Self::with_routes(providers, Vec::new(), Vec::new())
     }
 
-    /// Construct with ad-hoc model routes (G7). `route_providers` are the
+    /// Construct with ad-hoc model routes. `route_providers` are the
     /// synthetic upstreams; `routes` map request-model names/globs to them and
     /// must reference valid `route_provider_index` values.
     pub fn with_routes(
@@ -1994,7 +1992,7 @@ impl RoutingUpstreamClient {
                 }
             }
         };
-        // With ad-hoc routes (G7), an empty union is still a usable catalog:
+        // With ad-hoc routes, an empty union is still a usable catalog:
         // routes resolve by name without a model list. Only error when there
         // are neither catalog models nor routes to dispatch to.
         if catalog.union_ids.is_empty() && self.routes.is_empty() {
@@ -2093,7 +2091,7 @@ impl RoutingUpstreamClient {
 }
 
 impl RoutingModelCatalog {
-    /// Resolve a request model to a dispatch target. Precedence (G7):
+    /// Resolve a request model to a dispatch target. Precedence:
     /// 1. exact catalog model id (an exact id always wins),
     /// 2. exact ad-hoc route name,
     /// 3. glob ad-hoc route name (first match wins on overlap),
@@ -2209,7 +2207,7 @@ impl RoutingModelCatalog {
     }
 }
 
-/// Log a request-model rewrite at a level reflecting WHY it happened. A
+/// Log a request-model rewrite at a level reflecting why it happened. A
 /// `Default` match means the requested model was not served by any upstream —
 /// the operator likely loaded a different model than clients ask for, so it goes
 /// to WARN. Expected normalizations (canonical-key) and ad-hoc routes stay at
@@ -2303,8 +2301,8 @@ fn register_routing_model(
     {
         provider_candidates.push(candidate.clone());
     }
-    // Preserve the per-provider context limit for G3 budgeting (T9). Synthetic
-    // bare-string entries (no object body) carry no limit ⇒ None.
+    // Preserve the per-provider context limit for pre-flight budgeting.
+    // Synthetic bare-string entries (no object body) carry no limit ⇒ None.
     if let Value::Object(map) = &entry
         && let Some(limit) = entry_context_limit(map)
     {
@@ -2314,8 +2312,7 @@ fn register_routing_model(
     if seen_union_ids.insert(model_id.clone()) {
         // Capture the first-seen entry's context limit alongside the union id,
         // so the union catalog is parsed once here instead of being reparsed
-        // from `union_entries` in `supported_model_catalog`. Reads the SAME
-        // `entry_context_limit` over the SAME first-seen entry.
+        // from `union_entries` in `supported_model_catalog`.
         if let Value::Object(map) = &entry
             && let Some(limit) = entry_context_limit(map)
         {
@@ -2391,7 +2388,7 @@ impl UpstreamClient for FailoverUpstreamClient {
             .collect()
     }
 
-    /// Typed plan: a failover chain has one candidate per provider. ALL
+    /// Typed plan: a failover chain has one candidate per provider. All
     /// providers are enumerated, whatever their current health: any of them may
     /// serve the request. Context limits are `None` (a failover chain does not
     /// track per-provider context windows, so budgeting no-ops).
@@ -2849,17 +2846,15 @@ fn timeout_proxy_body(
     })
 }
 
-/// Resolved per-model finalization policies, built ONCE from config and shared
-/// (cheap `Arc` clone) across all leaf clients. Each map is keyed by the FINAL
-/// resolved model id (profile name); the leaf looks up the policy for the model
-/// it actually POSTs to (post routing/failover/exposed-alias remap), so a
-/// routed/failover target gets its OWN model's family/kwargs/effort vocabulary
-/// rather than the request alias's (T1).
+/// Resolved per-model finalization policies, built once from config and shared
+/// (cheap `Arc` clone) across all leaf clients. Each map is keyed by profile
+/// name; the leaf looks up the policy for the model it actually POSTs to (after
+/// routing/failover/exposed-alias remap), so a routed/failover target gets its
+/// own model's family/kwargs/effort vocabulary rather than the request alias's.
 ///
-/// This is the typed successor to the engine's pre-routing resolution: the
-/// engine no longer threads `template_family` / `upstream_chat_kwargs` down the
-/// wire DTO, and `ChatCompletionRequest` carries no `#[serde(skip)]` side-channel
-/// fields. The leaf is the single point that knows the FINAL `request.model`.
+/// The policies are resolved at the leaf rather than in the engine because the
+/// leaf is the single point that knows the final `request.model`. The wire DTO
+/// `ChatCompletionRequest` carries none of them.
 #[derive(Clone, Default, Debug)]
 pub struct BackendFinalizationPolicies {
     /// Names of the configured model profiles other than the `"*"` wildcard.
@@ -2870,12 +2865,12 @@ pub struct BackendFinalizationPolicies {
     pub effort: Arc<std::collections::BTreeMap<String, crate::config::ReasoningEffortPolicy>>,
     /// Per-model `template_family` override (normalized `kimi`/`deepseek`).
     pub template_family: Arc<std::collections::BTreeMap<String, String>>,
-    /// GLOBAL `template_family` fallback (normalized), applied when no per-model
-    /// policy matches the FINAL model.
+    /// Global `template_family` fallback (normalized), applied when no per-model
+    /// policy matches the final model.
     pub global_template_family: Option<String>,
     /// Per-model extends-merged `upstream_chat_kwargs`.
     pub upstream_chat_kwargs: Arc<std::collections::BTreeMap<String, JsonMap<String, Value>>>,
-    /// GLOBAL `upstream_chat_kwargs` (base layer), merged under the per-model
+    /// Global `upstream_chat_kwargs` (base layer), merged under the per-model
     /// policy at the leaf.
     pub global_upstream_chat_kwargs: Arc<JsonMap<String, Value>>,
 }
@@ -2885,7 +2880,7 @@ impl BackendFinalizationPolicies {
     /// `template_family` override, and `upstream_chat_kwargs` (global base +
     /// per-model). Built once at startup and shared (cheap `Arc` clone) across
     /// all leaf clients. `pub` so the test harness builds the same policies the
-    /// production leaf receives (T1).
+    /// production leaf receives.
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self {
             profile_names: Arc::new(
@@ -2904,7 +2899,7 @@ impl BackendFinalizationPolicies {
         }
     }
 
-    /// The reasoning-effort policy of the profile that applies to the FINAL
+    /// The reasoning-effort policy of the profile that applies to the final
     /// provider `model` (see [`policy_for_model`]).
     pub(crate) fn effort_policy(
         &self,
@@ -2913,7 +2908,7 @@ impl BackendFinalizationPolicies {
         policy_for_model(&self.profile_names, &self.effort, model)
     }
 
-    /// Resolve the `template_family` override for the FINAL provider `model`:
+    /// Resolve the `template_family` override for the final provider `model`:
     /// the value of the profile that applies to it (see [`policy_for_model`]),
     /// else the global fallback. `None` means sniff the model id instead.
     pub(crate) fn resolve_family_override(&self, model: &str) -> Option<String> {
@@ -2922,7 +2917,7 @@ impl BackendFinalizationPolicies {
             .or_else(|| self.global_template_family.clone())
     }
 
-    /// The extends-merged `upstream_chat_kwargs` for the FINAL provider `model`:
+    /// The extends-merged `upstream_chat_kwargs` for the final provider `model`:
     /// the kwargs of the profile that applies to it (see [`policy_for_model`])
     /// layered over the global base (the profile wins on conflict). Empty when
     /// neither applies.
@@ -2937,8 +2932,8 @@ impl BackendFinalizationPolicies {
     }
 }
 
-/// The attribute `map` holds for the profile that applies to the FINAL provider
-/// `model`. The profile is chosen among ALL named profiles (`profile_names`),
+/// The attribute `map` holds for the profile that applies to the final provider
+/// `model`. The profile is chosen among all named profiles (`profile_names`),
 /// not only those that set the attribute: the one whose name is `model` exactly
 /// (case-sensitive), else the one sharing its canonical key
 /// (case/punctuation-insensitive) when exactly one does — two would make the
@@ -2985,26 +2980,27 @@ impl ServingProvider {
     }
 }
 
-/// Leaf-boundary wrapper carrying finalization metadata that does NOT belong on
-/// the wire DTO `ChatCompletionRequest`. Built at the leaf boundary (in the
-/// engine, before dispatch) from per-model policies keyed by the FINAL
-/// `request.model` after routing/failover rewrite. Never crosses a serde
-/// boundary (no serde derives; it is not serialized to the wire).
+/// Wrapper carrying finalization metadata that does not belong on the wire DTO
+/// `ChatCompletionRequest`. Built by the engine before dispatch and finalized
+/// at the leaf from per-model policies keyed by the final `request.model` after
+/// routing/failover rewrite. Never crosses a serde boundary (no serde derives;
+/// it is not serialized to the wire).
 ///
 /// `pub` only because the `pub UpstreamClient` trait's `stream_chat_completion`
 /// takes it (and `Gateway::upstream_client()` returns `Arc<dyn UpstreamClient>`
 /// publicly, so the trait is `pub`). The crate is a binary gateway with no
 /// external consumer; the wrapper is an internal seam, not a public API surface.
 ///
-/// `client_chat_template_kwargs` is the client's EXPLICIT `chat_template_kwargs`
-/// (from the inbound request `extra_body`), captured PRE-MERGE. It is NOT
-/// re-derivable at the leaf: by the time the leaf runs, `request.extra_body[
-/// "chat_template_kwargs"]` already contains global+profile+provider merges, and
-/// re-asserting that blend over the forced family default would regress leak
-/// prevention (a provider/global `thinking:false` would clobber Kimi's forced
-/// `thinking:true`). Threading the pure client value lets the leaf re-overlay
-/// ONLY the client's keys so an explicit client value still wins over the family
-/// default (precedence: config < family < effort-map < client).
+/// `client_chat_template_kwargs` is the client's explicit `chat_template_kwargs`
+/// (from the inbound request `extra_body`), captured before any merge. It is not
+/// re-derivable at the leaf: by the time the family default is applied,
+/// `request.extra_body["chat_template_kwargs"]` already contains the global,
+/// profile and provider merges, and re-asserting that blend over the forced
+/// family default would defeat leak prevention (a provider/global
+/// `thinking:false` would clobber Kimi's forced `thinking:true`). Threading the
+/// pure client value lets the leaf re-overlay only the client's keys so an
+/// explicit client value still wins over the family default (precedence:
+/// config < family < effort-map < client).
 ///
 /// `response_id` is the response's `resp_{uuid}` id and `serving` the shared
 /// [`ServingProvider`] slot. Production sets them only at the engine's
@@ -3056,32 +3052,31 @@ impl BackendChatRequest {
 
 /// Backend chat-template contract a model speaks. vLLM/SGLang expose
 /// reasoning through different `chat_template_kwargs` per model family, so we
-/// inject the right knobs (G2). Mirrors claude-relay `backend.py`.
+/// inject the right knobs.
 ///
-/// Detection + injection live HERE, in the upstream client, rather than in the
+/// Detection + injection live in the upstream client rather than in the
 /// engine: routing/failover/exposed-alias paths rewrite the actual provider
-/// model AFTER the engine resolves its model (`request_for_provider` /
-/// `RoutingUpstreamClient::stream_chat_completion`). Sniffing the family from
-/// the engine's model would send e.g. Kimi kwargs to a DeepSeek fallback (or
-/// none to a Kimi fallback). The leaf is the single point that always sees the
-/// FINAL `request.model` with provider `upstream_chat_kwargs` already merged.
+/// model after the engine resolves its model (`request_for_provider` /
+/// `RoutingUpstreamClient::stream_chat_completion_with_timeout`). Sniffing the
+/// family from the engine's model would send e.g. Kimi kwargs to a DeepSeek
+/// fallback (or none to a Kimi fallback). The leaf is the single point that
+/// always sees the final `request.model` with provider `upstream_chat_kwargs`
+/// already merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModelFamily {
     Kimi,
     DeepSeek,
 }
 
-/// Resolve the backend family for the FINAL provider model. An explicit
+/// Resolve the backend family for the final provider model. An explicit
 /// `template_family` override (already normalized to `kimi`/`deepseek`) wins;
 /// otherwise sniff the model id case-insensitively. The concrete provider model
 /// is authoritative — a stale configured `upstream_model`, an exposed alias, or
-/// a failover remap must not push real DeepSeek traffic through Kimi mutation
-/// (claude-relay lesson, now enforced at the layer that knows the real model).
+/// a failover remap must not push real DeepSeek traffic through Kimi mutation.
 ///
-/// Unlike claude-relay (which defaults unrecognized names to DeepSeek),
-/// llmconduit returns `None` for anything unrecognized: the gateway serves
-/// arbitrary OpenAI-compatible upstreams (glm, qwen, gpt, ...), and injecting
-/// DeepSeek `enable_thinking` into those would be a regression.
+/// Returns `None` for anything unrecognized: the gateway serves arbitrary
+/// OpenAI-compatible upstreams (glm, qwen, gpt, ...), which must not receive
+/// DeepSeek's `enable_thinking`.
 pub(crate) fn detect_model_family(
     resolved_model: &str,
     family_override: Option<&str>,
@@ -3102,23 +3097,23 @@ pub(crate) fn detect_model_family(
 }
 
 /// Finalize the chat request the backend will receive, at the leaf — the single
-/// point that knows the FINAL provider `model` after routing/failover/exposed-
+/// point that knows the final provider `model` after routing/failover/exposed-
 /// alias remap. Resolves and applies that model's `upstream_chat_kwargs` (global
 /// base + per-model policy, request-wins), its `template_family` override (per-
 /// model policy else global), its reasoning-effort policy, then injects family
-/// `chat_template_kwargs`. `request.reasoning_effort` arrives RAW (lowering does
-/// not clamp); here it is either MAPPED or clamped.
+/// `chat_template_kwargs`. `request.reasoning_effort` arrives raw (lowering does
+/// not clamp); here it is either mapped or clamped.
 ///
-/// MAPPED: the per-model `reasoning_effort_map` produces a fragment, so the
-/// top-level field is CLEARED (the fragment relays effort via
+/// Mapped: the per-model `reasoning_effort_map` produces a fragment, so the
+/// top-level field is cleared (the fragment relays effort via
 /// chat_template_kwargs; a leftover top-level value would be ignored by GLM or
-/// seed a contradictory DeepSeek setdefault), then the fragment is applied AFTER
+/// seed a contradictory DeepSeek setdefault), then the fragment is applied after
 /// family so it overrides family defaults.
 ///
-/// UNMAPPED: clamped to the OpenAI-compatible `none`/`low`/`high` vocabulary.
+/// Unmapped: clamped to the OpenAI-compatible `none`/`low`/`high` vocabulary.
 ///
-/// The G3 estimate omits `reasoning_effort` entirely, so neither clearing nor
-/// clamping here perturbs the pre-flight lower bound.
+/// The engine's pre-flight input-token estimate omits `reasoning_effort`
+/// entirely, so neither clearing nor clamping here perturbs its lower bound.
 ///
 /// `pub` so the integration-test mock upstreams mirror the production leaf.
 pub fn finalize_request_for_backend(
@@ -3129,10 +3124,9 @@ pub fn finalize_request_for_backend(
     // 1. Per-model `upstream_chat_kwargs` (global base + per-model policy),
     //    gap-filling into `extra_body` (request-wins: keys already set by the
     //    engine's request-extra merge or by `request_for_provider`'s provider
-    //    kwargs are preserved). This replaces the engine's pre-routing
-    //    `build_upstream_extra_body` defaults (T1): the leaf now resolves kwargs
-    //    against the FINAL model, so a routed/failover cross-family target gets
-    //    its OWN kwargs, not the alias's.
+    //    kwargs are preserved). The kwargs are resolved against the final
+    //    model, so a routed/failover cross-family target gets its own kwargs,
+    //    not the alias's.
     merge_chat_kwargs_gap_fill(request, &policies.resolve_chat_kwargs(&request.model));
     // 2. Reasoning effort: map (→ fragment, top-level cleared) or clamp.
     let effort_policy = policies.effort_policy(&request.model);
@@ -3162,7 +3156,7 @@ pub fn finalize_request_for_backend(
         clamp_reasoning_effort(request.reasoning_effort.as_deref())
     };
     backend.thinking_override = effective_thinking;
-    // 3. Family kwargs from the FINAL model + resolved override.
+    // 3. Family kwargs from the final model + resolved override.
     apply_family_chat_template_kwargs(backend, policies);
     // 4. Effort fragment after family (effort-map > family default).
     if let Some(fragment) = fragment {
@@ -3229,23 +3223,23 @@ fn apply_profile_thinking_kwarg(
 }
 
 /// Merge `upstream_chat_kwargs` `defaults` into the request `extra_body` with
-/// REQUEST-WINS semantics. The single gap-fill helper shared by BOTH the
+/// request-wins semantics. The single gap-fill helper shared by both the
 /// leaf-finalize path (`finalize_request_for_backend`, per-model kwargs) and the
 /// provider-fallback path (`request_for_provider`, provider kwargs): a key
 /// already explicitly set on the request (typed field or `extra_body`) is
 /// preserved; a configured default fills the gap. Deep-merge nested objects so a
 /// configured object composes with a request object rather than clobbering
-/// sibling keys. The max-token-alias skip is ALWAYS applied (no-op when the
+/// sibling keys. The max-token-alias skip is always applied (no-op when the
 /// client expressed no alias), so the alias-collision guard protects both paths.
 fn merge_chat_kwargs_gap_fill(
     request: &mut ChatCompletionRequest,
     defaults: &JsonMap<String, Value>,
 ) {
     // Max-token aliases (`max_tokens`/`max_output_tokens`/`max_completion_tokens`)
-    // are ONE logical knob. If the client expressed ANY of them (typed
-    // `max_output_tokens` OR an alias in `request.extra_body`), skip ALL of them
+    // are one logical knob. If the client expressed any of them (typed
+    // `max_output_tokens` or an alias in `request.extra_body`), skip all of them
     // from the configured defaults so a stale config alias cannot land alongside
-    // the explicit request value and shadow it (mirrors the engine's pre-T1
+    // the explicit request value and shadow it (mirrors the engine's
     // `remove_defaults_shadowed_by_request_extra`).
     let max_token_requested = request.max_output_tokens.is_some()
         || MAX_TOKEN_ALIAS_KEYS
@@ -3287,7 +3281,7 @@ fn clamp_reasoning_effort(effort: Option<&str>) -> Option<String> {
     Some(clamped.to_string())
 }
 
-/// Resolve the reasoning-effort fragment for the FINAL provider `model` and the
+/// Resolve the reasoning-effort fragment for the final provider `model` and the
 /// raw client effort level, or `None` when the model has no policy or the level
 /// (after defaulting) is not mapped. The policy is the one
 /// [`BackendFinalizationPolicies::effort_policy`] selects for the model.
@@ -3311,11 +3305,11 @@ pub(crate) fn reasoning_effort_fragment(
 
 /// Apply a resolved reasoning-effort `fragment` to the request at the leaf, with
 /// precedence config < family < effort-map < client. The fragment is deep-merged
-/// PREFER-SOURCE into `extra_body` (so it OVERRIDES configured/family defaults
-/// already present in `chat_template_kwargs`, fixing the case where a static
-/// configured default would otherwise block a per-request mapping), then the
-/// client's own explicit `chat_template_kwargs` are re-asserted so an inbound
-/// client value still wins. Call AFTER `apply_family_chat_template_kwargs`.
+/// prefer-source into `extra_body` (so it overrides configured/family defaults
+/// already present in `chat_template_kwargs`; a static configured default must
+/// not block a per-request mapping), then the client's own explicit
+/// `chat_template_kwargs` are re-asserted so an inbound client value still
+/// wins. Call after `apply_family_chat_template_kwargs`.
 pub fn apply_reasoning_effort_fragment(backend: &mut BackendChatRequest, fragment: &Value) {
     let Value::Object(fragment) = fragment else {
         return;
@@ -3346,10 +3340,10 @@ pub fn apply_reasoning_effort_fragment(backend: &mut BackendChatRequest, fragmen
 }
 
 /// Inject family-specific `chat_template_kwargs` into the request `extra_body`
-/// from the FINAL provider model + resolved `template_family` override. Composes
+/// from the final provider model + resolved `template_family` override. Composes
 /// with (does not clobber) the already-merged configured/provider
 /// `upstream_chat_kwargs`, and re-overlays the client's explicit
-/// `chat_template_kwargs` last so an explicit request value still WINS over a
+/// `chat_template_kwargs` last so an explicit request value still wins over a
 /// forced family default. A no-op when the family is unrecognized.
 ///
 /// Public so the integration test harness's mock upstream can mirror the
@@ -3380,8 +3374,8 @@ pub fn apply_family_chat_template_kwargs(
         }
     };
     write_family_kwargs(kwargs, family, &reasoning_effort, thinking_override);
-    // Request-supplied keys win over the forced family default (AGENTS.md:
-    // request `extra_body` beats configured/injected defaults). Deep-merge so a
+    // Request-supplied keys win over the forced family default (request
+    // `extra_body` beats configured/injected defaults). Deep-merge so a
     // nested client object overlays the already-merged family/provider object
     // leaf-by-leaf (client wins on conflicts) instead of clobbering sibling keys
     // that came from the deep-merge of configured/provider defaults.
@@ -3429,18 +3423,18 @@ pub(crate) fn write_family_kwargs(
     match family {
         ModelFamily::Kimi => {
             // Kimi K2 templates read `thinking`/`preserve_thinking` (bools),
-            // NOT the DeepSeek vars. Strip the DeepSeek-only keys so a stale
+            // not the DeepSeek vars. Strip the DeepSeek-only keys so a stale
             // configured default for the wrong family can't leak through.
             for key in ["enable_thinking", "clear_thinking", "reasoning_effort"] {
                 kwargs.remove(key);
             }
-            // Force thinking ON unconditionally — even when the client did not
+            // Force thinking on unconditionally — even when the client did not
             // request reasoning. With `thinking=false` the vLLM kimi parser
             // falls through to the identity parser and leaks the raw chain of
             // thought (plus a stray `</think>`) into `content`. `thinking=true`
             // routes it to `delta.reasoning`, which response adapters forward in
             // their protocol-native reasoning shape. This intentionally
-            // OVERRIDES a configured default; an explicit request
+            // overrides a configured default; an explicit request
             // `chat_template_kwargs.thinking` still wins (re-overlaid after).
             kwargs.insert("thinking".to_string(), Value::Bool(true));
             kwargs.insert("preserve_thinking".to_string(), Value::Bool(true));
@@ -3490,7 +3484,7 @@ fn chat_request_field_is_set(request: &ChatCompletionRequest, key: &str) -> bool
 
 /// Max-token alias keys that can coexist with the typed `max_output_tokens`
 /// field inside the flattened `extra_body`. The engine treats these as one
-/// logical knob (`engine.rs` `remove_*` helpers); the leaf shrink-and-retry
+/// logical knob when it drops shadowed defaults; the leaf shrink-and-retry
 /// must strip all of them so a stale oversized alias cannot override the
 /// reduced typed `max_tokens` on the retried request.
 pub(crate) const MAX_TOKEN_ALIAS_KEYS: [&str; 3] =
@@ -3628,17 +3622,14 @@ fn context_retry_completion_budget(
 /// vLLM/SGLang output-only limit:
 /// `max_completion_tokens=X cannot be greater than max_model_len=Y`.
 ///
-/// Mirrors the reference regex
-/// `max_completion_tokens\s*=\s*([\d,]+).*?max_model_len\D*([\d,]+)`
-/// (claude-relay `server._context_overflow_retry_from_error`), with the literal
-/// `cannot be greater than` comparison pinned BETWEEN the two anchored fields.
-/// The reference's bare `.*?` would also match an unrelated validation body
-/// that merely names both fields with numbers (e.g. "max_completion_tokens=N is
-/// not allowed together with max_model_len=N"); requiring the actual overflow
-/// comparison — the exact wording this shape always carries — rejects that
-/// false positive while still matching every genuine overflow. Group 1 =
-/// requested completion tokens (presence enforces the shape), group 2 =
-/// `max_model_len` (the ctx limit).
+/// The literal `cannot be greater than` comparison is pinned between the two
+/// anchored fields. A bare `.*?` there would also match an unrelated validation
+/// body that merely names both fields with numbers (e.g.
+/// "max_completion_tokens=N is not allowed together with max_model_len=N");
+/// requiring the actual overflow comparison — the exact wording this shape
+/// always carries — rejects that false positive while still matching every
+/// genuine overflow. Group 1 = requested completion tokens (presence enforces
+/// the shape), group 2 = `max_model_len` (the ctx limit).
 static COMPLETION_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?is)max_completion_tokens\s*=\s*([\d,]+).*?cannot be greater than.*?max_model_len\D*([\d,]+)",
@@ -3650,13 +3641,11 @@ static COMPLETION_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `maximum context length is X. However, you requested Y output tokens and
 /// your prompt contains [at least] Z input tokens`.
 ///
-/// Mirrors the reference regex
-/// `maximum context length is\s*([\d,]+).*?requested\s*([\d,]+)\s*output tokens
-/// .*?prompt contains(?P<lower_bound>\s+at least)?\s*([\d,]+)\s*input tokens`.
 /// The tight `requested\s*([\d,]+)\s*output tokens` adjacency (only whitespace
 /// between `requested`, the number and `output tokens`) is what rejects bodies
 /// that merely contain the bare words out of shape. Group 1 = ctx limit,
-/// `lower_bound` = the optional ` at least` qualifier, group 3 = input tokens.
+/// group 2 = requested output tokens, group 3 (named `lower_bound`) = the
+/// optional ` at least` qualifier, group 4 = input tokens.
 static VLLM_COMBINED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?is)maximum context length is\s*([\d,]+).*?requested\s*([\d,]+)\s*output tokens.*?prompt contains(?P<lower_bound>\s+at least)?\s*([\d,]+)\s*input tokens",
@@ -3670,11 +3659,8 @@ static VLLM_COMBINED_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// The canonical OpenAI wording uses `in the prompt` rather than `in the
 /// messages`.
 ///
-/// Mirrors the reference regex
-/// `maximum context length is\s*([\d,]+).*?requested\s*([\d,]+)\s*tokens.*?
-/// \(([\d,]+)\s*in (?:the )?(?:messages|prompt).*?([\d,]+)\s*in (?:the )?
-/// (?:completion|output)`. The literal `\(` before the input count and the
-/// tight `requested\s*([\d,]+)\s*tokens` adjacency, plus the required
+/// The literal `\(` before the input count and the tight
+/// `requested\s*([\d,]+)\s*tokens` adjacency, plus the required
 /// `... in the completion` half, reject bodies that only echo the input-side
 /// phrase or carry the clauses out of order. Group 1 = ctx limit, group 3 =
 /// input tokens.
@@ -3690,19 +3676,14 @@ static OPENAI_COMPATIBLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// tokens. You requested a total of Y tokens: Z tokens from the input messages
 /// and W tokens for the completion`.
 ///
-/// Mirrors the reference regex
-/// `maximum context length of\s*([\d,]+)\s*tokens.*?requested a total of
-/// \s*([\d,]+)\s*tokens.*?([\d,]+)\s*tokens from (?:the )?
-/// (?:input messages|messages|prompt).*?([\d,]+)\s*tokens for (?:the )?
-/// (?:completion|output)`, hardened (like the other shapes) with this shape's
-/// DISTINCTIVE LEADING LITERAL `requested token count exceeds`. That phrase is
-/// the unique opening sentence this overflow always carries; an unrelated 4xx
-/// that merely echoes the generic `maximum context length of …` +
-/// `requested a total of N tokens` anchors (e.g. a validation/diagnostics body
-/// rejecting some other field) does NOT contain it. Requiring it before the
-/// anchors rejects that false positive (Codex round 6: the regex rewrite had
-/// dropped this literal an earlier round added) while still matching every
-/// genuine overflow. Group 1 = ctx limit, group 3 = input tokens.
+/// The pattern opens with this shape's distinctive leading literal
+/// `requested token count exceeds`. That phrase is the unique opening sentence
+/// this overflow always carries; an unrelated 4xx that merely echoes the
+/// generic `maximum context length of …` + `requested a total of N tokens`
+/// anchors (e.g. a validation/diagnostics body rejecting some other field)
+/// does not contain it. Requiring it before the anchors rejects that false
+/// positive while still matching every genuine overflow. Group 1 = ctx limit,
+/// group 3 = input tokens.
 static REQUESTED_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?is)requested token count exceeds.*?maximum context length of\s*([\d,]+)\s*tokens.*?requested a total of\s*([\d,]+)\s*tokens.*?([\d,]+)\s*tokens from (?:the )?(?:input messages|messages|prompt).*?([\d,]+)\s*tokens for (?:the )?(?:completion|output)",
@@ -3710,10 +3691,10 @@ static REQUESTED_TOTAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("requested-total overflow regex is valid")
 });
 
-/// Coarse, deterministic CONSERVATIVE lower-bound estimate of the input tokens
+/// Coarse, deterministic, conservative lower-bound estimate of the input tokens
 /// the leaf POSTs for `request`, mirroring `engine::estimate_input_tokens`.
-/// Used only by the G1 reactive retry's `COMPLETION_LIMIT_RE` shape (an
-/// output-only `max_model_len` error that reports the context window but NOT
+/// Used only by the shrink-and-retry's `COMPLETION_LIMIT_RE` shape (an
+/// output-only `max_model_len` error that reports the context window but not
 /// the prompt size); without it the retry budget would be `ctx_limit - margin`,
 /// ignoring the prompt and re-overflowing. `ceil(serialized_bytes / 4)` is the
 /// same ~4-bytes-per-token heuristic the engine uses — not a tokenizer. It
@@ -3736,11 +3717,8 @@ fn estimate_leaf_input_tokens(request: &ChatCompletionRequest) -> i64 {
 /// leaf upstream path passes a local estimate from the sanitized request (see
 /// [`estimate_leaf_input_tokens`]).
 ///
-/// Classification uses the SAME anchored regexes the reference implementation
-/// uses (`server._context_overflow_retry_from_error`, tests
-/// `test_non_200_retry_*`): each shape is matched by a precompiled
-/// [`Regex`] that mirrors the reference pattern exactly, and token counts are
-/// extracted from the capture groups (commas stripped before parsing).
+/// Each shape is matched by a precompiled anchored [`Regex`], and token counts
+/// are extracted from the capture groups (commas stripped before parsing).
 pub fn classify_context_overflow(
     error_body: &str,
     min_completion_tokens: i64,
@@ -3812,7 +3790,7 @@ pub fn classify_context_overflow(
 }
 
 /// Parse a comma-grouped integer token count from a regex capture (e.g.
-/// "202,752" -> 202752). Mirrors the reference `_parse_token_count`.
+/// "202,752" -> 202752).
 fn parse_token_count(group: &str) -> i64 {
     group
         .chars()
@@ -3830,14 +3808,14 @@ async fn stream_success_response(
     response: reqwest::Response,
     max_sse_frame_bytes: usize,
 ) -> AppResult<UpstreamStream> {
-    // Bound the upstream SSE read BEFORE `eventsource()` parses it (G6). The
-    // `eventsource-stream` 0.2 parser accumulates bytes into an internal
+    // Bound the upstream SSE read before `eventsource()` parses it. The
+    // `eventsource-stream` parser accumulates bytes into an internal
     // `String`/`Vec` buffer and only flushes on an event boundary (a blank
     // line); a hostile/buggy upstream streaming an oversized or never-terminated
     // frame would grow that buffer without bound (OOM). `bounded_sse_byte_stream`
     // caps the bytes accumulated since the last boundary and surfaces a clean
     // `AppError` before the parser can over-accumulate. The configured request-body
-    // cap in `http.rs` is inbound-only and does NOT cover this response path.
+    // cap in `http.rs` is inbound-only and does not cover this response path.
     let bounded = bounded_sse_byte_stream(response.bytes_stream(), max_sse_frame_bytes);
     let stream = bounded.eventsource().filter_map(|result| async move {
         match result {
@@ -4027,10 +4005,9 @@ fn single_model_entry(model: &str) -> Value {
 }
 
 /// Parse the upstream model catalog (id + optional context length) from a
-/// `/v1/models` body in a SINGLE pass. Preserves the existing id behavior: bare
-/// string entries are ids with no context length; object entries take their
-/// `id` and, if present, the first positive context-length field. Entries
-/// without an `id` are skipped.
+/// `/v1/models` body in a single pass: bare string entries are ids with no
+/// context length; object entries take their `id` and, if present, the first
+/// positive context-length field. Entries without an `id` are skipped.
 pub(crate) fn extract_supported_model_catalog(body: &Value) -> Vec<UpstreamModelEntry> {
     model_entries_from_body(body)
         .iter()
@@ -4054,7 +4031,7 @@ pub(crate) fn extract_supported_model_catalog(body: &Value) -> Vec<UpstreamModel
 /// First positive integer among the context-length keys the Anthropic
 /// `/v1/models` reshape uses (`http.rs`): `max_input_tokens`, `context_length`,
 /// `context_window`, `max_context_length`, `max_model_len`. Single source for
-/// G3 context budgeting and the routing union parse.
+/// pre-flight context budgeting and the routing union parse.
 fn entry_context_limit(map: &serde_json::Map<String, Value>) -> Option<i64> {
     [
         "max_input_tokens",
@@ -4080,10 +4057,11 @@ fn model_entries_from_body(body: &Value) -> Vec<Value> {
     }
 }
 
-/// `pub` so the G3 test oracle (`tests/port_server.rs`) can independently
-/// normalize a recorded request through the SAME terminal leaf transform the
-/// estimator uses, without calling the production estimator (T9: breaks the
-/// self-referential oracle, G3 MEDIUM #19).
+/// The last transform a chat request gets before it is serialized for the
+/// upstream: a no-op `tool_choice` is dropped, message content is normalized,
+/// and tool-call arguments are stringified. `pub` so the integration tests can
+/// normalize a recorded request through the same transform the engine's
+/// input-token estimator uses, without calling the estimator itself.
 pub fn sanitize_chat_request(
     mut request: ChatCompletionRequest,
     flatten_content: bool,
@@ -4156,12 +4134,12 @@ fn truncate_for_error(s: &str, max: usize) -> String {
     }
 }
 
-/// Redact image `data:`/signed URLs from an upstream RESPONSE error body, then
+/// Redact image `data:`/signed URLs from an upstream response error body, then
 /// truncate it for an `AppError`/log message. A provider that echoes an image
 /// request can mirror the submitted `data:` bytes or a signed image URL back in
 /// its 4xx/5xx body; without this they would leak through `response.failed`
-/// and failover logs (AGENTS.md redact rule). Redaction runs BEFORE truncation
-/// so a split image URI cannot survive at the truncation boundary.
+/// and failover logs. Redaction runs before truncation so a split image URI
+/// cannot survive at the truncation boundary.
 fn redact_and_truncate_error_body(body: &str, max: usize) -> String {
     truncate_for_error(&crate::redaction::redact_image_uris(body), max)
 }
@@ -4281,7 +4259,7 @@ mod tests {
         );
     }
 
-    // --- G2: family detection + chat_template_kwargs injection at the leaf ---
+    // --- Family detection + chat_template_kwargs injection at the leaf ---
 
     use super::BackendChatRequest;
     use super::BackendFinalizationPolicies;
@@ -4297,7 +4275,7 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    /// Minimal request for family-injection tests. `model` is the FINAL provider
+    /// Minimal request for family-injection tests. `model` is the final provider
     /// model the leaf sees (after any routing/failover/alias rewrite).
     fn family_request(model: &str) -> ChatCompletionRequest {
         ChatCompletionRequest {
@@ -4352,8 +4330,8 @@ mod tests {
     }
 
     /// Wrap a family-request with optional client kwargs into the leaf wrapper.
-    /// TEST helper: passes `None` for both `response_id` and `serving`; only the
-    /// engine's production `BackendChatRequest::new` sets them.
+    /// Passes `None` for both `response_id` and `serving`; only the engine sets
+    /// them.
     fn family_backend(
         model: &str,
         client_kwargs: Option<JsonMap<String, Value>>,
@@ -4431,7 +4409,7 @@ mod tests {
                 ["enable_thinking"],
             json!(false)
         );
-        // Level not in the map -> None (engine keeps its clamped top-level effort).
+        // Level not in the map -> None (the leaf keeps the top-level effort).
         assert!(reasoning_effort_fragment(&p, "GLM-5.2-NVFP4-MTP", Some("medium")).is_none());
         // Unknown model -> None.
         assert!(reasoning_effort_fragment(&p, "other-model", Some("high")).is_none());
@@ -4450,8 +4428,8 @@ mod tests {
         use super::apply_reasoning_effort_fragment;
         let fragment = json!({"chat_template_kwargs": {"reasoning_effort": "high"}});
 
-        // A configured chat_template_kwargs default is OVERRIDDEN by the map
-        // (prefer-source), fixing the "config blocks the map" case.
+        // A configured chat_template_kwargs default is overridden by the map
+        // (prefer-source).
         let mut backend = family_backend("GLM-5.2-NVFP4-MTP", None);
         backend.request.extra_body.insert(
             "chat_template_kwargs".to_string(),
@@ -4464,7 +4442,7 @@ mod tests {
         );
         assert_eq!(kwargs_of(&backend.request)["sibling"], json!(1));
 
-        // An explicit CLIENT value wins over the map (client > effort-map).
+        // An explicit client value wins over the map (client > effort-map).
         let mut backend = family_backend(
             "GLM-5.2-NVFP4-MTP",
             Some(JsonMap::from_iter([(
@@ -4483,8 +4461,8 @@ mod tests {
     fn effort_fragment_survives_kimi_family_injection() {
         use super::apply_reasoning_effort_fragment;
         // Kimi injection wipes enable_thinking/reasoning_effort and forces
-        // thinking=true; applying the fragment AFTER family re-asserts the map's
-        // enable_thinking:false (fixes the Kimi-map-ignored finding).
+        // thinking=true; applying the fragment after family re-asserts the map's
+        // enable_thinking:false.
         let mut backend = family_backend("kimi-k2-instruct", None);
         apply_family_chat_template_kwargs(&mut backend, &empty_policies());
         assert_eq!(kwargs_of(&backend.request)["thinking"], json!(true));
@@ -4633,9 +4611,9 @@ mod tests {
         assert!(!kwargs.contains_key("reasoning_effort"));
     }
 
-    /// Finding 1: the FINAL provider model drives the family. A request that a
+    /// The final provider model drives the family. A request that a
     /// failover/exposed-alias path rewrote to a Kimi model gets Kimi kwargs for
-    /// THAT provider, even though the engine never saw "kimi".
+    /// that provider, even though the engine never saw "kimi".
     #[test]
     fn kimi_final_provider_model_gets_kimi_kwargs() {
         let mut backend = family_backend("kimi-k2-instruct", None);
@@ -4645,8 +4623,8 @@ mod tests {
         assert_eq!(kwargs["preserve_thinking"], json!(true));
     }
 
-    /// Finding 1 (negative): a DeepSeek FINAL provider model does NOT get the
-    /// Kimi `thinking` knob — the wrong-family kwargs cannot leak across.
+    /// A DeepSeek final provider model does not get the Kimi `thinking` knob —
+    /// the wrong-family kwargs cannot leak across.
     #[test]
     fn deepseek_final_provider_model_does_not_get_kimi_kwargs() {
         let mut backend = family_backend("deepseek-v3", None);
@@ -4661,9 +4639,9 @@ mod tests {
         );
     }
 
-    /// Finding 1 end-to-end through `request_for_provider`: a failover provider
-    /// that remaps the model to Kimi AND carries its own `upstream_chat_kwargs`
-    /// produces a request that, once the leaf injects, has BOTH the merged
+    /// End-to-end through `request_for_provider`: a failover provider that
+    /// remaps the model to Kimi and carries its own `upstream_chat_kwargs`
+    /// produces a request that, once the leaf injects, has both the merged
     /// provider kwarg and the Kimi family knobs (deep-merge, not clobber).
     #[test]
     fn request_for_provider_kimi_remap_then_inject_deep_merges() {
@@ -4690,7 +4668,7 @@ mod tests {
         let base = family_backend("glm-5.1", None);
         let mut provider_request = FailoverUpstreamClient::request_for_provider(&provider, &base);
         assert_eq!(provider_request.request.model, "kimi-k2-instruct");
-        // Leaf injects family from the FINAL (remapped) model.
+        // Leaf injects family from the final (remapped) model.
         apply_family_chat_template_kwargs(&mut provider_request, &empty_policies());
         let kwargs = kwargs_of(&provider_request.request);
         assert_eq!(kwargs["thinking"], json!(true));
@@ -4698,8 +4676,8 @@ mod tests {
         assert_eq!(kwargs["configured_only"], json!(true));
     }
 
-    /// U2 provider-fallback path: a typed client `stop` must beat a provider
-    /// `upstream_chat_kwargs.stop`, with NO `extra_body["stop"]`, driven through
+    /// Provider-fallback path: a typed client `stop` must beat a provider
+    /// `upstream_chat_kwargs.stop`, with no `extra_body["stop"]`, driven through
     /// the real `request_for_provider` call site (the shared gap-fill helper).
     #[test]
     fn request_for_provider_typed_stop_beats_provider_stop() {
@@ -4734,7 +4712,7 @@ mod tests {
         );
     }
 
-    /// U2 provider-fallback alias collision: the collapsed helper applies the
+    /// Provider-fallback alias collision: the shared gap-fill helper applies the
     /// max-token-alias skip on the fallback path too, so a provider
     /// `max_tokens` cannot land alongside a surviving client `max_completion_tokens`
     /// (the `/v1/responses` shape). Driven through `request_for_provider`.
@@ -4779,8 +4757,8 @@ mod tests {
         );
     }
 
-    /// Finding 1: an explicit client `chat_template_kwargs` value still WINS
-    /// over the forced family default, while non-conflicting forced keys remain.
+    /// An explicit client `chat_template_kwargs` value still wins over the
+    /// forced family default, while non-conflicting forced keys remain.
     #[test]
     fn client_chat_template_kwargs_win_over_forced_family_default() {
         let mut backend = family_backend(
@@ -4804,9 +4782,9 @@ mod tests {
         assert_eq!(kwargs["preserve_thinking"], json!(true));
     }
 
-    /// Finding 2: the client `chat_template_kwargs` re-overlay must DEEP-merge
-    /// over the already-deep-merged family/provider object. A nested client
-    /// object wins ONLY on its conflicting leaf; sibling keys placed there by the
+    /// The client `chat_template_kwargs` re-overlay must deep-merge over the
+    /// already-deep-merged family/provider object. A nested client object wins
+    /// only on its conflicting leaf; sibling keys placed there by the
     /// configured/provider deep-merge survive (a shallow `insert` would clobber
     /// the whole nested object and drop those siblings).
     #[test]
@@ -4862,9 +4840,9 @@ mod tests {
         );
     }
 
-    /// T1: the leaf resolves the `template_family` override from the FINAL
+    /// The leaf resolves the `template_family` override from the final
     /// provider model's policy (per-model, else global). A per-model policy
-    /// forces a family the model NAME does not sniff, so the right family kwargs
+    /// forces a family the model name does not sniff, so the right family kwargs
     /// apply to the model the provider actually receives — not the alias's.
     #[test]
     fn leaf_resolves_family_from_per_model_policy_on_final_model() {
@@ -4880,7 +4858,7 @@ mod tests {
             "no Kimi knob for deepseek"
         );
 
-        // An alias's policy does NOT bleed onto a different final model: the
+        // An alias's policy does not bleed onto a different final model: the
         // final model has its own policy, which wins.
         let policies = family_policies(&[("glm-alias", "kimi"), ("opaque-target", "deepseek")]);
         let mut backend = family_backend("opaque-target", None);
@@ -4893,9 +4871,9 @@ mod tests {
         );
     }
 
-    /// T1 (R1 F1): per-model family policy lookup is case-insensitive (exact
-    /// then canonical-key), mirroring `Config::model_profile`. A profile keyed
-    /// `Opaque-Target` matches a FINAL model `opaque-target`.
+    /// Per-model family policy lookup is case-insensitive (exact then
+    /// canonical-key), mirroring `Config::model_profile`. A profile keyed
+    /// `Opaque-Target` matches a final model `opaque-target`.
     #[test]
     fn leaf_family_policy_lookup_is_case_insensitive() {
         let policies = family_policies(&[("Opaque-Target", "deepseek")]);
@@ -4909,8 +4887,8 @@ mod tests {
         );
     }
 
-    /// T1: the GLOBAL `template_family` fallback applies when no per-model
-    /// policy matches the FINAL model.
+    /// The global `template_family` fallback applies when no per-model policy
+    /// matches the final model.
     #[test]
     fn leaf_global_family_fallback_when_no_per_model_policy() {
         let policies = BackendFinalizationPolicies {
@@ -4924,10 +4902,10 @@ mod tests {
         assert_eq!(kwargs["preserve_thinking"], json!(true));
     }
 
-    /// T1 (R1 F2): max-token aliases are one logical knob. If the client sent
-    /// `max_completion_tokens` via `extra_body`, the leaf must NOT insert a
-    /// configured `max_tokens` default alongside it (would shadow the explicit
-    /// request value). Mirrors the engine's pre-T1
+    /// Max-token aliases are one logical knob. If the client sent
+    /// `max_completion_tokens` via `extra_body`, the leaf must not insert a
+    /// configured `max_tokens` default alongside it (it would shadow the
+    /// explicit request value). Mirrors the engine's
     /// `remove_defaults_shadowed_by_request_extra`.
     #[test]
     fn leaf_kwargs_skip_max_token_aliases_when_request_has_one() {
@@ -4937,7 +4915,7 @@ mod tests {
         let policies = global_kwargs_policies(defaults);
 
         // Client expressed `max_completion_tokens` via extra_body (typed field
-        // absent). The configured `max_tokens` default must NOT be inserted.
+        // absent). The configured `max_tokens` default must not be inserted.
         let mut backend = family_backend("plain-model", None);
         backend
             .request
@@ -5407,7 +5385,7 @@ mod tests {
         let repeated: String = base.repeat(100);
         let result = super::truncate_for_error(&repeated, 50);
         assert!(result.ends_with("...[truncated]"));
-        // Verify truncation happened at a char boundary by checking it's valid UTF-8
+        // A cut inside a multi-byte char would have panicked in `truncate_for_error`.
         assert_eq!(result, result.to_string());
         let prefix = result.trim_end_matches("...[truncated]");
         assert_eq!(prefix.chars().count(), 50);
@@ -5503,11 +5481,11 @@ mod tests {
 
     #[test]
     fn extract_supported_model_catalog_reads_ids_and_context_limits_in_one_pass() {
-        // Same snapshot yields ids AND limits. Each of the FIVE alias keys gets
-        // its own ISOLATED entry where it is the ONLY positive limit, so deleting
+        // Same snapshot yields ids and limits. Each of the five alias keys gets
+        // its own isolated entry where it is the only positive limit, so deleting
         // any single alias from `entry_context_limit` flips that entry's limit to
         // `None` and fails this test. A separate precedence entry locks the
-        // search ORDER (`max_input_tokens` > `context_length` > `context_window`
+        // search order (`max_input_tokens` > `context_length` > `context_window`
         // > `max_context_length` > `max_model_len`). An entry with no positive
         // context length (zero, missing, or a bare string) keeps its id with a
         // `None` limit (budgeting no-ops for it, but it still resolves).
@@ -5519,7 +5497,7 @@ mod tests {
                 {"id": "k_context_window", "context_window": 2048},
                 {"id": "k_max_context_length", "max_context_length": 32768},
                 {"id": "k_max_model_len", "max_model_len": 4096},
-                // Precedence: every key positive but DIFFERENT, so the winner
+                // Precedence: every key positive but different, so the winner
                 // pins the ordering (a lower-priority key winning would change
                 // this value). `max_input_tokens` must win.
                 {
@@ -5586,8 +5564,8 @@ mod tests {
     }
 
     /// A typed `stop` on the request counts as request-set, so a configured
-    /// `stop` default must NOT gap-fill into `extra_body["stop"]`. Otherwise the
-    /// wire would carry BOTH a typed `stop` and an `extra_body["stop"]` key
+    /// `stop` default must not gap-fill into `extra_body["stop"]`. Otherwise the
+    /// wire would carry both a typed `stop` and an `extra_body["stop"]` key
     /// (duplicate/conflicting), breaking request-wins. Covers the Anthropic path
     /// (stop_sequences → typed stop) sharing this merge with configured kwargs.
     #[test]
@@ -5602,11 +5580,11 @@ mod tests {
         assert!(!request.extra_body.contains_key("stop"));
     }
 
-    /// The collapsed gap-fill helper ALWAYS applies the max-token-alias skip, so
-    /// a configured/provider `max_tokens` default cannot land alongside a client
+    /// The gap-fill helper always applies the max-token-alias skip, so a
+    /// configured/provider `max_tokens` default cannot land alongside a client
     /// max-token alias surviving in `extra_body` (e.g. a `/v1/responses`
-    /// `max_completion_tokens`). This previously only held on the leaf path; the
-    /// fallback path now shares the same guard.
+    /// `max_completion_tokens`). The leaf path and the fallback path share this
+    /// guard.
     #[test]
     fn merge_chat_kwargs_gap_fill_skips_max_token_alias_when_client_alias_present() {
         let mut request = family_request("m");
@@ -5617,7 +5595,7 @@ mod tests {
 
         merge_chat_kwargs_gap_fill(&mut request, &defaults);
 
-        // The provider/config alias must NOT land alongside the client alias.
+        // The provider/config alias must not land alongside the client alias.
         assert!(!request.extra_body.contains_key("max_tokens"));
         assert_eq!(
             request.extra_body.get("max_completion_tokens"),
@@ -5627,12 +5605,13 @@ mod tests {
 
     // -------------------------------------------------------------------
     // BackendChatRequest identity (response id + serving provider): the
-    // production rebuilds preserve both, and each response has its own slot.
+    // failover and routing rebuilds preserve both, and each response has its
+    // own slot.
     // -------------------------------------------------------------------
 
     /// A throwaway leaf client (the URL/auth are irrelevant — these tests exercise
     /// the pure request-rebuild helpers, no network).
-    fn d2_leaf_client() -> ReqwestUpstreamClient {
+    fn offline_leaf() -> ReqwestUpstreamClient {
         ReqwestUpstreamClient::new(
             reqwest::Client::new(),
             url::Url::parse("https://upstream.test/v1").expect("url"),
@@ -5645,7 +5624,7 @@ mod tests {
 
     /// A `BackendChatRequest` carrying a fresh serving-provider slot and a
     /// response id, as the engine builds it for each response.
-    fn d2_backend_with_identity(model: &str, response_id: &str) -> BackendChatRequest {
+    fn backend_with_identity(model: &str, response_id: &str) -> BackendChatRequest {
         BackendChatRequest::new(
             family_request(model),
             None,
@@ -5656,13 +5635,13 @@ mod tests {
 
     #[test]
     fn failover_rebuild_preserves_response_id_and_shares_serving_arc() {
-        // `request_for_provider` is the failover production rebuild. It must carry
-        // `response_id` forward AND clone the SAME `Arc<ServingProvider>` (so a name
+        // `request_for_provider` is the failover layer's rebuild. It must carry
+        // `response_id` forward and clone the same `Arc<ServingProvider>` (so a name
         // recorded through the rebuilt request is visible on the original).
-        let backend = d2_backend_with_identity("glm-x", "resp_failover");
+        let backend = backend_with_identity("glm-x", "resp_failover");
         let provider = FailoverUpstreamProvider::new(
             "p0",
-            d2_leaf_client(),
+            offline_leaf(),
             Some("upstream-model".to_string()),
             None,
             JsonMap::new(),
@@ -5683,9 +5662,9 @@ mod tests {
 
     #[test]
     fn routing_rebuild_preserves_response_id_and_shares_serving_arc() {
-        // `routed_request` is the routing production rebuild. Same contract.
+        // `routed_request` is the routing layer's rebuild. Same contract.
         let routing = super::RoutingUpstreamClient::new(Vec::new());
-        let backend = d2_backend_with_identity("requested", "resp_routing");
+        let backend = backend_with_identity("requested", "resp_routing");
         let rebuilt = routing.routed_request(
             &backend,
             "served-model",
@@ -5707,7 +5686,7 @@ mod tests {
         let serving = super::ServingProvider::default();
         assert_eq!(serving.get(), None);
         serving.set("prov-1");
-        serving.set("prov-2"); // ignored
+        serving.set("prov-2"); // Ignored.
         assert_eq!(serving.get(), Some("prov-1"));
     }
 
@@ -5718,11 +5697,11 @@ mod tests {
         // response's provider distinct even under concurrent writes. Two responses,
         // each with its own slot threaded through a failover rebuild.
         let provider_a =
-            FailoverUpstreamProvider::new("vllm-a", d2_leaf_client(), None, None, JsonMap::new());
+            FailoverUpstreamProvider::new("vllm-a", offline_leaf(), None, None, JsonMap::new());
         let provider_b =
-            FailoverUpstreamProvider::new("sglang-b", d2_leaf_client(), None, None, JsonMap::new());
-        let backend_a = d2_backend_with_identity("m", "resp_a");
-        let backend_b = d2_backend_with_identity("m", "resp_b");
+            FailoverUpstreamProvider::new("sglang-b", offline_leaf(), None, None, JsonMap::new());
+        let backend_a = backend_with_identity("m", "resp_a");
+        let backend_b = backend_with_identity("m", "resp_b");
         let serving_a = Arc::clone(backend_a.serving.as_ref().unwrap());
         let serving_b = Arc::clone(backend_b.serving.as_ref().unwrap());
 
@@ -5809,7 +5788,7 @@ mod tests {
 
     /// A minimal valid upstream SSE success body (`bounded_sse_byte_stream` parses
     /// it, so `stream_chat_completion` returns Ok and the capture is observable).
-    fn d2_sse_ok_body() -> String {
+    fn sse_ok_body() -> String {
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\
          \"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n\
          data: [DONE]\n\n"
@@ -5866,7 +5845,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_raw(d2_sse_ok_body(), "text/event-stream"),
+                    .set_body_raw(sse_ok_body(), "text/event-stream"),
             )
             .mount(&server)
             .await;
@@ -5937,13 +5916,13 @@ mod tests {
 
     /// A leaf pointed at `server` that returns the SSE 200 success body; `bare`
     /// marks it the direct engine upstream (`into_bare_primary`).
-    async fn d2_ok_leaf(server: &MockServer, bare: bool) -> ReqwestUpstreamClient {
+    async fn sse_ok_leaf(server: &MockServer, bare: bool) -> ReqwestUpstreamClient {
         Mock::given(wm_method("POST"))
             .and(wm_path("/v1/chat/completions"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_raw(d2_sse_ok_body(), "text/event-stream"),
+                    .set_body_raw(sse_ok_body(), "text/event-stream"),
             )
             .mount(server)
             .await;
@@ -5961,10 +5940,10 @@ mod tests {
 
     #[tokio::test]
     async fn bare_leaf_tags_provider_primary() {
-        // When the leaf is the engine's upstream DIRECTLY (marked `into_bare_primary`),
+        // When the leaf is the engine's upstream directly (marked `into_bare_primary`),
         // it records the provider `"primary"` so every response carries a provider.
         let server = MockServer::start().await;
-        let client = d2_ok_leaf(&server, true).await;
+        let client = sse_ok_leaf(&server, true).await;
         let serving = Arc::new(super::ServingProvider::default());
         let backend =
             BackendChatRequest::new(family_request("m"), None, None, Some(Arc::clone(&serving)));
@@ -5983,12 +5962,12 @@ mod tests {
 
     #[tokio::test]
     async fn nested_failover_leaf_does_not_clobber_real_provider() {
-        // A leaf NESTED in a failover client must NOT tag `"primary"` — otherwise
+        // A leaf nested in a failover client must not tag `"primary"` — otherwise
         // (first-writer-wins, and the leaf runs before the failover's first-chunk
-        // success) it would win over the REAL provider name. Drive the failover
+        // success) it would win over the real provider name. Drive the failover
         // client end-to-end and assert the slot carries the provider's name.
         let server = MockServer::start().await;
-        let leaf = d2_ok_leaf(&server, false).await; // NOT bare — it is wrapped
+        let leaf = sse_ok_leaf(&server, false).await; // Not bare: it is wrapped.
         let failover = FailoverUpstreamClient::new(vec![FailoverUpstreamProvider::new(
             "real-vllm",
             leaf,
@@ -6028,7 +6007,7 @@ mod tests {
                 "{status} must be request-shaped (never counted against a provider)"
             );
         }
-        // 401/403/404/408/429 and a representative 5xx MUST NOT be
+        // 401/403/404/408/429 and a representative 5xx must not be
         // request-shaped: they count against a chain or group member.
         for status in [
             StatusCode::UNAUTHORIZED,
@@ -6085,8 +6064,8 @@ mod tests {
         }
     }
 
-    /// A request-shaped 400 from a standalone upstream (the field incident: an
-    /// image reaching a text-only backend) surfaces as an error and leaves no
+    /// A request-shaped 400 from a standalone upstream (for example an image
+    /// reaching a text-only backend) surfaces as an error and leaves no
     /// state behind: the next, unrelated request is dialed and served.
     #[tokio::test]
     async fn request_shaped_400_leaves_no_state_and_the_next_request_is_served() {
@@ -6102,7 +6081,7 @@ mod tests {
             .await;
         mount_chat(
             &server,
-            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+            ResponseTemplate::new(200).set_body_string(sse_ok_body()),
         )
         .await;
 
@@ -6168,7 +6147,7 @@ mod tests {
         let server = MockServer::start().await;
         mount_chat(
             &server,
-            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+            ResponseTemplate::new(200).set_body_string(sse_ok_body()),
         )
         .await;
         let failover =
@@ -6291,7 +6270,7 @@ mod tests {
             let up = MockServer::start().await;
             mount_chat(
                 &up,
-                ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+                ResponseTemplate::new(200).set_body_string(sse_ok_body()),
             )
             .await;
 
@@ -6357,7 +6336,7 @@ mod tests {
         let up = MockServer::start().await;
         mount_chat(
             &up,
-            ResponseTemplate::new(200).set_body_string(d2_sse_ok_body()),
+            ResponseTemplate::new(200).set_body_string(sse_ok_body()),
         )
         .await;
         let failover = FailoverUpstreamClient::new(vec![
@@ -6529,7 +6508,7 @@ mod tests {
             &server,
             ResponseTemplate::new(200)
                 .set_delay(std::time::Duration::from_secs(30))
-                .set_body_string(d2_sse_ok_body()),
+                .set_body_string(sse_ok_body()),
         )
         .await;
         let leaf = wiremock_leaf_client(&server.uri());
@@ -6612,9 +6591,9 @@ mod resolve_match_kind_tests {
 
     #[test]
     fn unknown_model_reports_default_fallback() {
-        // The claude-relay parity case: an incoming `claude-opus-*` name that the
-        // backend does not serve falls back to the first catalog model, tagged
-        // Default so the dispatch site logs a WARN.
+        // An incoming `claude-opus-*` name that the backend does not serve falls
+        // back to the first catalog model, tagged Default so the dispatch site
+        // logs a WARN.
         let (resolution, kind) = catalog_serving("served-model")
             .resolve("claude-opus-4")
             .expect("falls back to default");

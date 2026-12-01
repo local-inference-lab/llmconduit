@@ -16,10 +16,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
-/// Upstream-compatible per-profile reasoning shaping. The fork's older
-/// `reasoning_effort_map` accepts arbitrary request fragments and remains the
-/// more expressive form; this typed form is retained as a convenient shorthand
-/// for top-level effort remapping plus a dynamic thinking template kwarg.
+/// Typed per-profile reasoning shaping: a shorthand for top-level effort
+/// remapping plus a dynamic thinking template kwarg. `reasoning_effort_map`
+/// is the more expressive form, accepting arbitrary request fragments.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReasoningConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,7 +506,7 @@ impl RolesConfig {
                 }
             }
         }
-        // `merge_adjacent` collapses a run of same-role messages into ONE,
+        // `merge_adjacent` collapses a run of same-role messages into one,
         // discarding every non-content field (tool_call_id/name/reasoning/
         // tool_calls). That is lossy for roles that carry those — merging
         // `assistant` drops its tool_calls, merging `tool` orphans a
@@ -554,18 +553,18 @@ pub struct Config {
     /// catalog. Values below 1 are treated as 1.
     pub upstream_probe_interval_secs: u64,
     pub model_profiles: BTreeMap<String, ModelProfile>,
-    /// Ad-hoc model routes (G7). Each route maps a request-model *name* (which
+    /// Ad-hoc model routes. Each route maps a request-model *name* (which
     /// may be a glob pattern such as `claude-opus-*`) to a synthetic upstream
     /// (base URL + optional upstream model). Routes turn the gateway into
     /// routing mode and are matched in `RoutingModelCatalog::resolve` strictly
     /// between an exact catalog model id and the canonical-key/default
     /// fallbacks, so an exact upstream model id always beats a glob route.
-    /// DECLARATION order is preserved (file order, then CLI `--model-route`
-    /// merged in) so the FIRST matching glob wins when two globs overlap.
+    /// Declaration order is preserved (file order, then CLI `--model-route`
+    /// merged in) so the first matching glob wins when two globs overlap.
     pub model_routes: Vec<ModelRoute>,
     /// Forces the backend chat-template contract (`kimi`/`deepseek`) regardless
-    /// of the model name, when family auto-detection from the model id is wrong
-    /// (G2). Profile-level `template_family` overrides this global value.
+    /// of the model name, when family auto-detection from the model id is wrong.
+    /// Profile-level `template_family` overrides this global value.
     pub template_family: Option<String>,
     pub brave_base_url: Url,
     pub brave_api_key: Option<String>,
@@ -576,23 +575,23 @@ pub struct Config {
     pub flatten_content: bool,
     pub debug_log_max_age_hours: Option<u64>,
     /// Floor for the reduced completion budget when retrying a context-window
-    /// overflow (G1). A shrink-and-retry never pushes `max_completion_tokens`
+    /// overflow. A shrink-and-retry never pushes `max_completion_tokens`
     /// below this value, so a near-full prompt still gets a usable (if small)
     /// completion budget instead of being clamped to zero/negative.
     pub min_completion_tokens: i64,
-    /// Per-frame byte ceiling for the UPSTREAM SSE read path (G6, DoS guard).
+    /// Per-frame byte ceiling for the upstream SSE read path (DoS guard).
     /// A hostile/buggy upstream that streams an oversized or never-terminated
     /// SSE frame (no `\n\n` event boundary) would otherwise grow the parser
     /// buffer without bound. When the bytes accumulated since the last event
     /// boundary exceed this value, the stream is rejected as an `AppError`
     /// before unbounded accumulation. The inbound-request-body cap in `http.rs`
-    /// does NOT cover this response-read path.
+    /// does not cover this response-read path.
     pub max_sse_frame_bytes: usize,
     /// Maximum inbound HTTP request body size in bytes, applied as axum's
     /// `DefaultBodyLimit`. A request whose JSON body exceeds this is rejected
     /// with HTTP 413 before model resolution or any upstream call. Defaults to
     /// 10 MiB (raise for very large prompts). Distinct from `max_sse_frame_bytes`,
-    /// which bounds the UPSTREAM response read path, not the inbound request.
+    /// which bounds the upstream response read path, not the inbound request.
     pub max_request_body_bytes: usize,
     /// Zero-configuration discovery of upstream servers.
     pub discovery: DiscoveryConfig,
@@ -710,7 +709,7 @@ pub struct UpstreamConfig {
     pub fallback_upstreams: Vec<FallbackUpstreamConfig>,
 }
 
-/// A resolved ad-hoc model route (G7): request-model name → synthetic upstream.
+/// A resolved ad-hoc model route: request-model name → synthetic upstream.
 #[derive(Debug, Clone)]
 pub struct ModelRoute {
     /// The request-model name this route matches. May be a literal id or a glob
@@ -743,10 +742,10 @@ impl PartialEq for ModelRoute {
     }
 }
 
-/// Whether `model` matches ANY of `routes` by exact name (case-insensitive) or
+/// Whether `model` matches any of `routes` by exact name (case-insensitive) or
 /// glob. The single route-matching primitive shared by config-side route checks
 /// and the routing catalog's dispatch (`RoutingModelCatalog::match_route` returns
-/// the SPECIFIC matching route for dispatch; this is the boolean projection).
+/// the specific matching route for dispatch; this is the boolean projection).
 /// Trims + rejects empty input.
 pub fn route_matches(routes: &[ModelRoute], model: &str) -> bool {
     let trimmed = model.trim();
@@ -761,8 +760,7 @@ pub fn route_matches(routes: &[ModelRoute], model: &str) -> bool {
 
 /// Persisted form of a model route. Accepts either a bare URL string
 /// (`name = "http://host:8000"`) or a table with `upstream_base_url`/`url`,
-/// `upstream_model`/`model`, `api_key` and `native_apis`, mirroring
-/// claude-relay's str-or-table coercion.
+/// `upstream_model`/`model`, `api_key` and `native_apis`.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct PersistedModelRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,14 +842,14 @@ impl<'de> Deserialize<'de> for PersistedModelRoute {
 /// Ordered set of persisted model routes, keyed by request-model name.
 ///
 /// A `Vec` of pairs rather than a `BTreeMap` so glob routes keep their
-/// DECLARATION order: overlapping globs are scanned first-match-wins, and a
+/// declaration order: overlapping globs are scanned first-match-wins, and a
 /// `BTreeMap` would silently re-sort keys alphabetically (e.g. `claude-*`
 /// sorting before `claude-opus-*`) and mis-route. Both serde_yaml and the
 /// `toml` crate (with `preserve_order`) yield map entries in document order, so
 /// the file order is the routing order. CLI `--model-route` specs are merged in
 /// declaration order too (replace-in-place on a name match, else append).
 ///
-/// It (de)serializes as a MAP (`name: route`), not a sequence, so a config
+/// It (de)serializes as a map (`name: route`), not a sequence, so a config
 /// written by `write_persisted_config` round-trips back through the map
 /// deserializer; declaration order is preserved on write.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -862,13 +860,13 @@ impl OrderedModelRoutes {
         self.0.is_empty()
     }
 
-    /// Insert a route by name, replacing an existing entry IN PLACE (preserving
+    /// Insert a route by name, replacing an existing entry in place (preserving
     /// its position) or appending when the name is new. Used to layer CLI routes
     /// over file routes — and to collapse duplicate keys to last-wins — without
     /// disturbing declaration order.
     ///
-    /// Name comparison is TRIMMED + ASCII-case-insensitive, identical to route
-    /// DISPATCH (`Config::matches_model_route` / `RoutingModelCatalog::match_route`),
+    /// Name comparison is trimmed + ASCII-case-insensitive, identical to route
+    /// dispatch (`Config::matches_model_route` / `RoutingModelCatalog::match_route`),
     /// so e.g. a CLI `claude-*` route overrides a file `Claude-*` route in place
     /// rather than adding a shadowed duplicate. The replacing entry adopts the
     /// new name (CLI/last value wins) but keeps the original position.
@@ -893,7 +891,7 @@ impl Serialize for OrderedModelRoutes {
         S: serde::Serializer,
     {
         use serde::ser::SerializeMap;
-        // Emit as a MAP in declaration order so the written config reloads
+        // Emit as a map in declaration order so the written config reloads
         // through `visit_map` (a sequence would not round-trip).
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (name, route) in &self.0 {
@@ -927,8 +925,8 @@ impl<'de> Deserialize<'de> for OrderedModelRoutes {
                     access.next_entry::<String, PersistedModelRoute>()?
                 {
                     // Collapse duplicate keys to last-wins (replace in place),
-                    // matching CLI-override and claude-relay dict semantics,
-                    // rather than keeping a shadowed first entry.
+                    // matching CLI-override semantics, rather than keeping a
+                    // shadowed first entry.
                     routes.upsert(name, route);
                 }
                 Ok(routes)
@@ -1010,8 +1008,8 @@ pub struct PersistedModelProfile {
     pub reasoning_effort_default: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<CapabilitiesConfig>,
-    /// Upstream-compatible shorthand for effort remapping and thinking-kwarg
-    /// control. Mutually exclusive with the fragment-based effort fields.
+    /// Typed shorthand for effort remapping and thinking-kwarg control.
+    /// Mutually exclusive with the fragment-based effort fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningConfig>,
 }
@@ -1128,9 +1126,8 @@ impl<'de> Deserialize<'de> for ParsedModelProfile {
             })
         });
         let mut upstream_chat_kwargs = raw.shorthand_upstream_chat_kwargs;
-        // `template_family`/effort knobs are recognized profile
-        // fields, not chat-template shorthand kwargs, so drop any copy the
-        // `flatten` swept into the shorthand bucket (they live in typed fields).
+        // The typed profile fields are not chat-template shorthand kwargs, so
+        // drop any copy the `flatten` swept into the shorthand bucket.
         upstream_chat_kwargs.remove("template_family");
         upstream_chat_kwargs.remove("reasoning_effort_map");
         upstream_chat_kwargs.remove("reasoning_effort_default");
@@ -1177,7 +1174,7 @@ pub struct ModelProfile {
 pub struct ReasoningEffortPolicy {
     pub map: BTreeMap<String, JsonValue>,
     pub default: Option<String>,
-    /// Present when the policy came from the upstream-compatible typed syntax.
+    /// Present when the policy came from the typed `reasoning_effort` syntax.
     /// Unmapped levels pass through verbatim and the dynamic thinking kwarg is
     /// taken from this config.
     pub upstream_reasoning: Option<ReasoningConfig>,
@@ -1285,13 +1282,13 @@ pub struct PersistedConfig {
         deserialize_with = "deserialize_model_profiles"
     )]
     pub model_profiles: BTreeMap<String, PersistedModelProfile>,
-    /// Ad-hoc model routes (G7): request-model name (possibly a glob) →
-    /// synthetic upstream, in DECLARATION order (see `OrderedModelRoutes`). CLI
+    /// Ad-hoc model routes: request-model name (possibly a glob) →
+    /// synthetic upstream, in declaration order (see `OrderedModelRoutes`). CLI
     /// `--model-route` specs are merged in after these.
     #[serde(default, skip_serializing_if = "OrderedModelRoutes::is_empty")]
     pub model_routes: OrderedModelRoutes,
     /// Global override for the backend chat-template family (`kimi`/`deepseek`).
-    /// A matched model profile's `template_family` takes precedence (G2).
+    /// A matched model profile's `template_family` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_family: Option<String>,
     #[serde(default = "default_brave_base_url")]
@@ -1314,7 +1311,7 @@ pub struct PersistedConfig {
     pub debug_log_max_age_hours: Option<u64>,
     #[serde(default = "default_min_completion_tokens")]
     pub min_completion_tokens: i64,
-    /// Per-frame byte ceiling for the upstream SSE read path (G6 DoS guard).
+    /// Per-frame byte ceiling for the upstream SSE read path (DoS guard).
     /// Bounds the bytes accumulated between event boundaries; an oversized or
     /// unterminated frame is rejected before unbounded buffer growth.
     #[serde(default = "default_max_sse_frame_bytes")]
@@ -1425,7 +1422,7 @@ impl Config {
     }
 
     /// Like `from_env_and_file`, but additionally merges `--model-route` CLI
-    /// specs (G7) after the file and env overrides, so a CLI route wins over a
+    /// specs after the file and env overrides, so a CLI route wins over a
     /// file route with the same name. A malformed spec is a clean `Err`.
     pub fn from_env_file_and_routes(
         path: Option<&Path>,
@@ -1463,20 +1460,18 @@ impl Config {
     /// rotation so it only cleans directories that receive dump files, without
     /// inventing a second log-path concept.
     ///
-    /// This mirrors how `build_app_with_gateway_and_options` wires upstreams:
-    /// - Routing mode (`upstreams` non-empty): only the per-routing-upstream
-    ///   paths and their nested fallbacks are active. The top-level
-    ///   `upstream_request_log_path` and the global `fallback_upstreams` are
-    ///   ignored by the gateway, so they are excluded here too.
-    /// - Single/failover mode (`upstreams` empty): the top-level path plus the
-    ///   global `fallback_upstreams` paths are active.
-    /// - Explicit-upstream routing (`upstreams` non-empty, no `model_routes`):
-    ///   per-routing-upstream primaries and their nested fallbacks.
-    /// - Routes-only (`model_routes` non-empty, `upstreams` empty): route
-    ///   providers all write the top-level `upstream_request_log_path`, so the
-    ///   single/failover branch covers them.
-    /// - Mixed (`upstreams` + `model_routes`): per-routing-upstream paths PLUS
-    ///   the top-level path (route providers always use the top-level path).
+    /// This mirrors how `build_app_generation` wires upstreams:
+    /// - `upstreams` empty (single, failover or routes-only mode): the
+    ///   top-level `upstream_request_log_path` plus the global
+    ///   `fallback_upstreams` paths are active. Route providers all write the
+    ///   top-level path, so this covers routes-only configs.
+    /// - `upstreams` non-empty: the per-routing-upstream paths and their
+    ///   nested fallbacks are active, and the global `fallback_upstreams` are
+    ///   out of service. The top-level path is active only when `model_routes`
+    ///   is also non-empty, because route providers always write it.
+    ///
+    /// Fallback paths are excluded under `strict_routing`, which disables
+    /// fallback providers.
     pub fn debug_log_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut push_dir = |path: Option<&PathBuf>| {
@@ -1494,8 +1489,8 @@ impl Config {
         };
 
         if self.upstreams.is_empty() {
-            // Single/failover OR routes-only mode: top-level primary + global
-            // fallbacks. Route providers (G7) all write the top-level path, so
+            // Single/failover or routes-only mode: top-level primary + global
+            // fallbacks. Route providers all write the top-level path, so
             // this branch covers routes-only configs too.
             push_dir(self.upstream_request_log_path.as_ref());
             for fallback in self
@@ -1629,11 +1624,11 @@ impl Config {
 
     /// Whether `model` matches an ad-hoc `model_routes` entry by exact name
     /// (case-insensitive) or glob, via the shared [`route_matches`] primitive
-    /// (the SAME boolean projection `RoutingModelCatalog::match_route` uses for
-    /// dispatch, G7). The engine consults this so a route-bound request model is
-    /// NOT pre-collapsed to a catalog/default model before the routing client can
+    /// (the same boolean projection `RoutingModelCatalog::match_route` uses for
+    /// dispatch). The engine consults this so a route-bound request model is
+    /// not pre-collapsed to a catalog/default model before the routing client can
     /// dispatch it. Slots between an exact catalog id and the canonical-key/
-    /// default fallbacks: callers must check an exact catalog id FIRST so a
+    /// default fallbacks: callers must check an exact catalog id first so a
     /// catalog id still beats a route.
     pub fn matches_model_route(&self, model: &str) -> bool {
         route_matches(&self.model_routes, model)
@@ -1671,26 +1666,26 @@ impl Config {
 
     /// Plain single-provider mode: no `upstreams` (routing), no `model_routes`
     /// (ad-hoc routes), no top-level `fallback_upstreams` (non-routing failover).
-    /// In this mode the engine's own `/v1/models` catalog IS the single served
-    /// provider, so G3 budgeting may fall back to it when the candidate plan has
-    /// no known window. In any other mode the candidate plan is the authoritative
-    /// resolver (routing/failover rewrites the model pre-first-chunk), so the
-    /// engine union catalog must NOT be used as a budgeting fallback — it could
-    /// mask a failover target's smaller window or budget a routed model against
-    /// the wrong window (T9).
+    /// In this mode the engine's own `/v1/models` catalog is the single served
+    /// provider, so pre-flight context budgeting may fall back to it when the
+    /// candidate plan has no known window. In any other mode the candidate plan
+    /// is the authoritative resolver (routing/failover rewrites the model
+    /// pre-first-chunk), so the engine union catalog must not be used as a
+    /// budgeting fallback — it could mask a failover target's smaller window or
+    /// budget a routed model against the wrong window.
     pub fn is_plain_single_provider(&self) -> bool {
         self.upstreams.is_empty()
             && self.model_routes.is_empty()
             && self.fallback_upstreams.is_empty()
     }
 
-    /// Per-BACKEND-MODEL reasoning-effort policies, keyed by the resolved model
-    /// id (profile name). Applied at the upstream LEAF — the single point that
-    /// knows the FINAL provider model after routing/failover/exposed-alias remap
-    /// — so a route/failover target gets its OWN model's effort vocabulary rather
-    /// than the request alias's. Both the fork's fragment-based map and the
-    /// upstream-compatible typed shorthand are compiled into the same leaf
-    /// policy, after profile inheritance has resolved.
+    /// Per-backend-model reasoning-effort policies, keyed by the resolved model
+    /// id (profile name). Applied at the upstream leaf — the single point that
+    /// knows the final provider model after routing/failover/exposed-alias remap
+    /// — so a route/failover target gets its own model's effort vocabulary rather
+    /// than the request alias's. Both the fragment-based `reasoning_effort_map`
+    /// and the typed `reasoning_effort` shorthand are compiled into the same
+    /// leaf policy, after profile inheritance has resolved.
     pub fn reasoning_effort_policies(&self) -> BTreeMap<String, ReasoningEffortPolicy> {
         self.model_profiles
             .iter()
@@ -1712,8 +1707,8 @@ impl Config {
                             .collect();
                         let default = trim_nonempty(reasoning.default.as_deref())
                             .map(|level| level.to_ascii_lowercase());
-                        // Upstream semantics do not run the configured default
-                        // back through `map`: the default is emitted verbatim.
+                        // The configured default is not run back through `map`:
+                        // it is emitted verbatim.
                         if let Some(level) = &default {
                             map.insert(
                                 level.clone(),
@@ -1747,13 +1742,13 @@ impl Config {
             .collect()
     }
 
-    /// Per-BACKEND-MODEL `template_family` override policies, keyed by the
-    /// resolved model id (profile name). Applied at the upstream LEAF — the
-    /// single point that knows the FINAL provider model after routing/failover/
-    /// exposed-alias remap — so a route/failover target gets its OWN model's
-    /// family override rather than the request alias's (T1). Each profile's
+    /// Per-backend-model `template_family` override policies, keyed by the
+    /// resolved model id (profile name). Applied at the upstream leaf — the
+    /// single point that knows the final provider model after routing/failover/
+    /// exposed-alias remap — so a route/failover target gets its own model's
+    /// family override rather than the request alias's. Each profile's
     /// `template_family` is already normalized to `kimi`/`deepseek` at
-    /// construction. Only profiles that set a family are included; the GLOBAL
+    /// construction. Only profiles that set a family are included; the global
     /// `template_family` is exposed separately by [`global_template_family`]
     /// and the leaf folds it in as the fallback when no per-model policy matches.
     ///
@@ -1770,21 +1765,21 @@ impl Config {
             .collect()
     }
 
-    /// The GLOBAL `template_family` override (already normalized), applied by
-    /// the leaf as the fallback when no per-model policy matches the FINAL
+    /// The global `template_family` override (already normalized), applied by
+    /// the leaf as the fallback when no per-model policy matches the final
     /// model. Exposed so the upstream leaf can resolve family against the
-    /// post-routing model without consulting the engine (T1).
+    /// post-routing model without consulting the engine.
     pub fn global_template_family(&self) -> Option<String> {
         self.template_family.clone()
     }
 
-    /// Per-BACKEND-MODEL `upstream_chat_kwargs` policies, keyed by the resolved
-    /// model id (profile name). Applied at the upstream LEAF — the single point
-    /// that knows the FINAL provider model after routing/failover/exposed-alias
-    /// remap — so a route/failover target gets its OWN model's kwargs rather
-    /// than the request alias's (T1). Each profile's `upstream_chat_kwargs` is
+    /// Per-backend-model `upstream_chat_kwargs` policies, keyed by the resolved
+    /// model id (profile name). Applied at the upstream leaf — the single point
+    /// that knows the final provider model after routing/failover/exposed-alias
+    /// remap — so a route/failover target gets its own model's kwargs rather
+    /// than the request alias's. Each profile's `upstream_chat_kwargs` is
     /// already extends-merged at construction. Only non-empty profiles are
-    /// included; the GLOBAL `upstream_chat_kwargs` is exposed separately by
+    /// included; the global `upstream_chat_kwargs` is exposed separately by
     /// [`global_upstream_chat_kwargs`] and the leaf merges it as the base layer
     /// under the per-profile policy.
     ///
@@ -1802,9 +1797,9 @@ impl Config {
             .collect()
     }
 
-    /// The GLOBAL `upstream_chat_kwargs` (base layer), merged by the leaf under
-    /// the per-profile policy for the FINAL model. Exposed for the upstream leaf
-    /// (T1); the engine no longer pre-merges profile kwargs.
+    /// The global `upstream_chat_kwargs` (base layer), merged by the leaf under
+    /// the per-profile policy for the final model. The engine does not merge
+    /// profile kwargs itself.
     pub fn global_upstream_chat_kwargs(&self) -> &JsonMap<String, JsonValue> {
         &self.upstream_chat_kwargs
     }
@@ -1926,7 +1921,7 @@ impl ResolvedModelProfile {
 }
 
 /// True when a route key contains glob metacharacters and should be matched as
-/// a pattern. Mirrors claude-relay's `_is_glob_pattern` (`*`, `?`, `[`).
+/// a pattern: any of `*`, `?`, `[`.
 pub(crate) fn is_glob_pattern(value: &str) -> bool {
     value.contains(['*', '?', '['])
 }
@@ -1981,7 +1976,7 @@ pub(crate) fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
 
 /// Resolve persisted model routes into ordered `ModelRoute`s. A route with a
 /// blank key, a missing/invalid `upstream_base_url`, or an uncompilable glob is
-/// a clean startup error, never a panic. Order follows DECLARATION order (file
+/// a clean startup error, never a panic. Order follows declaration order (file
 /// order, then CLI specs merged in before this runs), so an earlier route wins
 /// when two globs overlap.
 fn resolve_model_routes(routes: &OrderedModelRoutes) -> Result<Vec<ModelRoute>, String> {
@@ -2015,9 +2010,9 @@ fn resolve_model_routes(routes: &OrderedModelRoutes) -> Result<Vec<ModelRoute>, 
     Ok(resolved)
 }
 
-/// Parse a `--model-route "name=url[,upstream]"` CLI spec into a persisted route
-/// (G7). Malformed specs return an `Err` so startup fails cleanly instead of
-/// panicking. Mirrors claude-relay's `parse_model_route`.
+/// Parse a `--model-route "name=url[,upstream]"` CLI spec into a persisted route.
+/// Malformed specs return an `Err` so startup fails cleanly instead of
+/// panicking.
 pub fn parse_model_route_spec(spec: &str) -> Result<(String, PersistedModelRoute), String> {
     let (name, value) = spec
         .split_once('=')
@@ -2317,7 +2312,7 @@ pub fn load_default_persisted_config() -> Result<PersistedConfig, String> {
 }
 
 /// Whether a config path is TOML (by `.toml` extension, case-insensitive). TOML
-/// configs are READ-ONLY (G7): they load via the `toml` crate but are never
+/// configs are read-only: they load via the `toml` crate but are never
 /// written (see `write_persisted_config`).
 pub fn path_is_toml(path: &Path) -> bool {
     path.extension()
@@ -2378,9 +2373,9 @@ pub(crate) fn parse_persisted_config(
     path: &Path,
     contents: &str,
 ) -> Result<PersistedConfig, ConfigParseError> {
-    // Detect format by extension (G7). `.toml` parses via the `toml` crate;
-    // everything else (including `.yaml`/`.yml` and extensionless paths) keeps
-    // the existing YAML path byte-identical.
+    // Detect format by extension. `.toml` parses via the `toml` crate;
+    // everything else (including `.yaml`/`.yml` and extensionless paths)
+    // parses as YAML.
     if path_is_toml(path) {
         toml::from_str(contents).map_err(ConfigParseError::Toml)
     } else {
@@ -2402,8 +2397,8 @@ pub fn ensure_config_path_is_writable(path: &Path) -> Result<(), String> {
 }
 
 pub fn write_persisted_config(path: &Path, config: &PersistedConfig) -> Result<(), String> {
-    // Reject an unwritable path BEFORE touching the filesystem so no unreadable
-    // file is ever created (G7).
+    // Reject an unwritable path before touching the filesystem so no unreadable
+    // file is ever created.
     ensure_config_path_is_writable(path)?;
     let parent = path
         .parent()
@@ -2646,8 +2641,8 @@ mod tests {
     }
 
     /// Minimal wire request for leaf-finalization tests. `backend_model` is the
-    /// FINAL provider model the leaf sees (after any routing/failover/alias
-    /// remap); the leaf resolves per-model policies against THIS id.
+    /// final provider model the leaf sees (after any routing/failover/alias
+    /// remap); the leaf resolves per-model policies against this id.
     fn leaf_request(backend_model: &str) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: backend_model.to_string(),
@@ -2669,16 +2664,16 @@ mod tests {
         }
     }
 
-    /// Resolve the FINAL `chat_template_kwargs`-bearing `extra_body` the upstream
-    /// LEAF produces for `backend_model`, exercising the REAL production path: the
+    /// Resolve the final `chat_template_kwargs`-bearing `extra_body` the upstream
+    /// leaf produces for `backend_model`, exercising the production path: the
     /// policies are built via [`BackendFinalizationPolicies::from_config`] (the
-    /// single way production builds leaf policies, T1) and applied through the
+    /// single way production builds leaf policies) and applied through the
     /// public [`finalize_request_for_backend`] seam. The request carries an empty
     /// `extra_body` and no `reasoning_effort`, so the resulting `extra_body` is
     /// exactly the leaf's per-model `upstream_chat_kwargs` resolution: the
     /// at-most-one per-model policy (`policy_for_model`, exact-then-canonical-
     /// unique) layered over `global_upstream_chat_kwargs` (per-model wins on
-    /// conflict). Pick a `backend_model` that does NOT name-sniff to a family
+    /// conflict). Pick a `backend_model` that does not name-sniff to a family
     /// (kimi/deepseek) so no family `chat_template_kwargs` are injected and the
     /// returned map isolates kwargs precedence.
     fn leaf_chat_kwargs(config: &Config, backend_model: &str) -> JsonMap<String, JsonValue> {
@@ -2688,8 +2683,8 @@ mod tests {
         backend.request.extra_body.into_iter().collect()
     }
 
-    /// The family `chat_template_kwargs` the LEAF injects for `backend_model`,
-    /// exercising the REAL path: policies via `from_config`, applied through the
+    /// The family `chat_template_kwargs` the leaf injects for `backend_model`,
+    /// exercising the production path: policies via `from_config`, applied through the
     /// public `finalize_request_for_backend` seam. The resolved `template_family`
     /// override (per-model policy else global) selects the family; the injected
     /// `chat_template_kwargs` object is returned.
@@ -2700,7 +2695,7 @@ mod tests {
             .unwrap_or(JsonValue::Null)
     }
 
-    /// Whether the LEAF injected any `chat_template_kwargs` for `backend_model`
+    /// Whether the leaf injected any `chat_template_kwargs` for `backend_model`
     /// (i.e. a family was resolved). `false` means no per-model/global override
     /// matched and the name did not sniff to a family.
     fn leaf_request_has_family_kwargs(config: &Config, backend_model: &str) -> bool {
@@ -2731,7 +2726,7 @@ model_profiles:
         let policy = policies
             .get("GLM-5.2-NVFP4-MTP")
             .expect("GLM policy present");
-        // Default + template levels resolve; the profile ADDS xhigh on top.
+        // Default + template levels resolve; the profile adds xhigh on top.
         assert_eq!(policy.default.as_deref(), Some("max"));
         assert_eq!(
             policy.map["high"]["chat_template_kwargs"]["reasoning_effort"],
@@ -3292,8 +3287,8 @@ model_profiles:
             upstream_model: None,
             system_prompt_prefix: None,
             upstream_request_log_path: None,
-            // Non-empty GLOBAL base: a global-only sibling key plus a nested key
-            // (`thinking`) that CONFLICTS with the per-model policy below, so the
+            // Non-empty global base: a global-only sibling key plus a nested key
+            // (`thinking`) that conflicts with the per-model policy below, so the
             // leaf precedence (per-model wins on conflict, global-only survives)
             // is exercised, not just a per-model-over-empty-base lookup.
             upstream_chat_kwargs: JsonMap::from_iter([(
@@ -3341,8 +3336,8 @@ model_profiles:
         })
         .expect("config");
 
-        // The LEAF layers the at-most-one per-model policy OVER the global base
-        // for the FINAL backend model (the profile name): the global-only key
+        // The leaf layers the at-most-one per-model policy over the global base
+        // for the final backend model (the profile name): the global-only key
         // (`global_only`) survives, while the per-model value wins on the
         // conflicting `thinking` key (per-model `true` beats global `false`).
         assert_eq!(
@@ -3360,7 +3355,7 @@ model_profiles:
                 }),
             )])
         );
-        // An unprofiled (non-family-sniffing) backend model gets ONLY the global
+        // An unprofiled (non-family-sniffing) backend model gets only the global
         // base — no per-model policy is layered.
         assert_eq!(
             leaf_chat_kwargs(&config, "unprofiled-plain"),
@@ -3385,7 +3380,7 @@ model_profiles:
     #[test]
     fn resolves_template_family_override_from_profile_and_global() {
         // Profile key carries an explicit `template_family` but a name that does
-        // NOT sniff to any family, so the per-model override (not name sniffing)
+        // not sniff to any family, so the per-model override (not name sniffing)
         // is what drives injection at the leaf.
         let config = Config::from_persisted(&PersistedConfig {
             template_family: Some("deepseek".to_string()),
@@ -3397,7 +3392,7 @@ model_profiles:
         })
         .expect("config");
 
-        // The LEAF builds per-model + global `template_family` policies via
+        // The leaf builds per-model + global `template_family` policies via
         // `from_config`. Per-model wins over global; the value is normalized.
         assert_eq!(
             config.template_family_policies(),
@@ -3512,8 +3507,8 @@ model_profiles:
         })
         .expect("config");
 
-        // The LEAF's `policy_for_model` matches the profile keyed `MiMo-V2.5`
-        // against the FINAL backend model `mimo-v2.5` via canonical key (case-
+        // The leaf's `policy_for_model` matches the profile keyed `MiMo-V2.5`
+        // against the final backend model `mimo-v2.5` via canonical key (case-
         // insensitive), surfacing that profile's `upstream_chat_kwargs`.
         assert_eq!(config.resolve_upstream_model("mimo-v2.5"), "mimo-v2.5");
         assert_eq!(
@@ -3585,7 +3580,7 @@ model_profiles:
             "xiaomi/mimo-v2.5-pro"
         );
         // The engine remaps the request model to the configured upstream model,
-        // and the LEAF resolves kwargs against that FINAL backend id — the
+        // and the leaf resolves kwargs against that final backend id — the
         // profile keyed on the remap target supplies the kwargs.
         assert_eq!(
             leaf_chat_kwargs(&config, "xiaomi/mimo-v2.5-pro"),
@@ -3606,11 +3601,10 @@ model_profiles:
 
     #[test]
     fn leaf_resolves_only_final_model_profile_not_request_alias() {
-        // The OLD config merge layered the request-alias profile over the
-        // backend profile and produced `{enabled:true, effort:high}` — a merge
-        // the gateway NEVER runs. The REAL leaf keys kwargs by the FINAL backend
-        // model ONLY (at-most-one per-model policy over the global base), so the
-        // request-alias profile's kwargs do NOT bleed into the backend request.
+        // The leaf keys kwargs by the final backend model only (at-most-one
+        // per-model policy over the global base), so the request-alias
+        // profile's kwargs do not bleed into the backend request: the profiles
+        // are never merged into `{enabled:true, effort:high}`.
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
             discovery: Default::default(),
@@ -3677,9 +3671,9 @@ model_profiles:
         })
         .expect("config");
 
-        // FINAL backend model is the remap target: only ITS profile's kwargs
+        // The final backend model is the remap target: only its profile's kwargs
         // apply. The request-alias `client-default-model` profile (`effort:high`)
-        // is NOT layered, so the leaf keeps `effort: medium`.
+        // is not layered, so the leaf keeps `effort: medium`.
         assert_eq!(
             leaf_chat_kwargs(&config, "xiaomi/mimo-v2.5-pro"),
             JsonMap::from_iter([(
@@ -3690,8 +3684,8 @@ model_profiles:
                 }),
             )])
         );
-        // The request-alias profile contributes ZERO kwargs at the leaf when it
-        // is not the final backend model.
+        // The request-alias profile's kwargs apply only when that name is
+        // itself the final backend model.
         assert_eq!(
             leaf_chat_kwargs(&config, "client-default-model"),
             JsonMap::from_iter([(
@@ -3701,8 +3695,8 @@ model_profiles:
                 }),
             )])
         );
-        // The system-prompt-prefix path is UNCHANGED (still engine-side,
-        // multi-profile): the request-model profile prefix still applies.
+        // The system prompt prefix is resolved engine-side across both
+        // profiles: the request-model profile prefix applies.
         assert_eq!(
             config
                 .resolve_system_prompt_prefix("client-default-model")
@@ -3775,8 +3769,8 @@ model_profiles:
         .expect("config");
 
         assert_eq!(config.resolve_upstream_model("mimo-v2.5"), "lower-profile");
-        // The LEAF's `policy_for_model` prefers the EXACT-id profile over the
-        // case-insensitive (canonical-key) sibling: for FINAL backend `mimo-v2.5`
+        // The leaf's `policy_for_model` prefers the exact-id profile over the
+        // case-insensitive (canonical-key) sibling: for final backend `mimo-v2.5`
         // the lowercase profile (`false`) wins over `MiMo-V2.5` (`true`), even
         // though both share a canonical key.
         assert_eq!(
@@ -3916,8 +3910,8 @@ model_profiles:
             Some("Reasoning prefix.\n\nModel prefix.")
         );
         // The per-model `upstream_chat_kwargs` are extends-merged at construction
-        // (template order: reasoning -> streaming -> profile). The LEAF surfaces
-        // that already-merged map for the FINAL backend model unchanged.
+        // (template order: reasoning -> streaming -> profile). The leaf surfaces
+        // that already-merged map for the final backend model unchanged.
         assert_eq!(
             leaf_chat_kwargs(&config, "GLM-5.1"),
             JsonMap::from_iter([
@@ -3973,8 +3967,8 @@ model_profiles:
         let config = Config::from_persisted(&persisted).expect("config");
 
         // The profile-root shorthand keys and the explicit `upstream_chat_kwargs`
-        // wrapper are extends-merged into ONE per-model map at construction. The
-        // LEAF surfaces that map for the FINAL backend model unchanged.
+        // wrapper are extends-merged into one per-model map at construction. The
+        // leaf surfaces that map for the final backend model unchanged.
         assert_eq!(
             leaf_chat_kwargs(&config, "Reasoner-D4"),
             JsonMap::from_iter([
@@ -4160,7 +4154,7 @@ model_profiles:
             config.resolve_upstream_model("anthropic/Kimi-K2.6"),
             "anthropic/Kimi-K2.6"
         );
-        // With no profile and no global base, the LEAF resolves NO per-model
+        // With no profile and no global base, the leaf resolves no per-model
         // `upstream_chat_kwargs` for an unprofiled (non-family-sniffing) backend
         // model — the request passes through with an empty `extra_body`.
         assert_eq!(leaf_chat_kwargs(&config, "vendor/plain-v1"), JsonMap::new());
@@ -4218,9 +4212,8 @@ model_profiles:
 
     #[test]
     fn debug_log_dirs_single_failover_mode_includes_top_level_and_global_fallbacks() {
-        // No `upstreams` => single/failover mode, matching the `upstreams`
-        // empty branch in `build_app_with_gateway_and_options`. The top-level
-        // primary path and the global fallback paths are the active log paths.
+        // No `upstreams` => single/failover mode. The top-level primary path
+        // and the global fallback paths are the active log paths.
         let config = Config::from_persisted(&PersistedConfig {
             upstream_request_log_path: Some("/tmp/llmconduit-top/primary.jsonl".to_string()),
             fallback_upstreams: vec![PersistedFallbackUpstream {
@@ -4248,7 +4241,7 @@ model_profiles:
         // Non-empty `upstreams` => routing mode. The gateway uses only the
         // per-routing-upstream clients and their nested fallbacks; the
         // top-level `upstream_request_log_path` and global `fallback_upstreams`
-        // are never written to, so they must NOT be collected for cleanup.
+        // are never written to, so they must not be collected for cleanup.
         let config = Config::from_persisted(&PersistedConfig {
             upstream_request_log_path: Some(
                 "/tmp/llmconduit-inactive-top/primary.jsonl".to_string(),

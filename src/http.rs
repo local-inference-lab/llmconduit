@@ -83,10 +83,9 @@ pub struct RouterOptions {
 }
 
 pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
-    // Read before `gateway` is moved into `.with_state(...)` below. Replaces
-    // axum's stock 2 MiB `DefaultBodyLimit` with the configured cap (default
-    // 10 MiB) so oversized inbound bodies are the operator's choice, not a
-    // silent framework default.
+    // Read before `gateway` is moved into `.with_state(...)` below. The
+    // configured cap (default 10 MiB) replaces axum's stock 2 MiB
+    // `DefaultBodyLimit`, so the inbound body limit is the operator's choice.
     let max_request_body_bytes = gateway.config().max_request_body_bytes;
     let router = Router::new()
         .route("/v1/responses", post(post_responses).get(get_responses))
@@ -112,14 +111,13 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
 
     router
         .fallback(api_not_found)
-        // `log_api_call` enforces the inbound body cap as a HARD memory bound for
-        // EVERY route (Content-Length precheck + capped buffered read), so an
+        // `log_api_call` enforces the inbound body cap as a hard memory bound for
+        // every route (Content-Length precheck + capped buffered read), so an
         // oversized upload is rejected with 413 before it can be buffered. The
         // `DefaultBodyLimit` makes the POST handlers' JSON/Bytes extractors agree
         // on that same ceiling instead of axum's stock 2 MiB default. Both read
         // the single configured value (`max_request_body_bytes`, which the
-        // middleware re-reads from the same gateway config) — there is no second,
-        // larger hidden limit.
+        // middleware reads from the same gateway config).
         .layer(middleware::from_fn_with_state(
             Arc::clone(&gateway),
             log_api_call,
@@ -236,7 +234,7 @@ async fn log_api_call(
     let started_at = Instant::now();
 
     // The configurable inbound body cap (default 10 MiB), read from the gateway
-    // config — the SAME value `build_router` hands `DefaultBodyLimit::max`, so the
+    // config — the same value `build_router` hands `DefaultBodyLimit::max`, so the
     // middleware's buffered-read cap and the POST extractors' ceiling never diverge.
     let max_request_body_bytes = gateway.config().max_request_body_bytes;
 
@@ -244,7 +242,7 @@ async fn log_api_call(
     // the inbound cap: a hostile multi-hundred-MiB upload is refused with 413
     // without reading a byte. `DefaultBodyLimit` (checked later by the JSON
     // extractor) cannot bound memory here because this middleware buffers the
-    // whole body for logging FIRST — so the cap is also enforced at the read
+    // whole body for logging first — so the cap is also enforced at the read
     // below for bodies that arrive without a (trustworthy) Content-Length.
     let declared_length = content_length(&headers);
     if let Some(declared) = declared_length
@@ -262,7 +260,7 @@ async fn log_api_call(
     }
 
     let (mut parts, body) = request.into_parts();
-    // Cap the buffered read at the CONFIGURED limit (not a fixed ceiling) so a
+    // Cap the buffered read at the configured limit (not a fixed ceiling) so a
     // chunked / length-less body cannot grow memory past the cap. An over-cap
     // body surfaces a `LengthLimitError` -> 413 oversize; any other read failure
     // (truncated / broken stream) -> 400. The classification is exact, so it is
@@ -297,7 +295,7 @@ async fn log_api_call(
     };
 
     // Inbound `Content-Encoding` decompression (codex-tui 0.145+ sends
-    // `Content-Encoding: zstd` for Responses bodies). Decoded here, BEFORE the
+    // `Content-Encoding: zstd` for Responses bodies). Decoded here, before the
     // log and body-summary seams, so every downstream
     // consumer — including the `Json<...>` extractor on the rebuilt request —
     // sees plain JSON bytes. The `Content-Encoding` header is stripped and
@@ -443,8 +441,8 @@ fn summarize_api_body(path: &str, body: &Bytes) -> String {
     match serde_json::from_slice::<Value>(body) {
         Ok(value) => summarize_json_api_body(path, &value),
         Err(err) => {
-            // Redact image URIs from the raw preview before logging (round-4 #2):
-            // a non-JSON body could still embed a `data:`/signed image URL.
+            // Redact image URIs from the raw preview before logging: a
+            // non-JSON body can embed a `data:`/signed image URL.
             let preview = crate::redaction::redact_image_uris(&String::from_utf8_lossy(body));
             format!(
                 "non_json parse_error={} preview={}",
@@ -459,16 +457,16 @@ fn payload_for_log(body: &Bytes) -> String {
     match serde_json::from_slice::<Value>(body) {
         Ok(mut value) => {
             redact_payload_secrets(&mut value);
-            // G4 round-4 #2: an inbound body under the dump limit would otherwise
-            // log raw `data:` image bytes / signed `image_url`s. Strip image URIs
-            // from every remaining string via the shared redactor BEFORE
+            // An inbound body under the dump limit would otherwise log raw
+            // `data:` image bytes / signed `image_url`s. Strip image URIs from
+            // every remaining string via the shared redactor before
             // serializing, so no logged surface carries request image content.
             crate::redaction::redact_image_uris_in_value(&mut value);
             serde_json::to_string(&value)
                 .unwrap_or_else(|_| "<failed to serialize json>".to_string())
         }
         Err(_) => {
-            // Non-JSON body: still strip image URIs from the raw text so a
+            // Non-JSON body: strip image URIs from the raw text so a
             // `data:`/signed URL in a malformed/odd payload is not logged raw.
             crate::redaction::redact_image_uris(&String::from_utf8_lossy(body))
         }
@@ -1140,11 +1138,11 @@ async fn engine_responses(gateway: Arc<Gateway>, request: ResponsesRequest) -> A
 
 /// `GET /v1/responses` — the OpenAI Responses WebSockets beta
 /// (`openai-beta: responses_websockets=2026-02-06`). codex-tui 0.145+ attempts a
-/// WS upgrade here FIRST; on any non-101 it falls back to HTTPS POST (above), so
-/// the existing SSE path remains the fallback.
+/// WS upgrade here first; on any non-101 it falls back to HTTPS POST, so the
+/// SSE path remains the fallback.
 ///
 /// Protocol (best-effort, reverse-engineered from the codex binary — the beta is
-/// undocumented): after the 101, the client sends ONE frame carrying the
+/// undocumented): after the 101, the client sends one frame carrying the
 /// `ResponsesRequest` JSON — either a text frame (plain JSON) or a binary frame
 /// (zstd-compressed JSON, mirroring codex's `enable_request_compression` HTTP
 /// path). The server then streams `response.*` events as text frames, each a
@@ -1154,9 +1152,9 @@ async fn engine_responses(gateway: Arc<Gateway>, request: ResponsesRequest) -> A
 ///
 /// A request that qualifies for native forwarding is POSTed to the upstream's
 /// own `/v1/responses` and that stream's events become the frames
-/// (`responses_ws_relay_native`). Every other request reuses the SAME engine
+/// (`responses_ws_relay_native`). Every other request reuses the same engine
 /// path as `post_responses` (`stream_responses`), so model resolution,
-/// failover, and the tool loop are unchanged.
+/// failover, and the tool loop are identical.
 async fn get_responses(
     State(gateway): State<Arc<Gateway>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -1258,7 +1256,7 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     };
     request.stream = true;
 
-    // 3. Run the turn through the SAME engine path as the HTTP POST.
+    // 3. Run the turn through the same engine path as the HTTP POST.
     let event_stream = match gateway.stream_responses(request).await {
         Ok(s) => s,
         Err(err) => {
@@ -1685,9 +1683,9 @@ async fn handle_post_messages(
 
 /// Tag a response with the model that actually served it, so a model mismatch
 /// (requested model not served → fell back to the loaded model) is visible
-/// PER-REQUEST to anyone inspecting the response (`curl -v`, a proxy, or
+/// per request to anyone inspecting the response (`curl -v`, a proxy, or
 /// response logging) without tailing the throttled engine WARN. The
-/// `x-llmconduit-requested` header is added ONLY when the requested model
+/// `x-llmconduit-requested` header is added only when the requested model
 /// differs from the served one (the mismatch signal); an exact/canonical match
 /// omits it to keep the common case quiet. The `log_api_call` middleware echoes
 /// both headers into the per-request "response prepared" log line.
@@ -1849,21 +1847,18 @@ fn should_proxy_response_header(name: &HeaderName) -> bool {
     !is_hop_by_hop_header(name) && !header_name_eq(name, "content-length")
 }
 
-/// CR1.1: `engine.rs::created_event` stamps `estimated_input_tokens` onto the
-/// canonical `response.created` event as an INTERNAL transport hint -- its
-/// only reader is `AnthropicStreamConverter::handle_created`, which seeds
-/// `message_start.usage.input_tokens` from it (the real upstream count isn't
-/// known until `response.completed`, much later). Every OTHER egress
-/// CONVERTS `response.created` into its own wire shape and never copies the
-/// field across (Chat's `ChatCompletionStreamConverter` reads only `id`); but
-/// this fn is a raw byte-forward of `event.data`, so without this strip a
-/// `/v1/responses` streaming client would see a non-standard field OpenAI's
-/// Responses API has no concept of, breaking the "Responses wire shape
-/// unchanged" contract (a `deny_unknown_fields` consumer or exact-bytes
-/// snapshot). Scoped to `response.created` only -- the only event that can
-/// ever carry the field (`response.in_progress` reuses the same `ResponseStub`
-/// struct but always passes `None`, which `skip_serializing_if` already
-/// omits) -- so every other event is serialized untouched with no clone.
+/// Serialize an engine event for the `/v1/responses` wire, without the
+/// internal `estimated_input_tokens` hint.
+///
+/// The engine sets `estimated_input_tokens` on the canonical
+/// `response.created` event for `AnthropicStreamConverter::handle_created`,
+/// which seeds `message_start.usage.input_tokens` from it. The other egresses
+/// convert `response.created` into their own wire shape and do not copy the
+/// field; this function forwards `event.data` as-is, so it removes the field,
+/// which OpenAI's Responses API does not define. Only `response.created` can
+/// carry it (`response.in_progress` reuses `ResponseStub` with `None`, which
+/// `skip_serializing_if` omits), so every other event is serialized without
+/// a clone.
 fn responses_wire_event_data(event: &crate::engine::SseEvent) -> String {
     if event.event != "response.created" {
         return event.data.to_string();
@@ -2135,8 +2130,8 @@ fn anthropic_model_entry(entry: &Value, config: &crate::config::Config) -> Optio
 
 /// Parse a creation timestamp from common upstream formats.
 ///
-/// - `created_at` → ISO 8601 string (passed through)
-/// - `created`    → Unix epoch integer / float (⇒ ISO 8601 string)
+/// - `created_at` → ISO 8601 string (passed through).
+/// - `created`    → Unix epoch integer / float (⇒ ISO 8601 string).
 fn parse_created_at(map: &serde_json::Map<String, Value>) -> Option<String> {
     match map.get("created_at").and_then(Value::as_str) {
         Some(iso) => Some(iso.to_string()),
@@ -2299,14 +2294,12 @@ mod tests {
         assert!(should_proxy_response_header(&name));
     }
 
-    /// CR1.1: `response.created` is the only event that can carry the
-    /// internal `estimated_input_tokens` hint (`engine.rs::created_event`
-    /// stamps it there for the Anthropic egress's `handle_created` to read);
-    /// the raw-forward `/v1/responses` egress must strip it before it reaches
-    /// the wire. The rest of the `response` object survives untouched, and a
-    /// different event carrying an incidentally-named field is passed through
-    /// byte-identical -- the strip is scoped to `response.created` only, not
-    /// a blanket key filter.
+    /// `response.created` is the only event that can carry the internal
+    /// `estimated_input_tokens` hint, and the `/v1/responses` egress must
+    /// strip it before it reaches the wire. The rest of the `response` object
+    /// survives untouched, and a different event carrying a field of the same
+    /// name is passed through byte-identical: the strip is scoped to
+    /// `response.created`, not a blanket key filter.
     #[test]
     fn responses_wire_event_data_strips_estimate_from_created_only() {
         let created = crate::engine::SseEvent {
@@ -2338,9 +2331,9 @@ mod tests {
         );
     }
 
-    /// Defensive: a `response.created` event with no `response` object at all
-    /// (malformed/unexpected shape) must not panic -- it just serializes
-    /// through unchanged.
+    /// A `response.created` event with no `response` object at all
+    /// (malformed/unexpected shape) must not panic: it serializes through
+    /// unchanged.
     #[test]
     fn responses_wire_event_data_tolerates_missing_response_object() {
         let event = crate::engine::SseEvent {
@@ -2366,7 +2359,7 @@ mod tests {
             original_bytes
         );
 
-        // gzip
+        // gzip.
         let mut gz = flate2::read::GzEncoder::new(
             std::io::Cursor::new(original),
             flate2::Compression::default(),
@@ -2378,7 +2371,7 @@ mod tests {
             original_bytes
         );
 
-        // deflate (zlib-wrapped)
+        // deflate (zlib-wrapped).
         let mut zlib = flate2::read::ZlibEncoder::new(
             std::io::Cursor::new(original),
             flate2::Compression::default(),
@@ -2391,7 +2384,7 @@ mod tests {
             original_bytes
         );
 
-        // brotli
+        // brotli.
         let mut br = brotli::CompressorReader::new(std::io::Cursor::new(original), 4096, 11, 22);
         let mut out = Vec::new();
         br.read_to_end(&mut out).expect("br encode");

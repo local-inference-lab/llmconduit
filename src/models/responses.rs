@@ -550,18 +550,17 @@ pub struct ResponseCreatedPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseStub {
     pub id: String,
-    /// An EARLY, coarse ESTIMATE of prompt input tokens
-    /// (`engine::estimate_input_tokens`,
-    /// ~4 bytes/token over the lowered upstream payload), threaded onto
-    /// `response.created` ONLY -- never `response.in_progress`, which reuses
-    /// this same struct via `ResponseCreatedPayload` -- so the Anthropic
-    /// streaming converter can seed `message_start.usage.input_tokens` with a
-    /// plausible non-zero value instead of a hardcoded `0`. The REAL upstream
-    /// tokenizer count is not known this early; it arrives later on
-    /// `response.completed`'s `usage` and always overrides this estimate at
-    /// the terminal event. `skip_serializing_if` keeps the OpenAI/Responses
-    /// wire shape byte-unchanged for any consumer that never reads this
-    /// additive, canonical-protocol-internal field.
+    /// A coarse estimate of prompt input tokens
+    /// (`engine::estimate_input_tokens`, ~4 bytes/token over the lowered
+    /// upstream payload), set on `response.created` only -- never on
+    /// `response.in_progress`, which reuses this struct via
+    /// `ResponseCreatedPayload` -- so the Anthropic streaming converter can
+    /// seed `message_start.usage.input_tokens` with a plausible non-zero
+    /// value. The upstream tokenizer count is not known this early; it
+    /// arrives on `response.completed`'s `usage` and overrides this estimate
+    /// at the terminal event. `skip_serializing_if` omits the field when
+    /// absent, so consumers that never read this gateway-internal extension
+    /// see the standard Responses wire shape.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub estimated_input_tokens: Option<u64>,
 }
@@ -571,12 +570,12 @@ pub struct ResponseCompletedPayload {
     pub response: ResponseResource,
 }
 
-/// Typed terminal reason for a canonical response (T7). The engine sets this
-/// from the upstream `finish_reason` at terminal emission; G8 reasoning-
-/// promotion gating reads it (`Stop` ⇒ clean stop ⇒ may promote reasoning to
-/// text) instead of string-matching the event type (`response.completed` vs
-/// `response.incomplete`), so a future non-stop terminal reason arriving as
-/// `response.completed` can no longer wrongly promote.
+/// Typed terminal reason for a canonical response. The engine sets this from
+/// the upstream `finish_reason` at terminal emission; the Anthropic
+/// converter's reasoning-promotion gate reads it (`Stop` ⇒ clean stop ⇒ may
+/// promote reasoning to text) instead of string-matching the event type
+/// (`response.completed` vs `response.incomplete`), so a non-stop terminal
+/// reason arriving as `response.completed` does not promote.
 ///
 /// Serialized as a kebab/snake string on the wire (`"stop"`, `"length"`,
 /// `"tool_calls"`, `"content_filter"`, `"other"`). Unknown upstream finish
@@ -584,15 +583,15 @@ pub struct ResponseCompletedPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
-    /// `finish_reason: stop` — a clean completion. The ONLY reason that permits
-    /// promoting a reasoning-only turn to a `text` block (G8).
+    /// `finish_reason: stop` — a clean completion. The only reason that permits
+    /// promoting a reasoning-only turn to a `text` block.
     Stop,
     /// `finish_reason: length` — hit the output-token cap (`response.incomplete`,
     /// `incomplete_details.reason: max_output_tokens`). Never promote.
     Length,
     /// `finish_reason: tool_calls` — the turn ended on a tool-call batch. Never
     /// promote (the reasoning prefaced tools, not a final answer). Serialized as
-    /// `tool_calls` (matching the upstream finish_reason vocabulary), NOT
+    /// `tool_calls` (matching the upstream finish_reason vocabulary), not
     /// `tool_call` (which `rename_all = "snake_case"` would produce).
     #[serde(rename = "tool_calls")]
     ToolCall,
@@ -605,8 +604,8 @@ pub enum TerminalReason {
 }
 
 impl TerminalReason {
-    /// Whether this is a CLEAN STOP — the only terminal reason that permits G8
-    /// reasoning-promotion to a `text` block.
+    /// Whether this is a clean stop — the only terminal reason that permits
+    /// promoting reasoning to a `text` block.
     pub fn is_clean_stop(self) -> bool {
         matches!(self, TerminalReason::Stop)
     }
@@ -643,7 +642,7 @@ pub struct ResponseResource {
     /// sequence from a natural end-of-sequence completion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequence: Option<String>,
-    /// Typed terminal reason (T7). `None` only on non-terminal `response`
+    /// Typed terminal reason. `None` only on non-terminal `response`
     /// resources (e.g. `response.created`); the terminal `response.completed` /
     /// `response.incomplete` event always carries it so the Anthropic converter
     /// can gate reasoning-promotion on `reason.is_clean_stop()` rather than the
@@ -838,13 +837,10 @@ mod tests {
         }
     }
 
-    /// C3 (AGENTS.md: no new wire field without a round-trip test): `ResponseStub`
-    /// gained `estimated_input_tokens` (the early G3 estimate the engine threads
-    /// onto `response.created` so the Anthropic converter can seed a non-zero
-    /// `message_start.usage.input_tokens`). PRESENT survives a
-    /// serialize -> deserialize round-trip; ABSENT (`None`) is OMITTED from the
-    /// wire entirely (not serialized as `null`), so the OpenAI/Responses shape
-    /// stays byte-unchanged for any caller that never reads this field.
+    /// `ResponseStub::estimated_input_tokens` survives a serialize ->
+    /// deserialize round-trip when present, and is omitted from the wire
+    /// entirely when `None` (not serialized as `null`), so the standard
+    /// Responses shape is unchanged for any caller that never reads the field.
     #[test]
     fn response_stub_estimated_input_tokens_round_trips_present_and_absent() {
         let present = ResponseStub {

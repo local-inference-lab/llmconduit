@@ -1,5 +1,5 @@
 //! Non-streaming collector: accumulates the stream converter's events into
-//! a single `AnthropicMessageResponse` (T8: split out of the main module).
+//! a single `AnthropicMessageResponse`.
 
 use super::AnthropicStreamConverter;
 use super::response_usage;

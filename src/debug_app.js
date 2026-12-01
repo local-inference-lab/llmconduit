@@ -3,7 +3,7 @@
   // ------------------------------------------------------------------------
 
   const DASHBOARD_KEY = "__dashboard__";
-  const TILE_LINGER_MS = 30_000; // must match CSS opacity transition on request-tile
+  const TILE_LINGER_MS = 30_000; // Must match the CSS opacity transition on request-tile.
   const CLIENT_PAYLOAD_PREVIEW_CHAR_LIMIT = 24 * 1024 * 1024;
   const CLIENT_TOTAL_PAYLOAD_PREVIEW_CHAR_LIMIT = 128 * 1024 * 1024;
   const CLIENT_SEGMENT_TEXT_CHAR_LIMIT = 256 * 1024;
@@ -704,7 +704,7 @@
     constructor() {
       super();
       this.requests = new Map();
-      this.order = []; // newest first
+      this.order = []; // Newest first.
       this.selectedId = DASHBOARD_KEY;
       this.retentionMs = 30 * 60 * 1000;
       this.searchQuery = "";
@@ -761,7 +761,7 @@
           reasoningUserToggles: carried?.reasoningUserToggles ?? new Map(),
           reasoningAutoClosed: carried?.reasoningAutoClosed ?? new Set(),
           // Detail-view local state: accordion open/close choices the user made
-          // (keyed by section key) and the segments index where the CURRENT
+          // (keyed by section key) and the segments index where the current
           // upstream round's live stream begins (everything before it is
           // represented structurally in the latest payload event).
           detailToggles: carried?.detailToggles ?? new Map(),
@@ -1188,7 +1188,7 @@
 
       this._setText("items", `${formatCount(request.stats?.input_items)} items`);
       this._setText("tools", `${formatCount(request.stats?.tool_count)} tools`);
-      // Real token usage (D3) beats the input-chars heuristic once it arrives.
+      // Real token usage beats the input-chars heuristic once it arrives.
       this._setText("chars", request.usage
               ? `${formatCompact(request.usage.total)} tok`
               : `${formatCount(request.stats?.input_chars)} chars`);
@@ -1369,7 +1369,7 @@
         this._clear.addEventListener("click", () => this._close());
         this._input.addEventListener("input", () => {
           // Debounced: the filter pass scans every request's payload previews
-          // (now full-fidelity, possibly megabytes), so run it once per typing
+          // (full-fidelity, possibly megabytes), so run it once per typing
           // pause instead of per keystroke.
           clearTimeout(this._debounce);
           this._debounce = setTimeout(() => store.setSearchQuery(this._input.value), 150);
@@ -1451,7 +1451,7 @@
 
   // Batched scroll-anchoring. Tiles call scheduleStickToBottom(tile) from
   // their refresh; we flush all pending anchors in one rAF callback. Reading
-  // scrollHeight per tile in the streaming hot path used to force a layout
+  // scrollHeight per tile in the streaming hot path would force a layout on
   // each call (N tiles -> N layouts per frame). Doing the reads inside a
   // single rAF, after the browser has already laid out for the frame, lets
   // the engine satisfy them from cached layout state.
@@ -1547,12 +1547,9 @@
     }
     attributeChangedCallback() { if (this._built) this._sync(); }
     setText(text) {
-      // Each _renderBody call creates a fresh reasoning-block, so an
-      // inequality check would always pass anyway -- but keep it explicit
-      // so that if we ever reuse blocks, an unchanged text doesn't trigger
-      // a redundant DOM mutation. Note: textContent preserves all
-      // whitespace exactly, so trailing characters (incl. italic glyphs)
-      // are written verbatim.
+      // The tile calls this on every refresh of a block that is still
+      // streaming. setNodeText leaves the DOM alone when the text is
+      // unchanged and writes whitespace verbatim.
       if (!this._body) return;
       setNodeText(this._body, text);
     }
@@ -1778,7 +1775,7 @@
             if (tailEntry.node.parentNode === body) body.removeChild(tailEntry.node);
             rendered.pop();
           }
-          tailEntry = null; // fall through to append loop
+          tailEntry = null; // Fall through to the append loop.
         }
       }
 
@@ -2466,7 +2463,7 @@
       });
 
       // Live stream of the current round, in arrival order — one section per
-      // consecutive same-kind run, NOT merged across the whole request.
+      // consecutive same-kind run, not merged across the whole request.
       // Earlier rounds already appear structurally above (they're in the
       // latest upstream payload), so start at the live watermark.
       const segs = request.segments;

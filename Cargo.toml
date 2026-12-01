@@ -34,9 +34,9 @@ serde = { version = "1", features = ["derive"] }
 # client's key order.
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
-# Read-only TOML config support (G7). `parse`+`serde` only; we never serialize
+# Read-only TOML config support. `parse`+`serde` only; we never serialize
 # back to TOML (config is written as YAML), so `display` is intentionally off.
-# `preserve_order` makes the TOML deserializer iterate tables in DOCUMENT order
+# `preserve_order` makes the TOML deserializer iterate tables in document order
 # (not sorted), so `model_routes` glob precedence follows declaration order
 # identically to the YAML path — load-bearing for first-match-wins routing.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "preserve_order"] }
@@ -67,8 +67,8 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 pretty_assertions = "1"
 # `test-util` enables tokio's paused-clock test controls (`pause`/`advance`,
-# `#[tokio::test(start_paused = true)]`) used to deterministically exercise the
-# axum SSE keep-alive idle timer in tests. `net`/`io-util` drive the real-TCP
-# WebSocket tests (`axum::serve` + a raw upgrade request).
+# `#[tokio::test(start_paused = true)]`), with which tests step timers such as
+# the SSE keep-alive idle timer deterministically. `net`/`io-util` drive the
+# real-TCP WebSocket tests (`axum::serve` + a raw upgrade request).
 tokio = { version = "1", features = ["test-util", "net", "io-util"] }
 wiremock = "0.6"

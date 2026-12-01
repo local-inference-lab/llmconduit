@@ -20,7 +20,7 @@ fn emit_git_provenance() {
 
     let git_hash =
         run(&["git", "rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    // `--untracked-files=no`: dirty means a TRACKED file differs from HEAD, so a
+    // `--untracked-files=no`: dirty means a tracked file differs from HEAD, so a
     // stray scratch/log file in the working tree does not flip the provenance flag.
     let dirty = match run(&["git", "status", "--porcelain", "--untracked-files=no"]) {
         Some(out) => !out.is_empty(),

@@ -17,10 +17,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// E1: cap on the unknown-tool argument text carried on a [`RejectedToolCall`].
-/// The args were never executable, so they are kept only for the operator log +
-/// the synthetic repair-round echo; cap them so a hostile/huge argument blob
-/// cannot bloat the log line or the repair prompt.
+/// Cap on the unknown-tool argument text carried on a [`RejectedToolCall`].
+/// The args were never executable, so they are kept only for the operator log
+/// and the synthetic repair-round echo; cap them so a hostile/huge argument
+/// blob cannot bloat the log line or the repair prompt.
 const REJECTED_TOOL_ARGS_CAP_BYTES: usize = 2048;
 
 #[derive(Debug, Clone)]
@@ -54,22 +54,22 @@ pub struct ResolvedToolCall {
     pub internal_call: ChatToolCall,
 }
 
-/// Why a streamed upstream tool call was soft-rejected instead of executed (E1).
+/// Why a streamed upstream tool call was soft-rejected instead of executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolRejectionReason {
-    /// The tool name was NOT in the offered tool set for this turn — a
-    /// hallucinated/unoffered tool (e.g. a Claude Code tool the client DEFERS
-    /// behind `ToolSearch` and did not offer). NOT executable, NOT handed off.
+    /// The tool name was not in the offered tool set for this turn — a
+    /// hallucinated/unoffered tool (e.g. a Claude Code tool the client defers
+    /// behind `ToolSearch` and did not offer). Not executable, not handed off.
     UnknownTool,
 }
 
 /// A streamed upstream tool call that [`StreamState::finalize`] classified as
-/// non-executable (E1). It is NOT in [`FinalizedAssistantTurn::tool_calls`] (so
+/// non-executable. It is not in [`FinalizedAssistantTurn::tool_calls`] (so
 /// it is never executed or handed to the client); the engine taints the whole
 /// batch, injects a synthetic tool result for it, and runs a bounded in-gateway
 /// repair round so the model can self-correct.
 ///
-/// `raw_arguments` carries the model's argument text capped for LOGGING ONLY —
+/// `raw_arguments` carries the model's argument text capped for logging only —
 /// it is never JSON-parsed (the call was never executable, and parsing untrusted
 /// args of an unknown tool buys nothing but a second failure mode).
 #[derive(Debug, Clone)]
@@ -85,8 +85,8 @@ pub struct FinalizedAssistantTurn {
     pub message_item: Option<ResponseItem>,
     pub reasoning_item: Option<ResponseItem>,
     pub tool_calls: Vec<ResolvedToolCall>,
-    /// E1: tool calls whose name was not in the offered set. Empty on a normal
-    /// turn; non-empty taints the WHOLE batch (no `tool_calls` are executed or
+    /// Tool calls whose name was not in the offered set. Empty on a normal
+    /// turn; non-empty taints the whole batch (no `tool_calls` are executed or
     /// handed off) and triggers the engine's bounded repair round.
     pub rejected_tool_calls: Vec<RejectedToolCall>,
     /// The upstream stopped at its output-token limit (`finish_reason` of
@@ -217,7 +217,7 @@ impl StreamState {
             }
             // vLLM's `stop_reason` carries the matched stop token: a string when
             // a stop string fired, an integer token id (incl. EOS) otherwise.
-            // Only a string is a real stop-sequence match we can surface.
+            // Only a string is a stop-sequence match that can be surfaced.
             if let Some(Value::String(stop)) = &choice.stop_reason
                 && !stop.is_empty()
             {
@@ -309,7 +309,7 @@ impl StreamState {
         let stopped_at_token_limit = self.finish_reason.as_deref() == Some("length");
         let mut truncated_tool_call = false;
         for accumulator in self.tool_calls.into_values() {
-            // A missing function name is still a HARD error: the chunk stream is
+            // A missing function name is a hard error: the chunk stream is
             // malformed, not a recoverable unoffered-tool generation.
             let name = accumulator.name.ok_or_else(|| {
                 AppError::upstream("upstream tool call chunk missing function name")
@@ -318,13 +318,13 @@ impl StreamState {
             let call_id = accumulator
                 .id
                 .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
-            // E1: an unknown/unoffered tool name is a RECOVERABLE upstream
-            // generation error, NOT a hard error (the old `?` aborted the SSE
-            // stream mid-flight). Classify it into `rejected_tool_calls` WITHOUT
+            // An unknown/unoffered tool name is a recoverable upstream
+            // generation error, not a hard error that would abort the SSE
+            // stream. Classify it into `rejected_tool_calls` without
             // JSON-parsing its arguments (never executable), and replay the
             // attempted call into the assistant message so the engine's synthetic
-            // repair-round tool result lines up by `call_id`. Malformed KNOWN-tool
-            // args / invalid `local_shell` below STILL hard-error (unchanged).
+            // repair-round tool result lines up by `call_id`. Malformed
+            // known-tool args and invalid `local_shell` below are hard errors.
             let Some(tool_kind) = registry.get(&name_lc).cloned() else {
                 let raw_arguments =
                     cap_str(&accumulator.arguments_text, REJECTED_TOOL_ARGS_CAP_BYTES);
@@ -499,7 +499,7 @@ impl StreamState {
 
 /// Truncate `s` to at most `cap` bytes on a char boundary, appending a short
 /// elision marker when it was cut. Used to bound unknown-tool argument text on a
-/// [`RejectedToolCall`] (E1) — kept for logging / the synthetic repair echo, not
+/// [`RejectedToolCall`] — kept for logging / the synthetic repair echo, not
 /// for execution.
 fn cap_str(s: &str, cap: usize) -> String {
     if s.len() <= cap {
@@ -531,8 +531,8 @@ fn append_argument_fragment(buffer: &mut String, value: &Value) {
 /// strict JSON parsing ("expected value at line 1 column 2"). Locate the first
 /// balanced JSON object/array and ignore anything around it. String-aware so
 /// braces inside string literals don't confuse the scan. Falls back to the
-/// trimmed input (which will then surface a real parse error) when no JSON
-/// value is present.
+/// trimmed input (which then surfaces a parse error) when no JSON value is
+/// present.
 fn extract_json_arguments(raw: &str) -> &str {
     let Some(start) = raw.find(['{', '[']) else {
         return raw.trim();
@@ -835,10 +835,10 @@ mod tests {
 
     #[test]
     fn finalize_unknown_tool_is_rejected_not_errored() {
-        // E1: an unoffered tool name no longer hard-errors (which aborted the SSE
-        // stream); it is classified into `rejected_tool_calls`, kept OUT of the
-        // executable `tool_calls`, and replayed into the assistant message so the
-        // repair round's synthetic tool result lines up by call_id.
+        // An unoffered tool name is not a hard error: it is classified into
+        // `rejected_tool_calls`, kept out of the executable `tool_calls`, and
+        // replayed into the assistant message so the repair round's synthetic
+        // tool result lines up by call_id.
         let mut state = StreamState::default();
         state.apply_chunk(&tool_call_chunk(
             "c1",
@@ -871,7 +871,7 @@ mod tests {
     fn finalize_mixed_valid_and_unknown_splits_into_tool_calls_and_rejected() {
         // A batch with one offered tool and one hallucinated tool: the valid call
         // resolves into `tool_calls`, the unknown into `rejected_tool_calls`, and
-        // BOTH are replayed into the assistant message (so the engine can supply a
+        // both are replayed into the assistant message (so the engine can supply a
         // synthetic result per call_id when it taints the batch).
         let mut state = StreamState::default();
         state.apply_chunk(&tool_call_chunk(
@@ -901,7 +901,7 @@ mod tests {
         assert_eq!(finalized.tool_calls.len(), 1);
         assert_eq!(finalized.rejected_tool_calls.len(), 1);
         assert_eq!(finalized.rejected_tool_calls[0].name, "Grep");
-        // The assistant message carries BOTH attempted calls.
+        // The assistant message carries both attempted calls.
         let tool_calls = finalized
             .internal_assistant_message
             .expect("assistant message present")
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn finalize_does_not_json_parse_unknown_tool_arguments() {
-        // E1: unknown-tool args are NEVER JSON-parsed (the call was never
+        // Unknown-tool args are never JSON-parsed (the call was never
         // executable). Even syntactically-broken args must classify as rejected,
         // not surface a parse error, and the raw text is carried as-is (capped).
         let mut state = StreamState::default();
@@ -941,7 +941,7 @@ mod tests {
         assert!(capped.starts_with("abcd"));
         assert!(capped.contains("truncated"));
         // Multi-byte boundary: cap mid-char must not panic and stays valid UTF-8.
-        let s = "héllo wörld"; // non-ASCII at byte 1
+        let s = "héllo wörld"; // non-ASCII at byte 1.
         let capped = cap_str(s, 2);
         assert!(capped.is_char_boundary(0));
     }
@@ -1528,14 +1528,14 @@ mod tests {
 
     #[test]
     fn extract_json_arguments_without_json_returns_trimmed() {
-        // No JSON value -> trimmed input, which still surfaces a real error
-        // at the call site (we do not silently swallow genuinely-broken args).
+        // No JSON value -> trimmed input, which surfaces a parse error at the
+        // call site (genuinely broken args are not silently swallowed).
         assert_eq!(extract_json_arguments("  not json  "), "not json");
     }
 
     #[test]
     fn finalize_tolerates_kimi_sentinel_in_web_search_arguments() {
-        // End-to-end through finalize(): the leaked sentinel must no longer
+        // End-to-end through finalize(): the leaked sentinel must not
         // produce `failed to parse upstream tool arguments`.
         let mut state = StreamState::default();
         state.apply_chunk(&tool_call_chunk(

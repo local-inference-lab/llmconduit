@@ -1,41 +1,37 @@
-//! test-support: stream conformance assertions.
+//! Test support: stream conformance assertions.
 //!
-//! Reusable invariant checks for the Anthropic `/v1/messages` **streaming**
-//! wire shape, shared by all
-//! three surfaces that need to assert it:
-//!   - `src/adapters/responses_to_anthropic/tests.rs` -- crate-internal unit
-//!     tests, operate on the converter's own [`AnthropicStreamEvent`] output
-//!     via [`assert_stream_conformant`] (reached as `super::conformance` /
-//!     `crate::adapters::responses_to_anthropic::conformance`).
-//!   - `tests/gateway.rs` -- integration crate, operates on parsed JSON SSE
-//!     (the `data:` payload of each frame, e.g. via the existing
-//!     `parse_anthropic_sse_events` helper) via [`assert_sse_conformant`].
-//!   - `tests/port_streaming_peek.rs` -- integration crate, constructs
+//! Reusable invariant checks for the Anthropic `/v1/messages` streaming wire
+//! shape, in two forms:
+//!   - [`assert_stream_conformant`] operates on the converter's own
+//!     [`AnthropicStreamEvent`] output. The crate's unit tests and integration
+//!     tests that construct
 //!     [`crate::adapters::responses_to_anthropic::AnthropicStreamConverter`]
-//!     directly and operates on its `AnthropicStreamEvent` output via
-//!     [`assert_stream_conformant`].
+//!     directly use it.
+//!   - [`assert_sse_conformant`] operates on parsed JSON SSE (the `data:`
+//!     payload of each frame). Integration tests that read `/v1/messages`
+//!     output over HTTP use it.
 //!
-//! Both `tests/*.rs` files are separate crates that depend on `llmconduit` as
-//! an ordinary library, so this module is `pub` and always compiled (NOT
-//! `#[cfg(test)]`) -- a `#[cfg(test)]` item only exists in `llmconduit`'s own
-//! test build, which the external integration-test crates never link against.
+//! Integration tests are separate crates that depend on `llmconduit` as an
+//! ordinary library, so this module is `pub` and always compiled rather than
+//! `#[cfg(test)]`: a `#[cfg(test)]` item exists only in `llmconduit`'s own
+//! test build, which the integration-test crates never link against.
 //!
 //! Both public entry points normalize their input down to the same internal
-//! `ShapeKind` sequence and run ONE shared invariant walk (`check_shapes`), so
+//! `ShapeKind` sequence and run one shared invariant walk (`check_shapes`), so
 //! the two wire forms (live converter output vs. parsed-JSON-over-the-wire)
-//! can never silently drift apart.
+//! are checked against identical rules.
 //!
-//! # Invariants (from the spec; all six are asserted on every surface except
-//! where `Surface` says otherwise)
-//! 1. Exactly ONE `message_delta`, and it carries a non-null `stop_reason`.
-//! 2. NO `message_delta` before the first `content_block_start`.
-//! 3. NO `message_delta` between a `content_block_delta` and its matching
-//!    `content_block_stop` (never while ANY block is open).
-//! 4. A `thinking` block emits a NON-EMPTY `signature_delta` before it closes.
+//! # Invariants (all six are asserted on every surface except where `Surface`
+//! says otherwise)
+//! 1. Exactly one `message_delta`, and it carries a non-null `stop_reason`.
+//! 2. No `message_delta` before the first `content_block_start`.
+//! 3. No `message_delta` between a `content_block_delta` and its matching
+//!    `content_block_stop` (never while any block is open).
+//! 4. A `thinking` block emits a non-empty `signature_delta` before it closes.
 //! 5. The last two events are `message_delta` then `message_stop`.
 //! 6. `Surface::Error` instead ends with an `error` event (replaces 1 + 5).
 //!
-//! `message_start.input_tokens` is intentionally NOT checked here.
+//! `message_start.input_tokens` is not checked.
 
 use crate::models::anthropic::AnthropicContentBlockStart;
 use crate::models::anthropic::AnthropicDelta;
@@ -46,7 +42,7 @@ use std::collections::BTreeMap;
 /// Which stream surface is being asserted.
 ///
 /// Every surface shares invariants 2-4 (block-shape rules don't depend on
-/// WHAT the blocks are); `Surface` only changes the TERMINAL-shape check:
+/// what the blocks are); `Surface` only changes the terminal-shape check:
 /// every surface but [`Surface::Error`] must end `message_delta` then
 /// `message_stop` (invariants 1 + 5), while `Error` must end with an `error`
 /// event instead (a failed turn never gets a clean terminal `message_delta`).
@@ -56,10 +52,8 @@ pub enum Surface {
     TextOnly,
     /// Reasoning (`thinking` block) followed by a text answer.
     ReasoningText,
-    /// A CLIENT-visible `tool_use` block. Deliberately NOT `web_search`:
-    /// `web_search` never calls `record_output_delta` (it emits its blocks
-    /// directly), so it can't exercise the no-progressive-delta invariants
-    /// the way a real client tool call does -- see `mod.rs:534` / AGENTS.md.
+    /// A client-visible `tool_use` block. The hosted `web_search` call is
+    /// [`Surface::WebSearch`] instead.
     ClientToolUse,
     /// Server-side web search: `server_tool_use` + `web_search_tool_result`.
     WebSearch,
@@ -77,7 +71,7 @@ pub fn assert_stream_conformant(events: &[AnthropicStreamEvent], surface: Surfac
 }
 
 /// `Result`-returning form of [`assert_stream_conformant`], for callers (this
-/// module's own self-tests, chiefly) that want to assert REJECTION without
+/// module's own self-tests, chiefly) that want to assert rejection without
 /// relying on `#[should_panic]` message matching.
 pub fn check_stream_conformant(
     events: &[AnthropicStreamEvent],
@@ -87,9 +81,9 @@ pub fn check_stream_conformant(
     check_shapes(&shapes, surface)
 }
 
-/// Assert `events` (parsed Anthropic SSE `data:` JSON payloads -- e.g. via the
-/// integration crates' `parse_anthropic_sse_events`) is wire-conformant for
-/// `surface`. Panics naming the failing invariant and the event index.
+/// Assert `events` (parsed Anthropic SSE `data:` JSON payloads) is
+/// wire-conformant for `surface`. Panics naming the failing invariant and the
+/// event index.
 pub fn assert_sse_conformant(events: &[Value], surface: Surface) {
     if let Err(failure) = check_sse_conformant(events, surface) {
         panic!("{failure}");
@@ -128,9 +122,8 @@ enum ShapeKind {
     Ping,
     Error,
     /// Anything outside the Anthropic streaming vocabulary above. Carries no
-    /// invariant weight (skipped during the walk) -- forward-compatible with
-    /// an SSE event type the harness doesn't (yet) know about, rather than
-    /// panicking on it.
+    /// invariant weight (skipped during the walk), so an SSE event type the
+    /// checker does not know is tolerated rather than panicking on it.
     Other(String),
 }
 
@@ -187,12 +180,12 @@ impl ShapeKind {
     }
 
     /// Parses the `{"type": "...", ...}` shape produced by serializing
-    /// [`AnthropicStreamEvent`] -- identically what a real Anthropic-conformant
+    /// [`AnthropicStreamEvent`] -- identically what an Anthropic-conformant
     /// SSE source (vLLM native, or this gateway) puts on the wire. Lenient by
     /// design: a missing/unrecognized field degrades to a harmless default
-    /// (`Other`, an absent index, an empty type) rather than panicking --
-    /// malformed JSON is a DIFFERENT bug for a DIFFERENT test to catch; this
-    /// harness only asserts event ORDERING/SHAPE invariants.
+    /// (`Other`, an absent index, an empty type) rather than panicking.
+    /// Malformed JSON is out of scope; this checker only asserts event
+    /// ordering and shape invariants.
     fn from_json(value: &Value) -> Self {
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
@@ -258,7 +251,7 @@ fn content_block_type_name(block: &AnthropicContentBlockStart) -> &'static str {
 }
 
 /// The shared invariant walk. Both public entry points reduce to this after
-/// normalizing their input to `ShapeKind`. Returns the FIRST violated
+/// normalizing their input to `ShapeKind`. Returns the first violated
 /// invariant in event order, so callers get one focused failure instead of a
 /// wall of (possibly redundant) downstream noise.
 fn check_shapes(events: &[ShapeKind], surface: Surface) -> Result<(), String> {
@@ -273,7 +266,7 @@ fn check_shapes(events: &[ShapeKind], surface: Surface) -> Result<(), String> {
     let mut message_delta_count = 0usize;
     let mut message_delta_with_stop_reason = false;
     // index -> (is_thinking, saw_non_empty_signature_delta). Tracks every
-    // OPEN block (started, not yet stopped) so invariant 3 ("never inside an
+    // open block (started, not yet stopped) so invariant 3 ("never inside an
     // open block") and invariant 4 ("a thinking block must be signed before
     // it closes") hold regardless of how many blocks are open at once.
     let mut open_blocks: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
@@ -446,8 +439,9 @@ mod tests {
         }
     }
 
-    /// A PROGRESSIVE (non-terminal) usage `message_delta`, exactly as today's
-    /// `record_output_delta` (`mod.rs:679`) emits it: `stop_reason: None`.
+    /// A non-terminal usage `message_delta` (`stop_reason: None`). The
+    /// converter never emits one; it is the building block of the
+    /// non-conformant fixtures below.
     fn progressive_message_delta(output_tokens: u64) -> AnthropicStreamEvent {
         AnthropicStreamEvent::MessageDelta {
             delta: AnthropicMessageDeltaBody {
@@ -464,7 +458,7 @@ mod tests {
     }
 
     /// Mirrors the native Messages sequence: message_start ->
-    /// signed thinking block -> text block -> ONE terminal message_delta ->
+    /// signed thinking block -> text block -> one terminal message_delta ->
     /// message_stop.
     fn conformant_reasoning_text_events() -> Vec<AnthropicStreamEvent> {
         vec![
@@ -518,18 +512,15 @@ mod tests {
         ]
     }
 
-    /// Mirrors TODAY's broken converter shape (pre-C1..C4, see
-    /// `converts_reasoning_then_text_response` in
-    /// `src/adapters/responses_to_anthropic/tests.rs` for the real sequence
-    /// this hand-built vector reproduces): progressive `message_delta`s
-    /// appear before the first `content_block_start` (the buffered-reasoning
-    /// progress usage), the thinking block closes with NO signature, and
-    /// another progressive `message_delta` lands inside the open text block.
-    fn non_conformant_todays_shape_events() -> Vec<AnthropicStreamEvent> {
+    /// A deliberately non-conformant stream that violates three invariants at
+    /// once: a non-terminal `message_delta` appears before the first
+    /// `content_block_start`, the thinking block closes with no signature, and
+    /// another non-terminal `message_delta` lands inside the open text block.
+    fn multi_violation_events() -> Vec<AnthropicStreamEvent> {
         vec![
             message_start(),
-            // Invariant 2 violation: progressive usage for buffered
-            // reasoning, emitted before any content_block_start exists.
+            // Invariant 2 violation: usage delta emitted before any
+            // content_block_start exists.
             progressive_message_delta(3),
             block_start(
                 0,
@@ -571,16 +562,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_todays_broken_shape() {
-        let failure = check_stream_conformant(
-            &non_conformant_todays_shape_events(),
-            Surface::ReasoningText,
-        )
-        .expect_err("today's broken shape must be rejected");
-        // The FIRST violation (event order) wins: today's shape trips
-        // invariant 2 (progressive delta before the first
-        // content_block_start) before the walk ever reaches the unsigned
-        // thinking block or the mid-block delta.
+    fn rejects_multi_violation_stream_naming_the_first_violation() {
+        let failure = check_stream_conformant(&multi_violation_events(), Surface::ReasoningText)
+            .expect_err("a multi-violation stream must be rejected");
+        // The first violation in event order wins: the fixture trips
+        // invariant 2 (delta before the first content_block_start) before the
+        // walk reaches the unsigned thinking block or the mid-block delta.
         assert!(
             failure.contains("invariant 2"),
             "expected invariant 2 to fire first, got: {failure}"
@@ -589,11 +576,8 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "invariant 2")]
-    fn assert_form_panics_on_todays_broken_shape() {
-        assert_stream_conformant(
-            &non_conformant_todays_shape_events(),
-            Surface::ReasoningText,
-        );
+    fn assert_form_panics_on_multi_violation_stream() {
+        assert_stream_conformant(&multi_violation_events(), Surface::ReasoningText);
     }
 
     #[test]
@@ -606,19 +590,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_todays_broken_shape_json_form() {
-        let json_events: Vec<Value> = non_conformant_todays_shape_events()
+    fn rejects_multi_violation_stream_json_form() {
+        let json_events: Vec<Value> = multi_violation_events()
             .iter()
             .map(|event| serde_json::to_value(event).expect("serialize AnthropicStreamEvent"))
             .collect();
         let failure = check_sse_conformant(&json_events, Surface::ReasoningText)
-            .expect_err("today's broken shape must be rejected (JSON form)");
+            .expect_err("a multi-violation stream must be rejected (JSON form)");
         assert!(failure.contains("invariant 2"), "got: {failure}");
     }
 
-    // -- Targeted single-invariant tests: each isolates ONE violation so a
-    // later phase (C1-C4) can trust that a failure message names the RIGHT
-    // invariant. --
+    // -- Targeted single-invariant tests: each isolates one violation to
+    // prove the failure message names the violated invariant. --
 
     #[test]
     fn invariant1_rejects_more_than_one_message_delta() {
@@ -662,7 +645,7 @@ mod tests {
                 },
             ),
             block_stop(0),
-            // stop_reason: None, but the ONLY message_delta in the stream.
+            // stop_reason: None, but the only message_delta in the stream.
             progressive_message_delta(1),
             AnthropicStreamEvent::MessageStop,
         ];
@@ -781,7 +764,7 @@ mod tests {
             ),
             block_stop(0),
             terminal_message_delta("end_turn", 1),
-            AnthropicStreamEvent::Ping, // not message_stop
+            AnthropicStreamEvent::Ping, // not message_stop.
         ];
         let failure = check_stream_conformant(&events, Surface::TextOnly).expect_err("must reject");
         assert!(failure.contains("invariant 5"), "got: {failure}");
