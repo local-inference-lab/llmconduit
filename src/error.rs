@@ -155,6 +155,12 @@ impl AppError {
         self
     }
 
+    /// Replace the text clients receive, keeping `message` for the server log.
+    pub(crate) fn with_client_message(mut self, client_message: impl Into<String>) -> Self {
+        self.client_message = client_message.into();
+        self
+    }
+
     /// A 502 for a failed upstream attempt, tagged with how the attempt failed.
     pub(crate) fn upstream_failure(message: impl Into<String>, failure: UpstreamFailure) -> Self {
         Self {
@@ -254,6 +260,19 @@ mod tests {
     async fn test_upstream_error_shows_detail() {
         let body = response_body_string(AppError::upstream("provider returned 500: oops")).await;
         assert!(body.contains("provider returned 500: oops"));
+    }
+
+    #[tokio::test]
+    async fn with_client_message_keeps_the_log_detail_out_of_the_response() {
+        let error = AppError::upstream("request to http://10.0.0.5:8000/v1 failed")
+            .with_client_message("upstream \"primary\" failed");
+        assert_eq!(
+            error.to_string(),
+            "request to http://10.0.0.5:8000/v1 failed"
+        );
+        let body = response_body_string(error).await;
+        assert!(body.contains("upstream \\\"primary\\\" failed"), "{body}");
+        assert!(!body.contains("10.0.0.5"), "{body}");
     }
 
     #[test]

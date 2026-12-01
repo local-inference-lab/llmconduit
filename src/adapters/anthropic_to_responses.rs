@@ -578,22 +578,25 @@ fn convert_tools(tools: &Option<Vec<AnthropicTool>>) -> Vec<ToolSpec> {
                 // `web_search_20250305`, which Claude Code always sends and
                 // forces via `tool_choice`) must run server-side via Brave, so
                 // it maps to `ToolSpec::WebSearch` rather than a client
-                // `Function`. The `type` field is dropped at deserialization,
-                // so the tool name is the only signal available here.
-                .map(|tool| match tool.name.as_str() {
-                    "web_search" => ToolSpec::WebSearch {
-                        external_web_access: None,
-                        filters: None,
-                        user_location: None,
-                        search_context_size: None,
-                        search_content_types: None,
-                    },
-                    _ => ToolSpec::Function {
-                        name: tool.name,
-                        description: tool.description.unwrap_or_default(),
-                        strict: false,
-                        parameters: tool.input_schema,
-                    },
+                // `Function`. The tool `type` decides: a client tool that is
+                // only named `web_search` stays a `Function` with its schema.
+                .map(|tool| {
+                    if tool.is_hosted_web_search() {
+                        ToolSpec::WebSearch {
+                            external_web_access: None,
+                            filters: None,
+                            user_location: None,
+                            search_context_size: None,
+                            search_content_types: None,
+                        }
+                    } else {
+                        ToolSpec::Function {
+                            name: tool.name,
+                            description: tool.description.unwrap_or_default(),
+                            strict: false,
+                            parameters: tool.input_schema,
+                        }
+                    }
                 })
                 .collect()
         }
@@ -1072,11 +1075,13 @@ mod tests {
             }],
             tools: Some(vec![
                 AnthropicTool {
+                    kind: None,
                     name: "zulu".to_string(),
                     description: Some("Z".to_string()),
                     input_schema: json!({"type": "object"}),
                 },
                 AnthropicTool {
+                    kind: None,
                     name: "alpha".to_string(),
                     description: Some("A".to_string()),
                     input_schema: json!({
@@ -1333,6 +1338,50 @@ mod tests {
     }
 
     #[test]
+    fn hosted_web_search_is_recognised_by_tool_type_not_name() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}}
+        });
+        let tools = |tools: Value| -> Vec<ToolSpec> {
+            convert_tools(&Some(serde_json::from_value(tools).unwrap()))
+        };
+        let hosted = ToolSpec::WebSearch {
+            external_web_access: None,
+            filters: None,
+            user_location: None,
+            search_context_size: None,
+            search_content_types: None,
+        };
+        let client = |name: &str, parameters: Value| ToolSpec::Function {
+            name: name.to_string(),
+            description: String::new(),
+            strict: false,
+            parameters,
+        };
+
+        for kind in ["web_search_20250305", "web_search_20260209"] {
+            assert_eq!(
+                tools(json!([{"type": kind, "name": "web_search", "max_uses": 3}])),
+                vec![hosted.clone()],
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            tools(json!([{"name": "web_search", "input_schema": schema}])),
+            vec![client("web_search", schema.clone())]
+        );
+        assert_eq!(
+            tools(json!([{"type": "custom", "name": "web_search", "input_schema": schema}])),
+            vec![client("web_search", schema.clone())]
+        );
+        assert_eq!(
+            tools(json!([{"type": "bash_20250124", "name": "bash"}])),
+            vec![client("bash", json!({"type": "object"}))]
+        );
+    }
+
+    #[test]
     fn converts_anthropic_tool_choice_variants() {
         let request = AnthropicRequest {
             model: "claude-3-5-sonnet-20241022".to_string(),
@@ -1343,6 +1392,7 @@ mod tests {
                 content: AnthropicContent::Text("Hello".to_string()),
             }],
             tools: Some(vec![AnthropicTool {
+                kind: None,
                 name: "echo".to_string(),
                 description: Some("Echo".to_string()),
                 input_schema: json!({"type": "object"}),

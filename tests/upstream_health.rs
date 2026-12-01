@@ -21,13 +21,23 @@ fn sse(content: &str) -> String {
     format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
 }
 
+/// Serve a model list at `/v1/models`. The response closes its connection, so
+/// a probe leaves the gateway's HTTP client no idle connection to `server`: a
+/// request sent after the server is shut down has to dial, and is refused.
 async fn mount_models(server: &MockServer, models: &[&str]) {
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "object": "list",
-            "data": models.iter().map(|id| json!({"id": id, "object": "model"})).collect::<Vec<_>>()
-        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("connection", "close")
+                .set_body_json(json!({
+                    "object": "list",
+                    "data": models
+                        .iter()
+                        .map(|id| json!({"id": id, "object": "model"}))
+                        .collect::<Vec<_>>()
+                })),
+        )
         .mount(server)
         .await;
 }
@@ -250,6 +260,261 @@ async fn an_in_stream_error_frame_from_a_standalone_upstream_does_not_affect_the
         let (status, body) = chat(&app, "model-a").await;
         assert_eq!(status, 200, "routing={routing}: {body}");
         assert_eq!(body["choices"][0]["message"]["content"], "served");
+    }
+}
+
+async fn post(app: &Router, uri: &str, body: Value) -> (u16, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn count_tokens(app: &Router, model: &str) -> (u16, Value) {
+    post(
+        app,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await
+}
+
+async fn mount_tokenize(server: &MockServer, response: ResponseTemplate, times: Option<u64>) {
+    let mock = Mock::given(method("POST"))
+        .and(path("/tokenize"))
+        .respond_with(response);
+    match times {
+        Some(times) => mock.up_to_n_times(times).mount(server).await,
+        None => mock.mount(server).await,
+    }
+}
+
+fn token_count(count: u64) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"count": count}))
+}
+
+async fn tokenize_hits(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/tokenize")
+        .count()
+}
+
+/// A tokenize call that fails with a status other than 404 or 405 fails that
+/// count with an upstream error. The next count calls the upstream again.
+#[tokio::test]
+async fn a_failed_tokenize_call_fails_one_count_and_the_next_is_counted() {
+    for routing in [false, true] {
+        for failure in [500, 503, 400, 401] {
+            let server = MockServer::start().await;
+            mount_models(&server, &["model-a"]).await;
+            mount_tokenize(
+                &server,
+                ResponseTemplate::new(failure).set_body_string("tokenizer-fault"),
+                Some(1),
+            )
+            .await;
+            mount_tokenize(&server, token_count(7), None).await;
+            let (config, _) = single_upstream_config(&format!("{}/v1", server.uri()), routing);
+            let app = llmconduit::build_app(config).await;
+
+            let (status, body) = count_tokens(&app, "model-a").await;
+            assert_eq!(status, 502, "routing={routing} {failure}: {body}");
+            assert_eq!(body["error"]["type"], "api_error", "{body}");
+            assert!(
+                message(&body).contains(&failure.to_string()),
+                "routing={routing} {failure}: {body}"
+            );
+
+            let (status, body) = count_tokens(&app, "model-a").await;
+            assert_eq!(status, 200, "routing={routing} {failure}: {body}");
+            assert_eq!(body, json!({"input_tokens": 7}));
+            assert_eq!(tokenize_hits(&server).await, 2);
+        }
+    }
+}
+
+/// A tokenize response that is not a token count fails that count and leaves
+/// counting on.
+#[tokio::test]
+async fn a_malformed_tokenize_response_fails_one_count_and_the_next_is_counted() {
+    for malformed in [
+        ResponseTemplate::new(200).set_body_string("not json"),
+        ResponseTemplate::new(200).set_body_json(json!({"tokens": [1, 2]})),
+    ] {
+        let server = MockServer::start().await;
+        mount_models(&server, &["model-a"]).await;
+        mount_tokenize(&server, malformed, Some(1)).await;
+        mount_tokenize(&server, token_count(7), None).await;
+        let (config, _) = single_upstream_config(&format!("{}/v1", server.uri()), false);
+        let app = llmconduit::build_app(config).await;
+
+        let (status, body) = count_tokens(&app, "model-a").await;
+        assert_eq!(status, 502, "{body}");
+        let (status, body) = count_tokens(&app, "model-a").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, json!({"input_tokens": 7}));
+    }
+}
+
+/// A 404 or 405 from the tokenize route means the endpoint has no tokenize
+/// API. Counting is then answered with 404 without calling that endpoint
+/// again, and other endpoints keep counting.
+#[tokio::test]
+async fn a_404_or_405_from_tokenize_turns_counting_off_for_that_endpoint_only() {
+    for missing in [404, 405] {
+        let without = MockServer::start().await;
+        mount_models(&without, &["model-a"]).await;
+        mount_tokenize(&without, ResponseTemplate::new(missing), None).await;
+        let with = MockServer::start().await;
+        mount_models(&with, &["model-b"]).await;
+        mount_tokenize(&with, token_count(9), None).await;
+        let app = llmconduit::build_app(config(json!({"upstreams": [
+            {"name": "without", "upstream_base_url": format!("{}/v1", without.uri())},
+            {"name": "with", "upstream_base_url": format!("{}/v1", with.uri())}
+        ]})))
+        .await;
+
+        for _ in 0..3 {
+            let (status, body) = count_tokens(&app, "model-a").await;
+            assert_eq!(status, 404, "{missing}: {body}");
+            assert_eq!(body["error"]["type"], "not_found_error", "{body}");
+        }
+        assert_eq!(tokenize_hits(&without).await, 1, "{missing}");
+
+        let (status, body) = count_tokens(&app, "model-b").await;
+        assert_eq!(status, 200, "{missing}: {body}");
+        assert_eq!(body, json!({"input_tokens": 9}));
+    }
+}
+
+/// In a fallback chain a provider that fails the tokenize call is not taken
+/// for a provider without the API: the count fails, and the next count is
+/// served by the provider that failed before.
+#[tokio::test]
+async fn a_chain_reports_a_failed_tokenize_call_even_when_the_fallback_has_no_tokenize_api() {
+    let primary = MockServer::start().await;
+    mount_models(&primary, &["model-a"]).await;
+    mount_tokenize(&primary, ResponseTemplate::new(500), Some(1)).await;
+    mount_tokenize(&primary, token_count(5), None).await;
+    let fallback = MockServer::start().await;
+    mount_models(&fallback, &["model-a"]).await;
+    mount_tokenize(&fallback, ResponseTemplate::new(404), None).await;
+    let app = llmconduit::build_app(config(json!({
+        "upstream_base_url": format!("{}/v1", primary.uri()),
+        "fallback_upstreams": [
+            {"name": "backup", "upstream_base_url": format!("{}/v1", fallback.uri())}
+        ]
+    })))
+    .await;
+
+    let (status, body) = count_tokens(&app, "model-a").await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(tokenize_hits(&fallback).await, 1);
+
+    let (status, body) = count_tokens(&app, "model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"input_tokens": 5}));
+}
+
+/// A tokenize call that cannot connect is an upstream error of that count.
+/// Counting works again once the endpoint is back.
+#[tokio::test]
+async fn a_refused_tokenize_call_is_an_upstream_error_and_counting_resumes_afterwards() {
+    for routing in [false, true] {
+        let (server, address) = closable_server().await;
+        mount_models(&server, &["model-a"]).await;
+        let (config, name) = single_upstream_config(&format!("http://{address}/v1"), routing);
+        let (app, gateway) = llmconduit::build_app_with_gateway(config).await;
+        refused(server, address).await;
+
+        let (status, body) = count_tokens(&app, "model-a").await;
+        assert_eq!(status, 502, "routing={routing}: {body}");
+        assert_eq!(
+            message(&body),
+            format!("upstream tokenize request failed: could not connect to upstream {name:?}"),
+            "routing={routing}"
+        );
+
+        let server = restarted(address).await;
+        mount_models(&server, &["model-a"]).await;
+        mount_tokenize(&server, token_count(3), None).await;
+        gateway.probe_upstreams().await;
+        let (status, body) = count_tokens(&app, "model-a").await;
+        assert_eq!(status, 200, "routing={routing}: {body}");
+        assert_eq!(body, json!({"input_tokens": 3}));
+    }
+}
+
+/// A request that cannot connect to its upstream is answered with a message
+/// that names the upstream as configured. The endpoint address appears in no
+/// client-visible body on any surface.
+#[tokio::test]
+async fn a_dial_failure_names_the_upstream_and_not_its_address() {
+    let chat_body = json!({
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let messages_body = json!({
+        "model": "model-a",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let surfaces = [
+        ("/v1/chat/completions", "chat", chat_body),
+        ("/v1/messages", "chat", messages_body),
+        (
+            "/v1/responses",
+            "chat",
+            json!({"model": "model-a", "input": "hi"}),
+        ),
+        (
+            "/v1/completions",
+            "completions",
+            json!({"model": "model-a", "prompt": "hi"}),
+        ),
+    ];
+    for routing in [false, true] {
+        for (uri, what, request) in &surfaces {
+            let (server, address) = closable_server().await;
+            mount_models(&server, &["model-a"]).await;
+            let (config, name) = single_upstream_config(&format!("http://{address}/v1"), routing);
+            let app = llmconduit::build_app(config).await;
+            refused(server, address).await;
+
+            let (status, body) = post(&app, uri, request.clone()).await;
+            assert_eq!(status, 502, "routing={routing} {uri}: {body}");
+            assert_eq!(
+                message(&body),
+                format!("upstream {what} request failed: could not connect to upstream {name:?}"),
+                "routing={routing} {uri}"
+            );
+            let text = body.to_string();
+            assert!(
+                !text.contains(&address.to_string()) && !text.contains("http://"),
+                "routing={routing} {uri}: {text}"
+            );
+        }
     }
 }
 

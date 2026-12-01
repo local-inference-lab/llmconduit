@@ -40,15 +40,19 @@ const ESTIMATED_OUTPUT_TOKEN_BYTES: usize = 4;
 /// must not flip `has_tool_calls` (the turn ends `end_turn`, not `tool_use`),
 /// and must not trip the late-reasoning drop gate (`content_started`) -- a
 /// web-search turn legitimately continues with reasoning after the results.
+///
+/// A client may declare a tool of its own with the same name. The streamed
+/// argument events carry only the name, so they cannot tell the two apart; the
+/// completed output item can. A hosted call completes as a `web_search_call`
+/// item, which is never surfaced. A client call completes as a `function_call`
+/// (or `custom_tool_call`) item, and is emitted then as one whole `tool_use`
+/// block.
 const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 
-/// Whether a tool name is a server-side tool the converter must swallow from the
-/// canonical Responses stream so it never becomes an Anthropic `tool_use` block.
-/// This is ONLY Brave `web_search`: the engine still streams its
-/// `function_call_arguments` (the search is surfaced separately via
-/// `response.web_search_results`), so the converter has to drop them, and the
-/// turn ends `end_turn` so post-search reasoning is not gated as "late".
-fn is_hidden_server_tool(name: &str) -> bool {
+/// Whether streamed arguments under this tool name are withheld until the
+/// call's output item completes and shows whether the hosted search tool or a
+/// client tool was called.
+fn may_be_hosted_search_call(name: &str) -> bool {
     name == WEB_SEARCH_TOOL_NAME
 }
 
@@ -318,11 +322,13 @@ impl AnthropicStreamConverter {
             return;
         }
         let name = data.get("name").and_then(Value::as_str).unwrap_or_default();
-        // Server-side `web_search`: swallow streamed arguments. It is surfaced
-        // via `response.web_search_results`. Opening a client tool_use block
-        // here would leak it, flip the turn to `tool_use`, and trip the
-        // late-reasoning gate against the post-tool reasoning.
-        if is_hidden_server_tool(name) {
+        // Possibly the server-side `web_search`: swallow streamed arguments.
+        // The hosted search is surfaced via `response.web_search_results`;
+        // opening a client tool_use block here would leak it, flip the turn to
+        // `tool_use`, and trip the late-reasoning gate against the post-tool
+        // reasoning. A client tool of the same name is emitted when its
+        // `function_call` item completes.
+        if may_be_hosted_search_call(name) {
             return;
         }
         let Some(delta) = data.get("delta").and_then(Value::as_str) else {
@@ -353,13 +359,14 @@ impl AnthropicStreamConverter {
         let Some(call_id) = data.get("call_id").and_then(Value::as_str) else {
             return;
         };
-        // Server-side `web_search`: swallow. Must precede the
-        // `has_tool_calls` flip so the turn ends `end_turn` and post-tool
-        // reasoning is not gated as "late".
+        // Possibly the server-side `web_search`: swallow. Must precede the
+        // `has_tool_calls` flip so a hosted search turn ends `end_turn` and
+        // post-tool reasoning is not gated as "late". A client tool of the
+        // same name is emitted when its `function_call` item completes.
         if data
             .get("name")
             .and_then(Value::as_str)
-            .is_some_and(is_hidden_server_tool)
+            .is_some_and(may_be_hosted_search_call)
         {
             return;
         }
@@ -419,15 +426,10 @@ impl AnthropicStreamConverter {
                 // or the turn ends (-> promote to text / keep as thinking).
             }
             "function_call" | "custom_tool_call" => {
-                // A server-side `web_search` function_call is hidden like
-                // `web_search_call` — never surfaced as a tool_use block.
-                if item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_hidden_server_tool)
-                {
-                    return;
-                }
+                // Always a client tool call, whatever its name: the hosted
+                // search tool completes as a `web_search_call` item. For a
+                // client tool named `web_search` this is the first event that
+                // is not withheld, so the whole block is emitted here.
                 self.close_open_block(output);
                 self.emit_tool_use_block(item, output);
             }

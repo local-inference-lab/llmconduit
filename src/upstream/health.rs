@@ -67,6 +67,10 @@ struct EndpointState {
     catalog_failing: bool,
     last_probe: Option<Instant>,
     last_error: Option<String>,
+    /// The endpoint answered a `/tokenize` call with 404 or 405. Cleared when
+    /// the endpoint becomes unreachable, because the server that comes back
+    /// may be a different one.
+    tokenize_unsupported: bool,
 }
 
 /// Shared health state of one upstream endpoint.
@@ -105,6 +109,7 @@ impl EndpointHealth {
                 catalog_failing: false,
                 last_probe: None,
                 last_error: None,
+                tokenize_unsupported: false,
             }),
         }
     }
@@ -142,6 +147,16 @@ impl EndpointHealth {
     pub(crate) fn models_with_revision(&self) -> (u64, Option<Arc<ModelList>>) {
         let state = self.state();
         (state.revision, state.models.clone())
+    }
+
+    /// Whether the endpoint has answered a `/tokenize` call with 404 or 405.
+    pub(crate) fn tokenize_unsupported(&self) -> bool {
+        self.state().tokenize_unsupported
+    }
+
+    /// Record that the endpoint answered a `/tokenize` call with 404 or 405.
+    pub(crate) fn mark_tokenize_unsupported(&self) {
+        self.state().tokenize_unsupported = true;
     }
 
     /// Record that the endpoint answered a request with an HTTP response.
@@ -196,6 +211,7 @@ impl EndpointHealth {
     fn set_unreachable(&self, state: &mut EndpointState, error: &str) {
         if state.reachable {
             state.reachable = false;
+            state.tokenize_unsupported = false;
             tracing::warn!(
                 endpoint = %self.label,
                 error = %error,
@@ -452,6 +468,17 @@ mod tests {
     #[test]
     fn label_omits_url_credentials() {
         assert_eq!(endpoint().label, "http://127.0.0.1:9/v1");
+    }
+
+    #[test]
+    fn tokenize_latch_holds_until_the_endpoint_becomes_unreachable() {
+        let health = endpoint();
+        assert!(!health.tokenize_unsupported());
+        health.mark_tokenize_unsupported();
+        health.mark_reachable();
+        assert!(health.tokenize_unsupported());
+        health.mark_unreachable("connection refused");
+        assert!(!health.tokenize_unsupported());
     }
 
     #[tokio::test(start_paused = true)]

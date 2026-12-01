@@ -63,13 +63,6 @@ use uuid::Uuid;
 
 const MODEL_FALLBACK_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenizeCapability {
-    Unknown,
-    Supported,
-    Unsupported,
-}
-
 /// E1: absolute ceiling on in-gateway repair rounds for hallucinated (unoffered)
 /// tool calls — mirrors `WEB_SEARCH_ROUNDS_HARD_CEILING`. Default 1 (one
 /// self-correction attempt); 2 is the practical maximum (a model that cannot
@@ -149,10 +142,6 @@ pub struct Gateway {
     /// (cardinality). `Arc<Mutex<..>>` so a cloned `Gateway` shares one count,
     /// mirroring `model_fallback_warned`.
     unknown_tool_call_counts: Arc<std::sync::Mutex<BTreeMap<UnknownToolCounterKey, u64>>>,
-    /// Process-wide negative capability cache for the optional backend
-    /// `/tokenize` endpoint. The routing implementation probes all eligible
-    /// candidates before returning unsupported.
-    tokenize_capability: Arc<std::sync::Mutex<TokenizeCapability>>,
 }
 
 #[derive(Debug, Clone)]
@@ -593,7 +582,6 @@ impl Gateway {
             upstream_health: Arc::default(),
             model_fallback_warned: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unknown_tool_call_counts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-            tokenize_capability: Arc::new(std::sync::Mutex::new(TokenizeCapability::Unknown)),
         }
     }
 
@@ -688,20 +676,6 @@ impl Gateway {
     pub(crate) async fn list_models(&self) -> AppResult<(http::StatusCode, Value, Option<String>)> {
         let response = self.upstream.list_models().await?;
         collect_models_response(response).await
-    }
-
-    pub fn tokenize_capability(&self) -> TokenizeCapability {
-        *self
-            .tokenize_capability
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub fn set_tokenize_capability(&self, capability: TokenizeCapability) {
-        *self
-            .tokenize_capability
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = capability;
     }
 
     /// Resolve `request_model` to the served upstream model.

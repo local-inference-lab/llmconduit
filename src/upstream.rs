@@ -252,6 +252,10 @@ pub trait UpstreamClient: Send + Sync {
     /// Count the tokens for a fully lowered backend request. Routing and
     /// failover implementations rewrite the model through the same candidate
     /// path as generation before the leaf calls the optional `/tokenize` API.
+    ///
+    /// `Ok(None)` means the upstream has no `/tokenize` API: it answered the
+    /// call with 404 or 405, now or on an earlier request to the same endpoint.
+    /// Any other failure of the call is an `Err` for this request only.
     async fn count_tokens(&self, _request: &BackendChatRequest) -> AppResult<Option<u64>> {
         Ok(None)
     }
@@ -308,6 +312,9 @@ fn unreachable_error(provider: &str) -> AppError {
 #[derive(Debug, Clone)]
 pub struct ReqwestUpstreamClient {
     client: reqwest::Client,
+    /// The configured name of the upstream this client dispatches to, used in
+    /// client-visible error messages in place of the endpoint URL.
+    name: String,
     base_url: Url,
     api_key: Option<String>,
     request_logger: Option<UpstreamRequestLogger>,
@@ -362,9 +369,10 @@ impl FailoverUpstreamProvider {
         exposed_model: Option<String>,
         upstream_chat_kwargs: JsonMap<String, Value>,
     ) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
-            client,
+            client: client.named(&name),
+            name,
             upstream_model,
             exposed_model,
             upstream_chat_kwargs,
@@ -410,6 +418,7 @@ impl RoutingUpstreamProvider {
         fallback_providers: Vec<FailoverUpstreamProvider>,
     ) -> Self {
         let name = name.into();
+        let primary_client = primary_client.named(&name);
         let mut providers = vec![FailoverUpstreamProvider::new(
             name.clone(),
             primary_client.clone(),
@@ -699,6 +708,7 @@ impl ReqwestUpstreamClient {
         let health = Arc::new(EndpointHealth::new(&base_url));
         Self {
             client,
+            name: "primary".to_string(),
             base_url,
             api_key,
             request_logger: request_log_path.map(UpstreamRequestLogger::new),
@@ -712,6 +722,13 @@ impl ReqwestUpstreamClient {
             probe_timeout: health::DEFAULT_PROBE_TIMEOUT,
             native_apis: Vec::new(),
         }
+    }
+
+    /// Set the configured upstream name used in client-visible error messages.
+    /// A client built without one is named `primary`.
+    fn named(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
     }
 
     /// Declare the client protocols this endpoint serves itself. Requests on a
@@ -759,15 +776,30 @@ impl ReqwestUpstreamClient {
     }
 
     /// Classify a request that got no HTTP response. A failed dial marks the
-    /// endpoint unreachable.
+    /// endpoint unreachable. The logged message carries the transport error
+    /// with the endpoint URL; the client message names the upstream instead.
     fn send_failure(&self, what: &str, err: reqwest::Error) -> AppError {
         let message = format!("upstream {what} request failed: {err}");
-        if err.is_connect() {
+        let name = &self.name;
+        let (cause, failure) = if err.is_connect() {
             self.health.mark_unreachable(&message);
-            AppError::upstream_failure(message, UpstreamFailure::Unreachable)
+            (
+                format!("could not connect to upstream {name:?}"),
+                UpstreamFailure::Unreachable,
+            )
+        } else if err.is_timeout() {
+            (
+                format!("upstream {name:?} timed out"),
+                UpstreamFailure::Transport,
+            )
         } else {
-            AppError::upstream_failure(message, UpstreamFailure::Transport)
-        }
+            (
+                format!("connection to upstream {name:?} failed"),
+                UpstreamFailure::Transport,
+            )
+        };
+        AppError::upstream_failure(message, failure)
+            .with_client_message(format!("upstream {what} request failed: {cause}"))
     }
 
     /// The last probed model list, or the reason none is available.
@@ -1217,7 +1249,8 @@ impl UpstreamClient for ReqwestUpstreamClient {
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
-        if self.refuse_unreachable().is_err() {
+        self.refuse_unreachable()?;
+        if self.health.tokenize_unsupported() {
             return Ok(None);
         }
         let mut backend = backend.clone();
@@ -1257,27 +1290,40 @@ impl UpstreamClient for ReqwestUpstreamClient {
                 self.health.mark_reachable();
                 response
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "upstream /tokenize request failed");
-                if err.is_connect() {
-                    self.health
-                        .mark_unreachable(&format!("upstream /tokenize request failed: {err}"));
-                }
-                return Ok(None);
-            }
+            Err(err) => return Err(self.send_failure("tokenize", err)),
         };
-        if !response.status().is_success() {
-            tracing::debug!(status = %response.status(), "upstream /tokenize returned non-success status");
+        let status = response.status();
+        // Only a missing route says the endpoint has no tokenize API. Every
+        // other failure is specific to this request.
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            tracing::debug!(status = %status, "upstream has no /tokenize API");
+            self.health.mark_tokenize_unsupported();
             return Ok(None);
         }
-        let value: Value = match response.json().await {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::debug!(error = %err, "upstream /tokenize response was not JSON");
-                return Ok(None);
-            }
-        };
-        Ok(value.get("count").and_then(Value::as_u64))
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(AppError::upstream_failure(
+                format!(
+                    "upstream tokenize failed with {status}: {}",
+                    redact_and_truncate_error_body(&body, 500)
+                ),
+                UpstreamFailure::Status(status),
+            ));
+        }
+        let value: Value = response.json().await.map_err(|err| {
+            AppError::upstream(format!(
+                "upstream tokenize response was not JSON: {}",
+                err.without_url()
+            ))
+        })?;
+        value
+            .get("count")
+            .and_then(Value::as_u64)
+            .map(Some)
+            .ok_or_else(|| AppError::upstream("upstream tokenize response carried no token count"))
     }
 
     async fn list_models(&self) -> AppResult<reqwest::Response> {
@@ -1571,20 +1617,29 @@ impl FailoverUpstreamClient {
         provider_indices: Vec<usize>,
         backend: &BackendChatRequest,
     ) -> AppResult<Option<u64>> {
+        let mut last_error = None;
         for provider_index in provider_indices {
             let provider = &self.providers[provider_index];
             let provider_request = Self::request_for_provider(provider, backend);
             match provider.client.count_tokens(&provider_request).await {
                 Ok(Some(count)) => return Ok(Some(count)),
                 Ok(None) => {}
-                Err(err) => tracing::debug!(
-                    provider = %provider.name,
-                    error = %err,
-                    "provider token counting failed"
-                ),
+                Err(err) => {
+                    tracing::debug!(
+                        provider = %provider.name,
+                        error = %err,
+                        "provider token counting failed"
+                    );
+                    last_error = Some(err);
+                }
             }
         }
-        Ok(None)
+        // No provider counted. The chain lacks the tokenize API only when every
+        // provider does; a provider that failed may count on a later request.
+        match last_error {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 
     async fn proxy_from_provider(
@@ -2255,9 +2310,7 @@ impl UpstreamClient for FailoverUpstreamClient {
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
-        if self.refuse_unreachable_standalone().is_err() {
-            return Ok(None);
-        }
+        self.refuse_unreachable_standalone()?;
         self.count_tokens_with_provider_indices(self.provider_order(), backend)
             .await
     }
@@ -2467,16 +2520,10 @@ impl UpstreamClient for RoutingUpstreamClient {
     }
 
     async fn count_tokens(&self, backend: &BackendChatRequest) -> AppResult<Option<u64>> {
-        let catalog = match self.catalog() {
-            Ok(catalog) => catalog,
-            Err(err) => {
-                tracing::debug!(error = %err, "cannot route token-count request without model catalog");
-                return Ok(None);
-            }
-        };
-        let Some((resolution, match_kind)) = catalog.resolve(&backend.request.model) else {
-            return Ok(None);
-        };
+        let catalog = self.catalog()?;
+        let (resolution, match_kind) = catalog
+            .resolve(&backend.request.model)
+            .ok_or_else(|| catalog.resolution_error(&backend.request.model))?;
         if let RoutingResolution::Route {
             route_provider_index,
             model_id,
@@ -2491,7 +2538,9 @@ impl UpstreamClient for RoutingUpstreamClient {
         };
         let Some((resolution, _reservation)) = self.reserve_provider(&catalog, &resolution, &[])
         else {
-            return Ok(None);
+            return Err(AppError::internal(
+                "no upstream provider was selected for dispatch",
+            ));
         };
         let provider = self
             .providers

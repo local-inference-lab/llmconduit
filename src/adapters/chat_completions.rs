@@ -319,25 +319,34 @@ fn tool_sort_key(tool: &ToolSpec) -> &str {
 
 fn convert_response_format(format: Option<&Value>) -> Option<TextControls> {
     let map = format?.as_object()?;
-    if map.get("type").and_then(Value::as_str) != Some("json_schema") {
-        return None;
-    }
-    let schema = map.get("json_schema")?.as_object()?;
+    let format = match map.get("type").and_then(Value::as_str)? {
+        "json_object" => TextFormat {
+            kind: "json_object".to_string(),
+            strict: false,
+            schema: Value::Null,
+            name: String::new(),
+        },
+        "json_schema" => {
+            let schema = map.get("json_schema")?.as_object()?;
+            TextFormat {
+                kind: "json_schema".to_string(),
+                strict: schema
+                    .get("strict")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                schema: schema.get("schema").cloned().unwrap_or_else(|| json!({})),
+                name: schema
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("response")
+                    .to_string(),
+            }
+        }
+        _ => return None,
+    };
     Some(TextControls {
         verbosity: None,
-        format: Some(TextFormat {
-            kind: "json_schema".to_string(),
-            strict: schema
-                .get("strict")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            schema: schema.get("schema").cloned().unwrap_or_else(|| json!({})),
-            name: schema
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("response")
-                .to_string(),
-        }),
+        format: Some(format),
     })
 }
 

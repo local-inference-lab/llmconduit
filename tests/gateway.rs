@@ -6636,6 +6636,336 @@ async fn anthropic_count_tokens_caches_unsupported_as_not_found() {
     assert_eq!(error["error"]["type"], "not_found_error");
 }
 
+/// POST `body` as JSON and return the status with the response body text.
+async fn post_json_text(app: &axum::Router, uri: &str, body: serde_json::Value) -> (u16, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("body");
+    (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
+}
+
+/// An upstream whose every call fails with an internal error.
+struct InternalErrorUpstream;
+
+const INTERNAL_ERROR_DETAIL: &str = "secret-internal-detail";
+
+#[async_trait]
+impl UpstreamClient for InternalErrorUpstream {
+    async fn stream_chat_completion(
+        &self,
+        _backend: &llmconduit::upstream::BackendChatRequest,
+    ) -> Result<UpstreamStream, llmconduit::error::AppError> {
+        Err(llmconduit::error::AppError::internal(INTERNAL_ERROR_DETAIL))
+    }
+
+    async fn list_models(&self) -> Result<reqwest::Response, llmconduit::error::AppError> {
+        Err(llmconduit::error::AppError::internal(INTERNAL_ERROR_DETAIL))
+    }
+
+    async fn count_tokens(
+        &self,
+        _backend: &llmconduit::upstream::BackendChatRequest,
+    ) -> Result<Option<u64>, llmconduit::error::AppError> {
+        Err(llmconduit::error::AppError::internal(INTERNAL_ERROR_DETAIL))
+    }
+}
+
+/// The detail of an internal error stays in the server log. Every surface
+/// answers with the generic client message, whether the error arises before
+/// the turn starts (strict routing fails on the model catalog) or inside it
+/// (the catalog failure is tolerated and the upstream call fails).
+#[tokio::test]
+async fn internal_error_detail_never_reaches_a_client_body() {
+    for strict_routing in [true, false] {
+        let mut config = test_config();
+        config.strict_routing = strict_routing;
+        let gateway = Arc::new(Gateway::new(
+            config,
+            Arc::new(InternalErrorUpstream),
+            Arc::new(MockSearch::default()),
+            MonitorHub::new(128),
+            None,
+        ));
+        let app = llmconduit::build_app_from_gateway(gateway);
+        let messages = json!({
+            "model": "glm-5.1",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let mut streamed_messages = messages.clone();
+        streamed_messages["stream"] = json!(true);
+        let chat = json!({
+            "model": "glm-5.1",
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let responses = json!({"model": "glm-5.1", "input": "Hello"});
+
+        for (uri, body) in [
+            ("/v1/messages", messages.clone()),
+            ("/v1/messages", streamed_messages),
+            ("/v1/messages/count_tokens", messages),
+            ("/v1/chat/completions", chat),
+            ("/v1/responses", responses.clone()),
+        ] {
+            let (status, text) = post_json_text(&app, uri, body).await;
+            assert!(
+                !text.contains(INTERNAL_ERROR_DETAIL),
+                "strict_routing={strict_routing} {uri}: {status} {text}"
+            );
+            assert!(
+                text.contains("internal server error"),
+                "strict_routing={strict_routing} {uri}: {status} {text}"
+            );
+        }
+
+        let (mut stream, server) = responses_ws_connect(app).await;
+        ws_write_text_frame(&mut stream, &responses.to_string()).await;
+        let mut frames = Vec::new();
+        while let Some((opcode, payload)) = ws_try_read_frame(&mut stream).await {
+            match opcode {
+                0x1 => frames.push(String::from_utf8(payload).expect("utf8 frame")),
+                0x8 => break,
+                _ => {}
+            }
+        }
+        server.abort();
+        let failed: serde_json::Value =
+            serde_json::from_str(frames.last().expect("a terminal frame")).expect("frame JSON");
+        assert_eq!(failed["type"], "response.failed", "{frames:?}");
+        assert_eq!(
+            failed["response"]["error"]["message"], "internal server error",
+            "strict_routing={strict_routing}: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !frame.contains(INTERNAL_ERROR_DETAIL)),
+            "strict_routing={strict_routing}: {frames:?}"
+        );
+    }
+}
+
+/// `/v1/responses` accepts a message whose `content` is a plain string, a
+/// function `tool_choice` in the Responses shape, and the `text.format` kinds
+/// that carry no schema.
+#[tokio::test]
+async fn responses_ingress_accepts_string_content_flat_tool_choice_and_schemaless_formats() {
+    let upstream = MockUpstream::default();
+    for _ in 0..2 {
+        upstream
+            .push_response(vec![Ok(content_chunk("chat-1", "{}"))])
+            .await;
+    }
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let app = llmconduit::build_app_from_gateway(gateway);
+    let body = |format: &str| {
+        json!({
+            "model": "glm-5.1",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {"type": "message", "role": "assistant", "content": "first answer"},
+                {"type": "message", "role": "user", "content": "second question"}
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "description": "Look something up",
+                "parameters": {"type": "object"}
+            }],
+            "tool_choice": {"type": "function", "name": "lookup"},
+            "text": {"format": {"type": format}}
+        })
+    };
+
+    let (status, text) = post_json_text(&app, "/v1/responses", body("json_object")).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = post_json_text(&app, "/v1/responses", body("text")).await;
+    assert_eq!(status, 200, "{text}");
+
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]
+            .messages
+            .iter()
+            .map(|message| (message.role.as_str(), message.content.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("user", Some(json!("first question"))),
+            ("assistant", Some(json!("first answer"))),
+            ("user", Some(json!("second question"))),
+        ]
+    );
+    assert_eq!(
+        requests[0].tool_choice,
+        Some(json!({"type": "function", "function": {"name": "lookup"}}))
+    );
+    assert_eq!(
+        requests[0].response_format,
+        Some(json!({"type": "json_object"}))
+    );
+    assert_eq!(requests[1].response_format, None);
+}
+
+/// A Chat `response_format` of `json_object` is sent to the upstream.
+#[tokio::test]
+async fn chat_json_object_response_format_reaches_the_upstream() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(vec![Ok(content_chunk("chat-1", "{}"))])
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let app = llmconduit::build_app_from_gateway(gateway);
+
+    let (status, text) = post_json_text(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "glm-5.1",
+            "messages": [{"role": "user", "content": "Reply in JSON"}],
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].response_format,
+        Some(json!({"type": "json_object"}))
+    );
+}
+
+/// A client tool that is only named `web_search` is not the hosted search
+/// tool: it is offered upstream with its schema, the search backend is not
+/// called, and the model's call is handed to the client as a `tool_use` block
+/// on both the streamed and the collected response.
+#[tokio::test]
+async fn anthropic_client_tool_named_web_search_is_handed_to_the_client() {
+    use llmconduit::adapters::responses_to_anthropic::conformance::Surface;
+    use llmconduit::adapters::responses_to_anthropic::conformance::assert_sse_conformant;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"]
+    });
+    for stream in [true, false] {
+        let upstream = MockUpstream::default();
+        // The name arrives first and the arguments follow in pieces.
+        upstream
+            .push_response(vec![
+                Ok(e1_tool_chunk(
+                    "chat-1",
+                    Some("call_client_search"),
+                    0,
+                    Some("web_search"),
+                    None,
+                    false,
+                )),
+                Ok(e1_tool_chunk(
+                    "chat-1",
+                    None,
+                    0,
+                    None,
+                    Some("{\"query\":"),
+                    false,
+                )),
+                Ok(e1_tool_chunk(
+                    "chat-1",
+                    None,
+                    0,
+                    None,
+                    Some("\"rust\"}"),
+                    true,
+                )),
+            ])
+            .await;
+        let search = MockSearch::default();
+        let gateway = test_gateway(upstream.clone(), search.clone());
+        let app = llmconduit::build_app_from_gateway(gateway);
+
+        let (status, text) = post_json_text(
+            &app,
+            "/v1/messages",
+            json!({
+                "model": "glm-5.1",
+                "max_tokens": 1024,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "search with my tool"}],
+                "tools": [{
+                    "name": "web_search",
+                    "description": "The client's own search",
+                    "input_schema": schema
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "stream={stream}: {text}");
+
+        let requests = upstream.requests().await;
+        assert_eq!(requests.len(), 1, "stream={stream}");
+        let tools = requests[0].tools.as_ref().expect("tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "web_search");
+        assert_eq!(tools[0].function.parameters, Some(schema.clone()));
+        assert!(
+            search.queries.lock().await.is_empty(),
+            "stream={stream}: the search backend must not run a client tool"
+        );
+        assert!(!text.contains("server_tool_use"), "stream={stream}: {text}");
+
+        if stream {
+            let events = parse_anthropic_sse_events(&text);
+            assert_sse_conformant(&events, Surface::ClientToolUse);
+            let block = events
+                .iter()
+                .find(|event| event["type"] == "content_block_start")
+                .expect("a content block");
+            assert_eq!(block["content_block"]["type"], "tool_use");
+            assert_eq!(block["content_block"]["name"], "web_search");
+            assert_eq!(block["content_block"]["id"], "call_client_search");
+            let input: String = events
+                .iter()
+                .filter(|event| event["delta"]["type"] == "input_json_delta")
+                .map(|event| event["delta"]["partial_json"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(input, "{\"query\":\"rust\"}");
+            let terminal = events
+                .iter()
+                .find(|event| event["type"] == "message_delta")
+                .expect("message_delta");
+            assert_eq!(terminal["delta"]["stop_reason"], "tool_use");
+        } else {
+            let message: serde_json::Value = serde_json::from_str(&text).expect("message JSON");
+            assert_eq!(message["stop_reason"], "tool_use", "{message}");
+            assert_eq!(
+                message["content"],
+                json!([{
+                    "type": "tool_use",
+                    "id": "call_client_search",
+                    "name": "web_search",
+                    "input": {"query": "rust"}
+                }])
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn anthropic_messages_returns_non_streaming_json() {
     let upstream = MockUpstream::default();

@@ -925,6 +925,103 @@ fn skips_web_search_call_events() {
     assert!(!has_web_search_tool_use);
 }
 
+/// The `tool_use` blocks a stream opens, as `(id, name)`.
+fn tool_use_blocks(events: &[AnthropicStreamEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AnthropicStreamEvent::ContentBlockStart {
+                content_block: AnthropicContentBlockStart::ToolUse { id, name, .. },
+                ..
+            } => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stop_reason(events: &[AnthropicStreamEvent]) -> Value {
+    events
+        .iter()
+        .map(|event| serde_json::from_str::<Value>(&event.to_json()).unwrap())
+        .find(|event| event["type"] == "message_delta")
+        .map(|event| event["delta"]["stop_reason"].clone())
+        .expect("a message_delta")
+}
+
+#[test]
+fn hosted_web_search_call_arguments_are_not_surfaced() {
+    let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
+    let results = json!([{"type": "web_search_result", "url": "https://x", "title": "X"}]);
+    let events: Vec<AnthropicStreamEvent> = [
+        created_event(),
+        function_call_arguments_delta_event("call_1", "web_search", "{\"query\":"),
+        function_call_arguments_delta_event("call_1", "web_search", "\"rust\"}"),
+        function_call_arguments_done_event("call_1", "web_search", "{\"query\":\"rust\"}"),
+        item_done_event(
+            "web_search_call",
+            json!({"id": "call_1", "status": "completed"}),
+        ),
+        web_search_results_event("call_1", "rust", results),
+        item_added_event("message", "assistant"),
+        text_delta_event("Rust is a language."),
+        item_done_event("message", json!({})),
+        completed_event(),
+    ]
+    .iter()
+    .flat_map(|e| converter.convert(e))
+    .collect();
+
+    assert_eq!(tool_use_blocks(&events), Vec::new());
+    assert_eq!(stop_reason(&events), "end_turn");
+    conformance::assert_stream_conformant(&events, conformance::Surface::WebSearch);
+}
+
+#[test]
+fn client_tool_named_web_search_is_emitted_when_its_item_completes() {
+    let mut converter = AnthropicStreamConverter::new("claude-3".to_string());
+    let arguments = "{\"query\":\"rust\"}";
+    let streamed: Vec<AnthropicStreamEvent> = [
+        created_event(),
+        function_call_arguments_delta_event("call_1", "web_search", "{\"query\":"),
+        function_call_arguments_delta_event("call_1", "web_search", "\"rust\"}"),
+        function_call_arguments_done_event("call_1", "web_search", arguments),
+    ]
+    .iter()
+    .flat_map(|e| converter.convert(e))
+    .collect();
+    assert_eq!(tool_use_blocks(&streamed), Vec::new());
+
+    let completed: Vec<AnthropicStreamEvent> = [
+        item_done_event(
+            "function_call",
+            json!({"call_id": "call_1", "name": "web_search", "arguments": arguments}),
+        ),
+        completed_event(),
+    ]
+    .iter()
+    .flat_map(|e| converter.convert(e))
+    .collect();
+
+    assert_eq!(
+        tool_use_blocks(&completed),
+        vec![("call_1".to_string(), "web_search".to_string())]
+    );
+    let input: String = completed
+        .iter()
+        .filter_map(|event| match event {
+            AnthropicStreamEvent::ContentBlockDelta {
+                delta: AnthropicDelta::InputJsonDelta { partial_json },
+                ..
+            } => Some(partial_json.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(input, arguments);
+    assert_eq!(stop_reason(&completed), "tool_use");
+    let all: Vec<AnthropicStreamEvent> = streamed.into_iter().chain(completed).collect();
+    conformance::assert_stream_conformant(&all, conformance::Surface::ClientToolUse);
+}
+
 #[test]
 fn finalize_terminates_stream_when_upstream_ends_without_completed() {
     // Regression: a web-search round-trip that stalls/aborts ends the

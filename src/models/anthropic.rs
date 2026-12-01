@@ -149,11 +149,31 @@ pub struct AnthropicMessage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AnthropicTool {
+    /// The tool `type`. Client tools omit it or send `custom`; tools the API
+    /// defines carry a versioned type such as `web_search_20250305`.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default = "default_input_schema")]
     pub input_schema: Value,
+}
+
+impl AnthropicTool {
+    /// Whether this is the hosted web-search tool, which the gateway's search
+    /// backend runs. A client tool that is only named `web_search` is not.
+    pub fn is_hosted_web_search(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(is_hosted_web_search_tool_type)
+    }
+}
+
+/// Whether an Anthropic tool `type` names the hosted web-search tool
+/// (`web_search_20250305` and its other dated versions).
+pub fn is_hosted_web_search_tool_type(kind: &str) -> bool {
+    kind.starts_with("web_search_")
 }
 
 #[derive(Debug, Clone, Deserialize)]

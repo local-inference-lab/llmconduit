@@ -35,7 +35,8 @@ serde_yaml = "0.9"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "preserve_order"] }
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+# `signal` delivers SIGINT and SIGTERM to the graceful shutdown in `main.rs`.
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 # `tokio_util::task::AbortOnDropHandle` (the `rt` feature) stops the config watcher

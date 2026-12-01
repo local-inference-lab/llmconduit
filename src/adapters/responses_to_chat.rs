@@ -340,15 +340,18 @@ pub fn lower_request_with_roles(
         .text
         .as_ref()
         .and_then(|text| text.format.as_ref())
-        .map(|format| {
-            json!({
+        .and_then(|format| match format.kind.as_str() {
+            // Plain text is the upstream's default output.
+            "text" => None,
+            "json_object" => Some(json!({ "type": "json_object" })),
+            _ => Some(json!({
                 "type": format.kind,
                 "json_schema": {
                     "name": format.name,
                     "schema": format.schema,
                     "strict": format.strict,
                 }
-            })
+            })),
         });
     let reasoning_effort = normalize_reasoning_effort(
         request

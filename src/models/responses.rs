@@ -5,6 +5,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+/// Deserialize request `input`: a bare string is one user message, and an
+/// array holds items. A message item whose `content` is a plain string is read
+/// as one text part: `output_text` for the assistant role, `input_text` for
+/// every other role.
 fn deserialize_input<'de, D>(deserializer: D) -> Result<Vec<ResponseItem>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -13,18 +17,64 @@ where
     #[serde(untagged)]
     enum InputHelper {
         Bare(String),
-        Items(Vec<ResponseItem>),
+        Items(Vec<Value>),
     }
     let helper = InputHelper::deserialize(deserializer)?;
-    Ok(match helper {
-        InputHelper::Bare(text) => vec![ResponseItem::Message {
+    match helper {
+        InputHelper::Bare(text) => Ok(vec![ResponseItem::Message {
             id: None,
             role: "user".to_string(),
             content: vec![ContentItem::InputText { text }],
             phase: None,
-        }],
-        InputHelper::Items(items) => items,
-    })
+        }]),
+        InputHelper::Items(items) => items
+            .into_iter()
+            .map(|mut item| {
+                expand_string_message_content(&mut item);
+                serde_json::from_value(item).map_err(serde::de::Error::custom)
+            })
+            .collect(),
+    }
+}
+
+/// Rewrite the string `content` of a message item as a one-part array.
+fn expand_string_message_content(item: &mut Value) {
+    let Some(object) = item.as_object_mut() else {
+        return;
+    };
+    if object.get("type").and_then(Value::as_str) != Some("message") {
+        return;
+    }
+    let part_type = if object.get("role").and_then(Value::as_str) == Some("assistant") {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    if let Some(content) = object.get_mut("content")
+        && let Value::String(text) = content
+    {
+        let text = std::mem::take(text);
+        *content = serde_json::json!([{ "type": part_type, "text": text }]);
+    }
+}
+
+/// Deserialize `tool_choice`, storing a function choice in the Chat shape
+/// `{"type":"function","function":{"name":"x"}}` that the upstream request
+/// carries. The Responses shape `{"type":"function","name":"x"}` is rewritten
+/// to it; every other value is kept as sent.
+fn deserialize_tool_choice<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut choice = Value::deserialize(deserializer)?;
+    if let Value::Object(map) = &mut choice
+        && map.get("type").and_then(Value::as_str) == Some("function")
+        && !map.contains_key("function")
+        && let Some(name) = map.remove("name")
+    {
+        map.insert("function".to_string(), serde_json::json!({ "name": name }));
+    }
+    Ok(choice)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +87,10 @@ pub struct ResponsesRequest {
     pub input: Vec<ResponseItem>,
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
-    #[serde(default = "default_tool_choice")]
+    #[serde(
+        default = "default_tool_choice",
+        deserialize_with = "deserialize_tool_choice"
+    )]
     pub tool_choice: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
@@ -178,13 +231,17 @@ pub struct TextControls {
     pub format: Option<TextFormat>,
 }
 
+/// The `text.format` of a request: `text`, `json_object`, or `json_schema`.
+/// Only `json_schema` carries `schema`, `name` and `strict`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextFormat {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub strict: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub schema: Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
 }
 
@@ -902,6 +959,101 @@ mod tests {
             }
             other => panic!("expected Message, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn string_message_content_becomes_one_text_part_of_the_role_type() {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "input": [
+                {"type": "message", "role": "system", "content": "be brief"},
+                {"type": "message", "role": "user", "content": "hello"},
+                {"type": "message", "role": "assistant", "content": "hi there"},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "array form"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let parts: Vec<(&str, &[ContentItem])> = request
+            .input
+            .iter()
+            .map(|item| match item {
+                ResponseItem::Message { role, content, .. } => (role.as_str(), content.as_slice()),
+                other => panic!("expected a message, got {other:?}"),
+            })
+            .collect();
+        let input = |text: &str| ContentItem::InputText {
+            text: text.to_string(),
+        };
+        assert_eq!(
+            parts,
+            vec![
+                ("system", &[input("be brief")][..]),
+                ("user", &[input("hello")][..]),
+                (
+                    "assistant",
+                    &[ContentItem::OutputText {
+                        text: "hi there".to_string()
+                    }][..]
+                ),
+                ("user", &[input("array form")][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_input_item_is_rejected_naming_the_problem() {
+        let error = serde_json::from_value::<ResponsesRequest>(serde_json::json!({
+            "model": "test",
+            "input": [{"type": "function_call_output", "output": "x"}]
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("call_id"), "{error}");
+    }
+
+    #[test]
+    fn responses_shaped_function_tool_choice_is_stored_in_the_chat_shape() {
+        let chat_shape = serde_json::json!({"type": "function", "function": {"name": "lookup"}});
+        for choice in [
+            serde_json::json!({"type": "function", "name": "lookup"}),
+            chat_shape.clone(),
+        ] {
+            let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": "test", "input": "hi", "tool_choice": choice
+            }))
+            .unwrap();
+            assert_eq!(request.tool_choice, chat_shape);
+        }
+        for choice in ["auto", "none", "required"] {
+            let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": "test", "input": "hi", "tool_choice": choice
+            }))
+            .unwrap();
+            assert_eq!(request.tool_choice, serde_json::json!(choice));
+        }
+        let absent: ResponsesRequest =
+            serde_json::from_value(serde_json::json!({"model": "test", "input": "hi"})).unwrap();
+        assert_eq!(absent.tool_choice, serde_json::json!("auto"));
+    }
+
+    #[test]
+    fn text_format_kinds_without_a_schema_parse_and_round_trip() {
+        for kind in ["text", "json_object"] {
+            let wire = serde_json::json!({"type": kind});
+            let format: TextFormat = serde_json::from_value(wire).unwrap();
+            assert_eq!(format.kind, kind);
+            assert_eq!(
+                serde_json::to_value(&format).unwrap(),
+                serde_json::json!({"type": kind, "strict": false})
+            );
+        }
+        let wire = serde_json::json!({
+            "type": "json_schema", "name": "answer", "strict": true,
+            "schema": {"type": "object"}
+        });
+        let format: TextFormat = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&format).unwrap(), wire);
     }
 
     #[test]

@@ -95,14 +95,13 @@ fn apply_effort(
     }
 }
 
-/// A hosted web-search tool: a `web_search_*` tool type, or a tool named
-/// `web_search` that declares no `input_schema` of its own.
+/// A hosted web-search tool: a `web_search_*` tool type, by the same rule as
+/// the typed Messages adapter. A tool that is only named `web_search` is a
+/// client tool.
 fn is_hosted_search_tool(tool: &Value) -> bool {
     tool.get("type")
         .and_then(Value::as_str)
-        .is_some_and(|kind| kind.starts_with("web_search_"))
-        || (tool.get("name").and_then(Value::as_str) == Some("web_search")
-            && tool.get("input_schema").is_none())
+        .is_some_and(crate::models::anthropic::is_hosted_web_search_tool_type)
 }
 
 pub(super) fn has_hosted_search(body: &JsonMap<String, Value>) -> bool {
@@ -277,15 +276,21 @@ mod tests {
     }
 
     #[test]
-    fn hosted_search_tools_are_recognised_by_type_or_schema_less_name() {
+    fn hosted_search_tools_are_recognised_by_type() {
         let hosted = |tools| super::has_hosted_search(&with(json!({"tools": tools})).body);
         assert!(hosted(
             json!([{"type": "web_search_20250305", "name": "web_search"}])
         ));
-        assert!(hosted(json!([{"name": "web_search"}])));
+        assert!(hosted(
+            json!([{"type": "web_search_20260209", "name": "web_search"}])
+        ));
+        assert!(!hosted(json!([{"name": "web_search"}])));
         assert!(!hosted(
             json!([{"name": "web_search", "input_schema": {"type": "object"}}])
         ));
+        assert!(!hosted(json!([{
+            "type": "custom", "name": "web_search", "input_schema": {"type": "object"}
+        }])));
         assert!(!hosted(
             json!([{"name": "lookup", "input_schema": {"type": "object"}}])
         ));
@@ -303,7 +308,8 @@ mod tests {
         assert!(body.get("tool_choice").is_none());
 
         let mut required = with(json!({
-            "tools": [{"name": "web_search"}], "tool_choice": {"type": "any"}
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "tool_choice": {"type": "any"}
         }));
         required.strip_hosted_search = true;
         assert!(

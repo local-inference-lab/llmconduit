@@ -126,43 +126,63 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         .with_state(gateway)
 }
 
+/// Why a compressed request body was not decoded.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeError {
+    /// The `Content-Encoding` names a coding this gateway does not decode.
+    Unsupported(String),
+    /// The body is not valid data in the declared coding.
+    Corrupt(String),
+    /// The decoded body is larger than the limit.
+    TooLarge,
+}
+
 /// Inbound `Content-Encoding` decompression. codex-tui 0.145+ zstd-compresses
 /// Responses request bodies (`enable_request_compression`); without this the
 /// `Json` extractor parses still-compressed bytes and rejects with
 /// `expected value at line 1 column 1`. Bodies are already fully buffered by
 /// `log_api_call`, so this decodes synchronously in place. `identity`/absent ⇒
-/// passthrough. Unknown encodings ⇒ `Err` so the caller surfaces a 415.
-fn decode_content_encoding(body: &Bytes, encoding: &str) -> Result<Bytes, String> {
+/// passthrough.
+///
+/// The decoded body is at most `limit` bytes: decoding stops one byte past the
+/// limit, so a small body that expands without bound is rejected without being
+/// held in memory.
+fn decode_content_encoding(
+    body: &Bytes,
+    encoding: &str,
+    limit: usize,
+) -> Result<Bytes, DecodeError> {
     let enc = encoding.trim().to_ascii_lowercase();
     if enc.is_empty() || enc == "identity" {
         return Ok(body.clone());
     }
     let decoded = match enc.as_str() {
-        "gzip" => {
-            let mut out = Vec::with_capacity(body.len());
-            flate2::read::GzDecoder::new(&body[..])
-                .read_to_end(&mut out)
-                .map_err(|e| format!("gzip: {e}"))?;
-            out
-        }
-        "deflate" => {
-            let mut out = Vec::with_capacity(body.len());
-            flate2::read::ZlibDecoder::new(&body[..])
-                .read_to_end(&mut out)
-                .map_err(|e| format!("deflate: {e}"))?;
-            out
-        }
-        "br" => {
-            let mut out = Vec::with_capacity(body.len());
-            brotli::Decompressor::new(&body[..], 4096)
-                .read_to_end(&mut out)
-                .map_err(|e| format!("br: {e}"))?;
-            out
-        }
-        "zstd" => zstd::decode_all(&body[..]).map_err(|e| format!("zstd: {e}"))?,
-        other => return Err(format!("unsupported content-encoding: {other}")),
-    };
+        "gzip" => read_bounded(flate2::read::GzDecoder::new(&body[..]), limit),
+        "deflate" => read_bounded(flate2::read::ZlibDecoder::new(&body[..]), limit),
+        "br" => read_bounded(brotli::Decompressor::new(&body[..], 4096), limit),
+        "zstd" => read_bounded(
+            zstd::stream::read::Decoder::new(&body[..])
+                .map_err(|err| DecodeError::Corrupt(err.to_string()))?,
+            limit,
+        ),
+        other => return Err(DecodeError::Unsupported(other.to_string())),
+    }?;
     Ok(Bytes::from(decoded))
+}
+
+/// Read `decoder` to its end, failing once it yields more than `limit` bytes.
+fn read_bounded(decoder: impl Read, limit: usize) -> Result<Vec<u8>, DecodeError> {
+    let mut decoded = Vec::new();
+    // Reading one byte past the limit tells a body of exactly `limit` bytes
+    // from a larger one.
+    decoder
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|err| DecodeError::Corrupt(err.to_string()))?;
+    if decoded.len() > limit {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(decoded)
 }
 
 /// Parse the inbound `Content-Length` as a byte count, if present and valid.
@@ -287,7 +307,7 @@ async fn log_api_call(
         .and_then(|v| v.to_str().ok())
     {
         Some(encoding) if !encoding.trim().eq_ignore_ascii_case("identity") => {
-            match decode_content_encoding(&body_bytes, encoding) {
+            match decode_content_encoding(&body_bytes, encoding, max_request_body_bytes) {
                 Ok(decoded) => decoded,
                 Err(err) => {
                     tracing::warn!(
@@ -295,14 +315,23 @@ async fn log_api_call(
                         method = %method,
                         path = %uri.path(),
                         content_encoding = %encoding,
-                        error = %err,
-                        "failed to decode inbound Content-Encoding"
+                        limit_bytes = max_request_body_bytes,
+                        error = ?err,
+                        "rejected inbound API request: Content-Encoding not decoded"
                     );
-                    return (
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        format!("failed to decode Content-Encoding: {err}"),
-                    )
-                        .into_response();
+                    return match err {
+                        DecodeError::Unsupported(encoding) => (
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            format!("unsupported Content-Encoding: {encoding}"),
+                        )
+                            .into_response(),
+                        DecodeError::Corrupt(detail) => (
+                            StatusCode::BAD_REQUEST,
+                            format!("failed to decode Content-Encoding {encoding}: {detail}"),
+                        )
+                            .into_response(),
+                        DecodeError::TooLarge => payload_too_large(max_request_body_bytes),
+                    };
                 }
             }
         }
@@ -1131,9 +1160,15 @@ async fn get_responses(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     match upgrade {
-        Ok(upgrade) => upgrade
-            .on_upgrade(move |socket| responses_ws_serve(socket, gateway))
-            .into_response(),
+        Ok(upgrade) => {
+            // A request frame is bounded like a POST body.
+            let max_request_body_bytes = gateway.config().max_request_body_bytes;
+            upgrade
+                .max_message_size(max_request_body_bytes)
+                .max_frame_size(max_request_body_bytes)
+                .on_upgrade(move |socket| responses_ws_serve(socket, gateway))
+                .into_response()
+        }
         Err(_) => {
             // Plain GET without an `Upgrade: websocket` header. 426 tells the
             // client it must upgrade (or use POST); codex's WS attempt always
@@ -1159,13 +1194,28 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
 
     // 1. Read the request frame. Respond to Ping; ignore Pong; bail on
     //    Close/EOF. codex sends a single Text (JSON) or Binary (zstd JSON).
+    //    The frame itself is bounded by the upgrade's message-size limit; a
+    //    zstd frame is also bounded after decoding.
+    let max_request_body_bytes = gateway.config().max_request_body_bytes;
     let request_bytes: Bytes = loop {
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => break Bytes::copy_from_slice(t.as_bytes()),
             Some(Ok(Message::Binary(b))) => {
                 break if b.starts_with(&ZSTD_MAGIC) {
-                    match zstd::decode_all(&b[..]) {
-                        Ok(decoded) => Bytes::from(decoded),
+                    match decode_content_encoding(&b, "zstd", max_request_body_bytes) {
+                        Ok(decoded) => decoded,
+                        Err(DecodeError::TooLarge) => {
+                            let _ = send_responses_ws_error(
+                                &mut sink,
+                                "invalid_request",
+                                &format!(
+                                    "request body exceeds the {max_request_body_bytes}-byte limit"
+                                ),
+                            )
+                            .await;
+                            let _ = sink.send(Message::Close(None)).await;
+                            return;
+                        }
                         // Not actually zstd — let JSON parsing produce the error.
                         Err(_) => b,
                     }
@@ -1210,7 +1260,8 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     let event_stream = match gateway.stream_responses(request).await {
         Ok(s) => s,
         Err(err) => {
-            let _ = send_responses_ws_error(&mut sink, "internal_error", &err.to_string()).await;
+            tracing::error!(status = %err.status, detail = %err, "request error");
+            let _ = send_responses_ws_error(&mut sink, "internal_error", &err.client_message).await;
             let _ = sink.send(Message::Close(None)).await;
             return;
         }
@@ -1296,7 +1347,8 @@ async fn responses_ws_relay_native(
     let response = match forward_native(gateway, ProxySurface::Responses, headers, plan).await {
         Ok(response) => response,
         Err(err) => {
-            let _ = send_responses_ws_error(&mut sink, "upstream_error", &err.to_string()).await;
+            tracing::error!(status = %err.status, detail = %err, "request error");
+            let _ = send_responses_ws_error(&mut sink, "upstream_error", &err.client_message).await;
             let _ = sink.send(Message::Close(None)).await;
             return;
         }
@@ -1317,10 +1369,11 @@ async fn responses_ws_relay_native(
                 let chunk = match chunk {
                     Some(Ok(chunk)) => chunk,
                     Some(Err(err)) => {
+                        tracing::error!(status = %err.status, detail = %err, "request error");
                         let _ = send_responses_ws_error(
                             &mut sink,
                             "upstream_error",
-                            &err.to_string(),
+                            &err.client_message,
                         )
                         .await;
                         let _ = sink.send(Message::Close(None)).await;
@@ -1457,12 +1510,6 @@ async fn handle_count_tokens(
     gateway: Arc<Gateway>,
     request: AnthropicRequest,
 ) -> AppResult<Response> {
-    use crate::engine::TokenizeCapability;
-
-    if gateway.tokenize_capability() == TokenizeCapability::Unsupported {
-        return Err(AppError::not_found("upstream does not support /tokenize"));
-    }
-
     let original_model = request.model.clone();
     let responses_request = anthropic_to_responses::convert_request(request)?;
     let resolved_model = gateway.resolve_request_model(&original_model).await?;
@@ -1502,19 +1549,16 @@ async fn handle_count_tokens(
     )
     .with_thinking_override(thinking_override);
 
-    match gateway.upstream_client().count_tokens(&backend).await {
-        Ok(Some(count)) => {
-            gateway.set_tokenize_capability(TokenizeCapability::Supported);
-            Ok((
-                StatusCode::OK,
-                Json(serde_json::json!({ "input_tokens": count })),
-            )
-                .into_response())
-        }
-        Ok(None) | Err(_) => {
-            gateway.set_tokenize_capability(TokenizeCapability::Unsupported);
-            Err(AppError::not_found("upstream does not support /tokenize"))
-        }
+    // `None` is the upstream's standing answer that it has no tokenize API,
+    // remembered per endpoint by the upstream client. A failed call is an
+    // error of this request alone.
+    match gateway.upstream_client().count_tokens(&backend).await? {
+        Some(count) => Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({ "input_tokens": count })),
+        )
+            .into_response()),
+        None => Err(AppError::not_found("upstream does not support /tokenize")),
     }
 }
 
@@ -1917,6 +1961,7 @@ async fn collect_anthropic_response(
 }
 
 fn anthropic_error_response(err: AppError) -> Response {
+    tracing::error!(status = %err.status, detail = %err.message, "request error");
     let status = err.status_code();
     let error_type = match err.status_code() {
         axum::http::StatusCode::BAD_REQUEST => "invalid_request_error",
@@ -1928,7 +1973,7 @@ fn anthropic_error_response(err: AppError) -> Response {
         "type": "error",
         "error": {
             "type": error_type,
-            "message": err.to_string(),
+            "message": err.client_message,
         }
     });
     (status, Json(body)).into_response()
@@ -2303,10 +2348,9 @@ mod tests {
         assert_eq!(responses_wire_event_data(&event), event.data.to_string());
     }
 
-    /// Round-trips every supported `Content-Encoding` and the passthrough cases.
-    /// codex-tui 0.145+ ships `Content-Encoding: zstd`; the gzip/deflate/br arms
-    /// cover generic HTTP clients. An unknown encoding surfaces a 415-carrying
-    /// `Err` rather than silently passing compressed bytes to the JSON extractor.
+    /// Round-trips every supported `Content-Encoding`. codex-tui 0.145+ ships
+    /// `Content-Encoding: zstd`; the gzip/deflate/br arms cover generic HTTP
+    /// clients.
     #[test]
     fn decode_content_encoding_roundtrips_all_supported_encodings() {
         use std::io::Read as _;
@@ -2316,7 +2360,7 @@ mod tests {
         // zstd (the codex path — magic 28 b5 2f fd).
         let z = zstd::encode_all(&original[..], 3).expect("zstd encode");
         assert_eq!(
-            super::decode_content_encoding(&Bytes::from(z), "zstd").expect("zstd decode"),
+            super::decode_content_encoding(&Bytes::from(z), "zstd", 1024).expect("zstd decode"),
             original_bytes
         );
 
@@ -2328,7 +2372,7 @@ mod tests {
         let mut out = Vec::new();
         gz.read_to_end(&mut out).expect("gz encode");
         assert_eq!(
-            super::decode_content_encoding(&Bytes::from(out), "gzip").expect("gzip decode"),
+            super::decode_content_encoding(&Bytes::from(out), "gzip", 1024).expect("gzip decode"),
             original_bytes
         );
 
@@ -2340,7 +2384,8 @@ mod tests {
         let mut out = Vec::new();
         zlib.read_to_end(&mut out).expect("zlib encode");
         assert_eq!(
-            super::decode_content_encoding(&Bytes::from(out), "deflate").expect("deflate decode"),
+            super::decode_content_encoding(&Bytes::from(out), "deflate", 1024)
+                .expect("deflate decode"),
             original_bytes
         );
 
@@ -2349,32 +2394,156 @@ mod tests {
         let mut out = Vec::new();
         br.read_to_end(&mut out).expect("br encode");
         assert_eq!(
-            super::decode_content_encoding(&Bytes::from(out), "br").expect("br decode"),
+            super::decode_content_encoding(&Bytes::from(out), "br", 1024).expect("br decode"),
             original_bytes
         );
     }
 
     /// `identity` and a missing/blank encoding are passthroughs, and the lookup
     /// is case-insensitive (HTTP header values are case-insensitive). An unknown
-    /// encoding returns `Err` so the middleware can surface 415 instead of
+    /// encoding is `Unsupported` so the middleware can surface 415 instead of
     /// forwarding opaque bytes.
     #[test]
     fn decode_content_encoding_identity_blank_case_insensitive_and_unknown() {
         let body = Bytes::from_static(b"hello");
         assert_eq!(
-            super::decode_content_encoding(&body, "identity").unwrap(),
+            super::decode_content_encoding(&body, "identity", 1024).unwrap(),
             body
         );
-        assert_eq!(super::decode_content_encoding(&body, "").unwrap(), body);
-        assert_eq!(super::decode_content_encoding(&body, "  ").unwrap(), body);
+        assert_eq!(
+            super::decode_content_encoding(&body, "", 1024).unwrap(),
+            body
+        );
+        assert_eq!(
+            super::decode_content_encoding(&body, "  ", 1024).unwrap(),
+            body
+        );
         // Header values are case-insensitive — codex sends lowercase, but a
         // generic client may send `ZSTD` / `GZIP`.
         let z = zstd::encode_all(&b"hello"[..], 3).unwrap();
         assert_eq!(
-            super::decode_content_encoding(&Bytes::from(z), "ZSTD").unwrap(),
+            super::decode_content_encoding(&Bytes::from(z), "ZSTD", 1024).unwrap(),
             body
         );
-        // Unknown encoding ⇒ Err (caller returns 415, not a silent 400 JSON parse).
-        assert!(super::decode_content_encoding(&body, "snappy").is_err());
+        assert_eq!(
+            super::decode_content_encoding(&body, "snappy", 1024),
+            Err(super::DecodeError::Unsupported("snappy".to_string()))
+        );
+    }
+
+    /// A body in each supported coding decodes when its decoded size equals
+    /// the limit and is `TooLarge` one byte past it. Bytes that are not valid
+    /// data in the declared coding are `Corrupt`.
+    #[test]
+    fn decode_content_encoding_bounds_the_decoded_size_and_reports_corrupt_data() {
+        use std::io::Read as _;
+        let original = vec![b'a'; 64 * 1024];
+        let mut gzip = Vec::new();
+        flate2::read::GzEncoder::new(&original[..], flate2::Compression::default())
+            .read_to_end(&mut gzip)
+            .unwrap();
+        let mut deflate = Vec::new();
+        flate2::read::ZlibEncoder::new(&original[..], flate2::Compression::default())
+            .read_to_end(&mut deflate)
+            .unwrap();
+        let mut br = Vec::new();
+        brotli::CompressorReader::new(&original[..], 4096, 5, 22)
+            .read_to_end(&mut br)
+            .unwrap();
+        let zstd = zstd::encode_all(&original[..], 3).unwrap();
+
+        for (encoding, encoded) in [
+            ("gzip", gzip),
+            ("deflate", deflate),
+            ("br", br),
+            ("zstd", zstd),
+        ] {
+            assert!(encoded.len() < 4096, "{encoding}: {}", encoded.len());
+            let encoded = Bytes::from(encoded);
+            assert_eq!(
+                super::decode_content_encoding(&encoded, encoding, original.len())
+                    .map(|decoded| decoded.len()),
+                Ok(original.len()),
+                "{encoding}"
+            );
+            assert_eq!(
+                super::decode_content_encoding(&encoded, encoding, original.len() - 1),
+                Err(super::DecodeError::TooLarge),
+                "{encoding}"
+            );
+            let corrupt = Bytes::from_static(b"this is not compressed data at all");
+            assert!(
+                matches!(
+                    super::decode_content_encoding(&corrupt, encoding, 1024),
+                    Err(super::DecodeError::Corrupt(_))
+                ),
+                "{encoding}"
+            );
+        }
+    }
+
+    /// Rejecting a body that decodes far past the limit makes no allocation of
+    /// the decoded size: the buffer stops growing just past the limit.
+    #[test]
+    fn decode_content_encoding_rejects_an_oversized_body_without_buffering_it() {
+        use std::io::Read as _;
+        const LIMIT: usize = 64 * 1024;
+        const LARGE_ALLOCATION: usize = 512 * 1024;
+        const ORIGINAL: usize = 4 * 1024 * 1024;
+        let original = vec![0u8; ORIGINAL];
+        let mut gzip = Vec::new();
+        flate2::read::GzEncoder::new(&original[..], flate2::Compression::default())
+            .read_to_end(&mut gzip)
+            .unwrap();
+        let mut deflate = Vec::new();
+        flate2::read::ZlibEncoder::new(&original[..], flate2::Compression::default())
+            .read_to_end(&mut deflate)
+            .unwrap();
+        // A 64 KiB window keeps the decoder's own ring buffer small.
+        let mut br = Vec::new();
+        brotli::CompressorReader::new(&original[..], 4096, 5, 16)
+            .read_to_end(&mut br)
+            .unwrap();
+        let zstd = zstd::encode_all(&original[..], 3).unwrap();
+        drop(original);
+
+        for (encoding, encoded) in [
+            ("gzip", gzip),
+            ("deflate", deflate),
+            ("br", br),
+            ("zstd", zstd),
+        ] {
+            let encoded = Bytes::from(encoded);
+            let (result, largest) =
+                crate::test_alloc_probe::peak_alloc_during(LARGE_ALLOCATION, || {
+                    super::decode_content_encoding(&encoded, encoding, LIMIT)
+                });
+            assert_eq!(result, Err(super::DecodeError::TooLarge), "{encoding}");
+            assert_eq!(largest, 0, "{encoding}: allocated {largest} bytes at once");
+
+            // The same measurement sees the buffer of a body that is allowed
+            // to decode in full.
+            let (result, largest) =
+                crate::test_alloc_probe::peak_alloc_during(LARGE_ALLOCATION, || {
+                    super::decode_content_encoding(&encoded, encoding, ORIGINAL)
+                });
+            assert_eq!(result.map(|decoded| decoded.len()), Ok(ORIGINAL));
+            assert!(largest >= LARGE_ALLOCATION, "{encoding}: {largest}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_body_carries_the_client_message_only() {
+        let response = super::anthropic_error_response(super::AppError::internal("secret detail"));
+        assert_eq!(response.status(), 500);
+        let bytes = super::to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": "internal server error"}
+            })
+        );
     }
 }
