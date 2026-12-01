@@ -287,7 +287,6 @@ pub fn test_gateway_with_config(
         image_cache,
         MonitorHub::new(128),
         None,
-        llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
     ))
 }
 
@@ -319,7 +318,6 @@ pub fn test_gateway_with_config_and_replay_store(
         image_cache,
         MonitorHub::new(128),
         None,
-        llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
     ))
 }
 
@@ -440,7 +438,6 @@ pub fn test_gateway_with_vision(
         image_cache,
         MonitorHub::new(128),
         None,
-        llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
     ))
 }
 

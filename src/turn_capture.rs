@@ -9,8 +9,8 @@
 //! received for a turn that produced weird output but no error (a `<think>`
 //! leak is a `200 OK`; today nothing persists it).
 //!
-//! Mirrors the `MonitorHub`/`DashboardFlowStore` `new()`/`disabled()`
-//! zero-overhead split: `disabled()` (no configured dir) makes every method a
+//! Mirrors the `MonitorHub` `new()`/`disabled()` zero-overhead split:
+//! `disabled()` (no configured dir) makes every method a
 //! zero-op -- no thread, no allocation, no filesystem access -- so a gateway
 //! that never sets `turn_capture_dir` pays nothing. Unlike those two, capture
 //! has its OWN gate independent of `--with-debug-ui` (spec Design overview
@@ -77,7 +77,6 @@ use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use tokio_util::sync::PollSender;
 
 /// Handle to the turn-capture sink. Cheap to `Clone` (the enabled variant
@@ -273,8 +272,8 @@ pub struct TurnCaptureState {
     /// SUPERSEDED earlier prefetch attempt (2xx headers → some raw bytes → its tap
     /// guard `close`d the section sticky-`partial`, then failover) has ALL of that
     /// DISCARDED so only the serving/final attempt's stream (or the final non-2xx
-    /// staged body) is authoritative, mirroring gap-05's per-attempt staged-body
-    /// reset. The swap is AWAIT-FREE (review r2): the fresh section is minted on a
+    /// staged body) is authoritative. The swap is AWAIT-FREE (review r2): the
+    /// fresh section is minted on a
     /// NEW `upstream_response.<gen>` path (never the superseded one) so the old
     /// writer drains its OWN file in the BACKGROUND -- nothing is awaited before the
     /// swap, so a cancel/hang-up at the dispatch seam can never drop the reset
@@ -309,9 +308,8 @@ pub struct TurnCaptureState {
     /// (never contacted / a body-less transport failure) -- never a fabricated
     /// `bytes:0` measured-empty section.
     upstream_response_present: AtomicBool,
-    /// F1e: the staged FINAL failed HTTP body (whole, already image-URI-redacted),
-    /// mirroring the gap-05 `ServingToken` pending body but capture-local (so it
-    /// works WITHOUT the dashboard response-capture gate). The leaf stages it at its
+    /// F1e: the staged FINAL failed HTTP body (whole, already image-URI-redacted).
+    /// The leaf stages it at its
     /// terminal-error sites (last-writer-wins within an attempt) and CLEARS it at
     /// each dispatch start, so at the assembly barrier it holds exactly the FINAL
     /// attempt's error body -- committed to `upstream_response` ONLY when no success
@@ -598,8 +596,8 @@ impl TurnCaptureState {
 
     /// F1e review r1/r2: RESET `upstream_response` to a fresh, empty, re-writable
     /// section at the START of EACH dispatch attempt, so the turn's raw response is
-    /// FINAL-ATTEMPT-ONLY (last-writer-wins), mirroring gap-05's staged-body
-    /// semantics. A SUPERSEDED earlier prefetch attempt (2xx headers → some raw bytes
+    /// FINAL-ATTEMPT-ONLY (last-writer-wins). A SUPERSEDED earlier prefetch
+    /// attempt (2xx headers → some raw bytes
     /// → its tap guard `close`d the section sticky-`partial`, then a failover) must
     /// NOT leave its bytes / partial / close as the turn's authoritative response;
     /// ONLY the serving/final attempt (its stream, or -- for a final non-2xx -- its
@@ -705,9 +703,7 @@ impl TurnCaptureState {
     }
 
     /// F1e: STAGE the FINAL failed HTTP body (whole, already image-URI-redacted) for
-    /// this turn -- last-writer-wins, mirroring the gap-05 `ServingToken` pending
-    /// body but capture-local (gated on capture being enabled, NOT the dashboard
-    /// response-capture flag). Committed to `upstream_response` at the assembly
+    /// this turn -- last-writer-wins. Committed to `upstream_response` at the assembly
     /// barrier ONLY when no success stream was tapped. `bytes` is an owned redacted
     /// COPY; no caller slice is retained.
     pub fn stage_upstream_response_body(&self, bytes: &[u8]) {
@@ -718,8 +714,8 @@ impl TurnCaptureState {
     }
 
     /// F1e: discard any staged failed HTTP body at the START of a dispatch attempt,
-    /// so the committed body reflects the FINAL attempt's outcome (mirrors gap-05's
-    /// per-attempt `clear_pending_response_body`): an earlier provider's staged body
+    /// so the committed body reflects the FINAL attempt's outcome: an earlier
+    /// provider's staged body
     /// never survives a later attempt that fails WITHOUT a body
     /// (connect/timeout/prefetch-stream-error). Idempotent.
     pub fn clear_pending_upstream_response_body(&self) {
@@ -1795,8 +1791,8 @@ struct AssemblyBarrier {
     /// (both are written together under the barrier lock).
     engine_reported: bool,
     /// The terminal outcome recorded by the FIRST `engine_done`. `status` is the
-    /// artifact status (`completed`/`incomplete`/`failed`/`cancelled`), mapped from
-    /// the engine's `FlowStatus` at the terminal seam (NEVER from the tee).
+    /// artifact status (`completed`/`incomplete`/`failed`/`cancelled`), set by
+    /// the engine at the terminal seam (NEVER from the tee).
     outcome: Option<EngineOutcome>,
     /// Exactly-once assembly trigger: set `true` by whichever `done` first observes
     /// BOTH sides reported; every later [`take_trigger`](Self::take_trigger) is inert.
@@ -1821,8 +1817,8 @@ impl AssemblyBarrier {
 }
 
 /// The terminal outcome the engine reports via [`TurnCaptureState::engine_done`].
-/// `status` is already the artifact status string (mapped from the engine's
-/// `FlowStatus` at the seam), so assembly never re-derives it.
+/// `status` is already the artifact status string, so assembly never
+/// re-derives it.
 #[derive(Debug, Clone)]
 struct EngineOutcome {
     status: String,
@@ -1838,29 +1834,33 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Request-extension newtype carrying the `api_call_id` minted by `log_api_call`
+/// from the HTTP boundary down to the inference handlers and the engine, which
+/// uses it to reach the request's turn-capture state.
+#[derive(Debug, Clone)]
+pub struct ApiCallId(pub String);
+
 /// F1c RAII **engine** capture guard: owns the engine side of the both-`done`
 /// barrier for a turn whose capture is active. Constructed early in
 /// `stream_responses_with_api_call_id` (so it covers the pre-spawn `?` paths) and
-/// moved into the terminal `tokio::spawn`, mirroring the dashboard's
-/// `TelemetryGuard` (`dashboard_flow.rs`). `new` CLAIMS the turn synchronously so
+/// moved into the terminal `tokio::spawn`. `new` CLAIMS the turn synchronously so
 /// the [`MiddlewareCaptureGuard`] backstop stays inert for any turn that reached the
 /// engine. The engine calls [`finalize`](Self::finalize) on every terminal
 /// (completed/incomplete/failed/cancelled, incl. pre-spawn); its `Drop` is the
-/// fallback that finalizes an abandoned/panicked turn (`failed`, or `cancelled` if
-/// the abort token fired). All calls funnel through the idempotent
+/// fallback that finalizes an abandoned/panicked turn (`failed`). All calls funnel
+/// through the idempotent
 /// [`TurnCaptureState::engine_done`], so the explicit terminal always wins and a
 /// later `Drop` is inert.
 pub struct CaptureGuard {
     state: Arc<TurnCaptureState>,
-    abort_token: CancellationToken,
 }
 
 impl CaptureGuard {
     /// Build the guard and CLAIM the turn (synchronously, before the engine returns
     /// its stream) so the middleware backstop knows the engine took ownership.
-    pub fn new(state: Arc<TurnCaptureState>, abort_token: CancellationToken) -> Self {
+    pub fn new(state: Arc<TurnCaptureState>) -> Self {
         state.mark_engine_claimed();
-        Self { state, abort_token }
+        Self { state }
     }
 
     /// Explicitly finalize with the engine's terminal `status` + `reason`. Idempotent
@@ -1879,22 +1879,16 @@ impl CaptureGuard {
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         // Fallback for a turn abandoned without an explicit terminal (a panic in
-        // `run_turn`, an early path that forgot to finalize): `cancelled` iff the
-        // abort token fired, else `failed`. Idempotent -- inert if the engine already
-        // finalized (the CAS-equivalent `engine_reported` latch).
-        let status = if self.abort_token.is_cancelled() {
-            "cancelled"
-        } else {
-            "failed"
-        };
-        self.state.engine_done(status, Some("dropped"));
+        // `run_turn`, an early path that forgot to finalize): `failed`. Idempotent --
+        // inert if the engine already finalized (the CAS-equivalent
+        // `engine_reported` latch).
+        self.state.engine_done("failed", Some("dropped"));
     }
 }
 
 /// F1c RAII **middleware** backstop: closes BOTH "one side never fired" holes in the
-/// both-`done` barrier. Held by `log_api_call` across `next.run` (mirroring the
-/// dashboard's `MiddlewareGuard`), so its `Drop` fires when the middleware returns OR
-/// unwinds.
+/// both-`done` barrier. Held by `log_api_call` across `next.run`, so its `Drop`
+/// fires when the middleware returns OR unwinds.
 ///
 /// - **Engine side.** If the turn NEVER reached the engine (a `Json` extractor /
 ///   `convert_request` rejection returns before `stream_responses_with_api_call_id`),
@@ -2113,7 +2107,6 @@ fn stream_file_base64<W: std::io::Write>(path: &Path, w: &mut W) -> std::io::Res
 mod tests {
     use super::TurnCapture;
     use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
 
     fn temp_dir_path(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -2782,7 +2775,7 @@ mod tests {
         // poison-INtolerant `.expect()` this would panic DURING UNWIND and abort the
         // process. `served_done` (also barrier-locked) is on the same Drop-reachable
         // path. Neither may panic.
-        let guard = super::CaptureGuard::new(Arc::clone(&state), CancellationToken::new());
+        let guard = super::CaptureGuard::new(Arc::clone(&state));
         state.served_done(false);
         drop(guard);
 
@@ -3138,7 +3131,7 @@ mod tests {
         let state2 = capture2.start("api_claimed", None, 0).expect("state");
         state2.write_inbound_request(b"{}");
         state2.mark_served_tee_installed();
-        let guard = super::CaptureGuard::new(Arc::clone(&state2), CancellationToken::new());
+        let guard = super::CaptureGuard::new(Arc::clone(&state2));
         drop(super::MiddlewareCaptureGuard::new(Arc::clone(&state2)));
         guard.finalize("completed", Some("response.completed"));
         state2.write_served_response(b"ok");
@@ -3188,28 +3181,6 @@ mod tests {
             ".work/<id>/ is deleted even when the tee never installed — no leak"
         );
         assert!(!dir.join("api_no_tee.json.tmp").exists());
-    }
-
-    /// The RAII `CaptureGuard` Drop finalizes an abandoned turn: `cancelled` when the
-    /// abort token fired, `failed` otherwise — with whatever sections closed.
-    #[tokio::test]
-    async fn capture_guard_drop_finalizes_cancelled_when_abort_fired() {
-        let dir = temp_dir_path("guard-drop-cancel");
-        let capture = TurnCapture::enabled(dir.clone());
-        let state = capture.start("api_abort", None, 0).expect("state");
-        state.write_inbound_request(b"{}");
-        state.write_served_response(b"partial");
-        // Served cut short (client gone) → partial; engine terminal only via Drop.
-        state.served_done(true);
-        let token = CancellationToken::new();
-        token.cancel();
-        let guard = super::CaptureGuard::new(Arc::clone(&state), token);
-        drop(guard); // no explicit finalize → Drop maps the fired abort to cancelled.
-
-        let artifact = wait_for_artifact(&dir.join("api_abort.json")).await;
-        assert_eq!(artifact["status"], "cancelled");
-        assert_eq!(artifact["terminal_reason"], "dropped");
-        assert_eq!(artifact["sections"]["served_response"]["partial"], true);
     }
 
     /// F1e: a streamed raw upstream response (the low-volume `write_upstream_response`

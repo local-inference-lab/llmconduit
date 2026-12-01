@@ -130,21 +130,6 @@ async fn watch_config(
     options: AppOptions,
     mut attempted: Option<String>,
 ) {
-    let Some(initial) = source.gateway() else {
-        return;
-    };
-    let mut health_task = options
-        .with_debug_ui
-        .then(|| AbortOnDropHandle::new(initial.spawn_provider_health_publisher()));
-    let _snapshot_task = options.with_debug_ui.then(|| {
-        AbortOnDropHandle::new(crate::metrics::spawn_snapshot_task(
-            initial.metrics().clone(),
-            initial.flow_store().clone(),
-            initial.provider_health_publisher(),
-            initial.monitor_hub(),
-        ))
-    });
-    drop(initial);
     let mut pending = None;
     let mut read_error = None;
     let mut tick = tokio::time::interval(POLL_INTERVAL);
@@ -215,20 +200,10 @@ async fn watch_config(
                 continue;
             }
         };
-        // Join the stopped publisher before starting its replacement: both use
-        // the same sequence source and only the serving providers may publish.
-        if let Some(task) = health_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
         let Some(current) = source.0.upgrade() else {
             return;
         };
-        let gateway = candidate.gateway.clone();
         *current.write().expect("config generation lock poisoned") = candidate;
-        health_task = options
-            .with_debug_ui
-            .then(|| AbortOnDropHandle::new(gateway.spawn_provider_health_publisher()));
         tracing::info!(path = %path.display(), "configuration reloaded");
     }
 }

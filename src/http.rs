@@ -119,7 +119,7 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         // the single configured value (`max_request_body_bytes`, which the
         // middleware re-reads from the same gateway config) — there is no second,
         // larger hidden limit. The middleware state stays `Arc<Gateway>` because
-        // `log_api_call` also opens the dashboard flow record from it.
+        // `log_api_call` also starts the turn capture from it.
         .layer(middleware::from_fn_with_state(
             Arc::clone(&gateway),
             log_api_call,
@@ -128,12 +128,11 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         .with_state(gateway)
 }
 
-/// Whether a request is an instrumented inference flow (D1, incl. R1 #1): the
-/// METHOD must be `POST` AND the path one of the three canonical inference entry
-/// points. The method check matters because `/v1/messages` also serves HEAD/OPTIONS
-/// probes — those (and any non-POST) must NOT open an orphan flow record.
-/// `/v1/completions` is a raw upstream passthrough that bypasses the engine (never
-/// instrumented); `/debug*`/`/health`/`/`/`/v1/models` carry no flow.
+/// Whether a request is an instrumented inference turn: the METHOD must be
+/// `POST` AND the path one of the three canonical inference entry points. The
+/// method check matters because `/v1/messages` also serves HEAD/OPTIONS probes;
+/// those (and any non-POST) must not start a turn capture. `/v1/completions` is
+/// a raw upstream passthrough that bypasses the engine (never instrumented).
 fn is_flow_capture_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST
         && matches!(
@@ -371,64 +370,19 @@ async fn log_api_call(
         );
     }
 
-    // Shared "instrument this request?" predicate (POST + whitelisted inference
-    // path). Both the dashboard FlowStore gate and the F1 turn-capture gate hang
-    // off it, so a HEAD/OPTIONS probe or a non-whitelisted path opens neither.
-    let instrument = is_flow_capture_request(&method, uri.path());
-    // D1: dashboard FlowStore capture is gated on the debug UI (`flow_store()` is
-    // `disabled()` off `--with-debug-ui`).
-    let flow_gate = instrument && gateway.flow_store().is_enabled();
-    // F1b (spec Design #1): turn capture has its OWN gate on the SAME paths but
-    // keyed on `turn_capture().is_enabled()` INDEPENDENT of the flow store / debug
-    // UI — so `api_call_id` reaches the engine and the artifact is written with the
-    // dashboard OFF.
-    let capture_gate = instrument && gateway.turn_capture().is_enabled();
+    // Turn capture instruments POST requests on the whitelisted inference paths
+    // when `turn_capture_dir` is configured, so a HEAD/OPTIONS probe or any other
+    // path starts no capture.
+    let capture_gate =
+        is_flow_capture_request(&method, uri.path()) && gateway.turn_capture().is_enabled();
 
-    // The `api_call_id` extension the engine reads to link `response_id →
-    // api_call_id` (D1) and to reach the per-turn capture state (F1c) is inserted
-    // ONCE if EITHER gate wants it — never double-inserted when both fire.
-    if flow_gate || capture_gate {
+    // The `api_call_id` extension the engine reads to reach the per-turn capture
+    // state.
+    if capture_gate {
         parts
             .extensions
-            .insert(crate::dashboard_flow::ApiCallId(api_call_id.clone()));
+            .insert(crate::turn_capture::ApiCallId(api_call_id.clone()));
     }
-
-    // D1 (incl. R1 #1/#6): capture the inbound body + headers and open the record.
-    // Secrets (auth headers, `api_key`, image URIs) are redacted INLINE by the
-    // serializer/header redactor — none persist here. D3 L0: the RAII middleware
-    // guard. `None` for disabled-store / non-whitelisted requests (zero overhead).
-    // When `Some`, it is held across `next.run`: if the request never reaches the
-    // engine (an extractor/`Json` rejection, a layer panic above the handler) the
-    // record is still `OpenL0` at the guard's `Drop`, which CASes it to `Finalized`
-    // + `Failed("unhandled")` — no orphan stuck `Open`. If the engine claimed it
-    // (`ClaimedL1`), the L0 `Drop` is inert and L1 owns finalization.
-    let _l0_guard = if flow_gate {
-        let inbound_body = Some(crate::dashboard_flow::capture_body(&body_bytes));
-        // Gap 04: derive the client attribution from the RAW headers BEFORE they are
-        // redacted — this is the only point the raw API key is still readable, and
-        // `derive` hashes it in-place (a one-way SHA-256 prefix becomes the label; the
-        // raw key is dropped, never stored/logged). The optional configured caller-id
-        // header NAME is read env-only (`LLMCONDUIT_DASHBOARD_CLIENT_HEADER`) so no
-        // secret/identity config lands in the `Debug`/`Clone` persisted `Config`
-        // struct — mirroring the dashboard auth env-only posture. The header name is
-        // non-secret; only the api-key VALUE is, and it is never persisted.
-        let client = crate::dashboard_flow::ClientAttribution::derive(
-            &headers,
-            dashboard_client_header().as_deref(),
-        );
-        let headers_redacted = crate::dashboard_flow::redact_headers(&headers);
-        gateway.flow_store().open(
-            api_call_id.clone(),
-            method.to_string(),
-            uri.path().to_string(),
-            headers_redacted,
-            inbound_body,
-            client,
-        );
-        gateway.flow_store().middleware_guard(&api_call_id)
-    } else {
-        None
-    };
 
     // F1b: start the per-turn artifact and write the redacted inbound-request
     // section. `redacted_inbound_section` COPIES + redacts the body (secret keys +
@@ -468,8 +422,7 @@ async fn log_api_call(
     // below always fires `served_done`), so the registry entry + `.work` dir are
     // evicted and a useful `status:"failed"` artifact is still written — no hang, no
     // leak. A turn that reached the engine is CLAIMED synchronously (before
-    // `next.run` returns), so this backstop is inert for it. Mirrors the dashboard's
-    // L0 `MiddlewareGuard`.
+    // `next.run` returns), so this backstop is inert for it.
     let _capture_backstop = turn_capture_state
         .as_ref()
         .map(|state| crate::turn_capture::MiddlewareCaptureGuard::new(Arc::clone(state)));
@@ -544,23 +497,6 @@ fn header_for_log(headers: &HeaderMap, name: &str) -> String {
         .and_then(|value| value.to_str().ok())
         .map(compact_for_log)
         .unwrap_or_default()
-}
-
-/// Env var naming the OPTIONAL non-secret request header that carries an explicit
-/// caller id (e.g. `x-client-id`) for the dashboard's client attribution (gap 04).
-const ENV_DASHBOARD_CLIENT_HEADER: &str = "LLMCONDUIT_DASHBOARD_CLIENT_HEADER";
-
-/// The operator-configured caller-id header NAME, read ENV-ONLY (never from the
-/// persisted `Config`, which is `Debug`/`Clone` — keeping attribution config out of
-/// it mirrors the dashboard auth env-only posture; AGENTS.md). The header name itself
-/// is non-secret — only the api-key VALUE is sensitive, and that is never persisted.
-/// `None`/blank ⇒ the configured-header attribution source is simply skipped (the
-/// derivation falls through to the User-Agent fallback). Trimmed; blank ⇒ `None`.
-fn dashboard_client_header() -> Option<String> {
-    std::env::var(ENV_DASHBOARD_CLIENT_HEADER)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 fn summarize_api_body(path: &str, body: &Bytes) -> String {
@@ -688,8 +624,7 @@ async fn offload_redacted_inbound_section(body: Bytes) -> (Option<String>, Vec<u
     }
 }
 
-/// Current wall-clock time as epoch milliseconds (the `started_ms` clock the
-/// dashboard FlowStore's `started_ms` also uses, for a consistent turn timestamp).
+/// Current wall-clock time as epoch milliseconds.
 fn epoch_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1128,7 +1063,7 @@ fn json_type(value: &Value) -> &'static str {
 
 async fn post_responses(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::dashboard_flow::ApiCallId>>,
+    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<ResponsesRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
@@ -1161,10 +1096,8 @@ async fn post_responses(
 ///
 /// The stream reuses the SAME engine path as `post_responses`
 /// (`stream_responses_with_api_call_id`), so model resolution, failover, and the
-/// tool loop are unchanged. WS turns are NOT instrumented in the dashboard
-/// FlowStore/turn-capture (those gate on POST); the api_call_id passed here is
-/// `None` — extend by minting a flow record off the GET if dashboard visibility
-/// for WS turns is needed.
+/// tool loop are unchanged. WS turns are not instrumented by turn capture (it
+/// gates on POST), so the api_call_id passed here is `None`.
 async fn get_responses(
     State(gateway): State<Arc<Gateway>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -1323,7 +1256,7 @@ async fn send_responses_ws_error(
 
 async fn post_messages(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::dashboard_flow::ApiCallId>>,
+    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<AnthropicRequest>,
 ) -> Response {
     let api_call_id = api_call_id.map(|extension| extension.0.0);
@@ -1420,7 +1353,7 @@ async fn handle_count_tokens(
 
 async fn post_chat_completions(
     State(gateway): State<Arc<Gateway>>,
-    api_call_id: Option<axum::Extension<crate::dashboard_flow::ApiCallId>>,
+    api_call_id: Option<axum::Extension<crate::turn_capture::ApiCallId>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();

@@ -3641,238 +3641,6 @@ async fn response_completed_includes_usage_from_upstream() {
 }
 
 #[tokio::test]
-async fn d5_metrics_populate_only_at_terminal_finalize_not_midstream() {
-    // D5: a streamed request records into the MetricsLayer ONLY at the engine's D3
-    // terminal finalize seam — NOT mid-stream, NOT from the middleware. Assert the
-    // metrics window is EMPTY while the stream is in flight (we check before driving
-    // it to completion) and populated exactly once AFTER finalize.
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk("chat-1", 100, 25, 125, Some(10), Some(7))),
-        ])
-        .await;
-    let (gateway, flow_store, metrics) = test_gateway_with_metrics(upstream);
-
-    // The middleware opens the record; the engine claims + finalizes it. Mimic the
-    // middleware `open` so the engine's L1 guard claims THIS record.
-    let api_call_id = "api_d5_finalize".to_string();
-    flow_store.open(
-        api_call_id.clone(),
-        "POST".to_string(),
-        "/v1/responses".to_string(),
-        llmconduit::dashboard_flow::redact_headers(&axum::http::HeaderMap::new()),
-        None,
-        llmconduit::dashboard_flow::ClientAttribution::none(),
-    );
-    // Before driving the stream to completion, metrics must be empty (no record at
-    // open time, no mid-stream record).
-    assert_eq!(
-        metrics.view().window_1m.total_count(),
-        0,
-        "no metrics recorded at open / pre-finalize"
-    );
-    assert_eq!(
-        metrics.metrics_seq(),
-        0,
-        "metrics seq unbumped pre-finalize"
-    );
-
-    let request = base_request(vec![user_message("hi")]);
-    let events = collect_stream(
-        gateway
-            .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-            .await
-            .expect("stream"),
-    )
-    .await;
-    // Sanity: the stream completed.
-    assert!(
-        events
-            .iter()
-            .any(|e| e["type"].as_str() == Some("response.completed")),
-        "stream reached response.completed"
-    );
-
-    // After finalize: exactly one terminal recorded into all windows.
-    let view = metrics.view();
-    assert_eq!(
-        view.window_1m.total_count(),
-        1,
-        "exactly one terminal recorded at finalize"
-    );
-    assert_eq!(view.window_5m.total_count(), 1);
-    assert_eq!(view.window_1h.total_count(), 1);
-    // The bucket carries the served model + Success class, and the token sum is the
-    // flow's FINAL cumulative usage (recorded once, not per chunk).
-    let (key, counts) = view
-        .window_1m
-        .buckets
-        .iter()
-        .next()
-        .expect("one bucket present");
-    assert_eq!(key.status, llmconduit::metrics::StatusClass::Success);
-    assert_eq!(key.endpoint, "/v1/responses");
-    assert_eq!(counts.count, 1);
-    assert_eq!(counts.prompt_tokens, 100, "final cumulative prompt tokens");
-    assert_eq!(counts.completion_tokens, 25);
-    assert_eq!(counts.cached_tokens, 10);
-    // Latency populated the histogram → p50 is non-zero.
-    assert!(view.window_1m.percentiles().p50 >= 0.0);
-}
-
-#[tokio::test]
-async fn d5_coordinated_snapshot_is_internally_consistent_end_to_end() {
-    // D5: drive a real flow through the engine, then take a coordinated snapshot and
-    // assert the cut is internally consistent — summaries, metrics, topology, and
-    // per-domain cursors all reflect the SAME post-finalize state (no torn read).
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk("chat-1", 100, 25, 125, None, None)),
-        ])
-        .await;
-    let (gateway, flow_store, metrics) = test_gateway_with_metrics(upstream);
-    let topology = gateway.provider_health_publisher();
-    topology.publish(Vec::new()); // version 1
-
-    let api_call_id = "api_d5_snapshot".to_string();
-    flow_store.open(
-        api_call_id.clone(),
-        "POST".to_string(),
-        "/v1/responses".to_string(),
-        llmconduit::dashboard_flow::redact_headers(&axum::http::HeaderMap::new()),
-        None,
-        llmconduit::dashboard_flow::ClientAttribution::none(),
-    );
-    let request = base_request(vec![user_message("hi")]);
-    let _ = collect_stream(
-        gateway
-            .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-            .await
-            .expect("stream"),
-    )
-    .await;
-
-    // Take the coordinated cut (the same call the 5 s task makes).
-    let cut = metrics
-        .snapshot(&flow_store, &topology)
-        .expect("coordinated cut");
-
-    // Summaries reflect the finalized flow (body-free).
-    let summary = cut
-        .summaries
-        .iter()
-        .find(|s| s.api_call_id == api_call_id)
-        .expect("finalized flow in summaries");
-    assert_eq!(
-        summary.status,
-        llmconduit::dashboard_flow::FlowStatus::Completed
-    );
-    // Metrics reflect the same recorded terminal.
-    assert_eq!(cut.metrics.window_1m.total_count(), 1);
-    // Topology is the captured published version.
-    assert_eq!(cut.topology.version, 1);
-    // Per-domain cursors are all present + consistent with the captured stores.
-    assert_eq!(
-        cut.cursors.flow_seq,
-        flow_store.flow_seq(),
-        "flow_seq matches"
-    );
-    assert_eq!(
-        cut.cursors.metrics_seq,
-        metrics.metrics_seq(),
-        "metrics_seq matches"
-    );
-    assert_eq!(cut.cursors.topology_seq, 1, "topology_seq == version");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn d5_lock_order_stress_no_deadlock_under_concurrent_flows_and_snapshots() {
-    // D5: the fixed FlowStore→Metrics lock order means many concurrent flows
-    // mutating the FlowStore + a snapshot task taking the combined critical section
-    // can NEVER deadlock (only the snapshot path holds >1 lock). Drive heavy churn
-    // against both stores from many tasks while a snapshot loop runs, and assert the
-    // whole thing finishes within a timeout (a deadlock would hang).
-    let flow_store = llmconduit::dashboard_flow::DashboardFlowStore::new();
-    let metrics = llmconduit::metrics::MetricsLayer::new();
-    let topology = llmconduit::upstream::ProviderHealthPublisher::default();
-    topology.publish(Vec::new());
-
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // Snapshot loop: repeatedly take the combined FlowStore→Metrics critical section.
-    let snapshot_task = {
-        let metrics = metrics.clone();
-        let flow_store = flow_store.clone();
-        let topology = topology.clone();
-        let stop = Arc::clone(&stop);
-        tokio::spawn(async move {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = metrics.snapshot(&flow_store, &topology);
-                tokio::task::yield_now().await;
-            }
-        })
-    };
-
-    // Many concurrent flow + metrics mutators.
-    let mut workers = Vec::new();
-    for worker_id in 0..8 {
-        let flow_store = flow_store.clone();
-        let metrics = metrics.clone();
-        workers.push(tokio::spawn(async move {
-            for index in 0..500 {
-                let api = format!("api_{worker_id}_{index}");
-                flow_store.open(
-                    api.clone(),
-                    "POST".to_string(),
-                    "/v1/responses".to_string(),
-                    llmconduit::dashboard_flow::redact_headers(&axum::http::HeaderMap::new()),
-                    None,
-                    llmconduit::dashboard_flow::ClientAttribution::none(),
-                );
-                flow_store.finalize(
-                    &api,
-                    llmconduit::dashboard_flow::FlowStatus::Completed,
-                    Some("done".to_string()),
-                    Some("provider".to_string()),
-                );
-                metrics.record_response(
-                    llmconduit::dashboard_flow::FlowStatus::Completed,
-                    Some("m"),
-                    "/v1/responses",
-                    Some("provider"),
-                    5,
-                );
-            }
-        }));
-    }
-
-    // All mutators must finish well within a generous timeout (a deadlock hangs).
-    let workers_done = async {
-        for worker in workers {
-            worker.await.expect("worker joins");
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(30), workers_done)
-        .await
-        .expect("no deadlock: all mutators finished under the fixed lock order");
-
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    snapshot_task.await.expect("snapshot task joins");
-
-    // The stores survived the churn and the snapshot ring holds body-free cuts.
-    let cut = metrics.latest_snapshot().expect("at least one cut");
-    for summary in &cut.summaries {
-        // Each retained summary is body-free (well under 1 KiB).
-        let bytes = serde_json::to_string(summary).expect("serialize").len();
-        assert!(bytes < 4096, "snapshot summary is a small body-free record");
-    }
-}
-
-#[tokio::test]
 async fn response_completed_accumulates_usage_across_web_search_rounds() {
     use llmconduit::models::chat::ChunkUsage;
 
@@ -4153,77 +3921,9 @@ async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
     assert_eq!(tool_msgs.len(), 3);
 }
 
-// ---------------------------------------------------------------------------
-// D1 — DashboardFlowStore middleware integration (whitelist + api_call_id link).
-// ---------------------------------------------------------------------------
-
-/// Build a gateway whose dashboard FlowStore is ENABLED (debug UI on), so the
-/// `log_api_call` middleware captures whitelisted inference flows. Mirrors
-/// `test_gateway_with_config_and_raw_output` but with a live `DashboardFlowStore`.
-fn test_gateway_with_flow_store(upstream: MockUpstream, search: MockSearch) -> Arc<Gateway> {
-    let config = test_config();
-    upstream.set_finalization_policies(
-        llmconduit::upstream::BackendFinalizationPolicies::from_config(&config),
-    );
-    let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
-        llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
-    );
-    let image_cache = Arc::new(llmconduit::vision::ImageCache::from_config(&config));
-    Arc::new(Gateway::new(
-        config,
-        ReplayStore::new(1000),
-        Arc::new(upstream),
-        Arc::new(search),
-        vision,
-        image_cache,
-        MonitorHub::new(128),
-        None,
-        llmconduit::dashboard_flow::DashboardFlowStore::new(),
-    ))
-}
-
-/// D5: a gateway with BOTH an enabled FlowStore and an enabled MetricsLayer, plus
-/// the cloned handles a test needs to drive `open` (the middleware's job) and read
-/// metrics/snapshots afterward. Mirrors the `with_debug_ui` DI wiring (FlowStore +
-/// MetricsLayer + `with_metrics`).
-fn test_gateway_with_metrics(
-    upstream: MockUpstream,
-) -> (
-    Arc<Gateway>,
-    llmconduit::dashboard_flow::DashboardFlowStore,
-    llmconduit::metrics::MetricsLayer,
-) {
-    let config = test_config();
-    upstream.set_finalization_policies(
-        llmconduit::upstream::BackendFinalizationPolicies::from_config(&config),
-    );
-    let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
-        llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
-    );
-    let image_cache = Arc::new(llmconduit::vision::ImageCache::from_config(&config));
-    let flow_store = llmconduit::dashboard_flow::DashboardFlowStore::new();
-    let metrics = llmconduit::metrics::MetricsLayer::new();
-    let gateway = Arc::new(
-        Gateway::new(
-            config,
-            ReplayStore::new(1000),
-            Arc::new(upstream),
-            Arc::new(MockSearch::default()),
-            vision,
-            image_cache,
-            MonitorHub::new(128),
-            None,
-            flow_store.clone(),
-        )
-        .with_metrics(metrics.clone()),
-    );
-    (gateway, flow_store, metrics)
-}
-
-/// Like [`test_gateway_with_flow_store`] but accepts ANY upstream trait object (so
-/// the D3 midstream-cancel test can use a parking mock), with the ENABLED store and
-/// a live MonitorHub.
-fn test_gateway_with_flow_store_upstream(upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
+/// Like [`test_gateway`] but accepts any upstream trait object, so a test can
+/// drive the engine with a parking mock.
+fn test_gateway_with_upstream_client(upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
     let config = test_config();
     let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
         llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
@@ -4238,195 +3938,61 @@ fn test_gateway_with_flow_store_upstream(upstream: Arc<dyn UpstreamClient>) -> A
         image_cache,
         MonitorHub::new(128),
         None,
-        llmconduit::dashboard_flow::DashboardFlowStore::new(),
     ))
 }
 
-#[tokio::test]
-async fn flow_store_opens_record_for_whitelisted_inference_path() {
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
-        .await;
-    let gateway = test_gateway_with_flow_store(upstream.clone(), MockSearch::default());
-    let app = llmconduit::build_app_from_gateway(Arc::clone(&gateway));
-
-    let body = json!({
-        "model": "glm-5.1",
-        "stream": false,
-        "messages": [{ "role": "user", "content": "Hi" }]
-    });
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .header("authorization", "Bearer SECRETTOKEN")
-                .body(Body::from(serde_json::to_string(&body).expect("serialize")))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    assert_eq!(response.status().as_u16(), 200);
-
-    // A flow record was opened for this whitelisted path.
-    let records = gateway.flow_store().list();
-    assert_eq!(records.len(), 1, "one flow record opened");
-    let record = &records[0];
-    // The api_call_id extension was minted + threaded (non-empty `api_` id).
-    assert!(
-        record.api_call_id.starts_with("api_"),
-        "api_call_id minted: {}",
-        record.api_call_id
-    );
-    assert_eq!(record.method, "POST");
-    assert_eq!(record.uri, "/v1/chat/completions");
-    // The engine linked response_id → api_call_id exactly once (response_id set).
-    assert!(
-        record
-            .response_id
-            .as_ref()
-            .is_some_and(|id| id.starts_with("resp_")),
-        "response_id linked: {:?}",
-        record.response_id
-    );
-    // Secret-bearing header value was redacted inline by the capture seam.
-    let header_dump = format!("{:?}", record.headers);
-    assert!(
-        !header_dump.contains("SECRETTOKEN"),
-        "authorization header value redacted in capture"
-    );
-    // detail joins by either id.
-    assert!(gateway.flow_store().detail(&record.api_call_id).is_some());
-    assert!(
-        gateway
-            .flow_store()
-            .detail(record.response_id.as_deref().expect("response_id"))
-            .is_some(),
-        "detail joins by response_id"
-    );
+/// The latest cumulative usage the debug hub retains, as
+/// `(prompt, completion, total, cached, reasoning)`.
+fn debug_usage(gateway: &Gateway) -> Option<(i64, i64, i64, i64, i64)> {
+    gateway
+        .debug_snapshot()
+        .messages
+        .into_iter()
+        .filter_map(|message| match message {
+            llmconduit::monitor::DebugWsMessage::Usage {
+                prompt,
+                completion,
+                total,
+                cached,
+                reasoning,
+                ..
+            } => Some((prompt, completion, total, cached, reasoning)),
+            _ => None,
+        })
+        .next_back()
 }
 
-#[tokio::test]
-async fn flow_store_skips_non_whitelisted_paths() {
-    // The FlowStore is enabled; the middleware's whitelist must skip these requests
-    // BEFORE any upstream call, so whether the upstream proxy succeeds is
-    // irrelevant — the assertion is purely "no record opened". (`/v1/completions`
-    // is a raw passthrough that bypasses the engine and is intentionally never
-    // instrumented; `/v1/models`, `/health` carry no flow.) D1 R1
-    // #1: HEAD/OPTIONS probes on the whitelisted `/v1/messages` path must ALSO open
-    // no record — the gate requires METHOD==POST, not just an allowed path.
-    let gateway = test_gateway_with_flow_store(MockUpstream::default(), MockSearch::default());
-    let app = llmconduit::build_app_from_gateway(Arc::clone(&gateway));
-
-    for (method_name, uri, body) in [
-        (
-            "POST",
-            "/v1/completions",
-            Some("{\"model\":\"glm-5.1\",\"prompt\":\"hi\"}"),
-        ),
-        ("GET", "/v1/models", None),
-        ("GET", "/health", None),
-        // Non-POST methods on a WHITELISTED path must not open a record.
-        ("HEAD", "/v1/messages", None),
-        ("OPTIONS", "/v1/messages", None),
-    ] {
-        let mut builder = Request::builder().method(method_name).uri(uri);
-        if body.is_some() {
-            builder = builder.header("content-type", "application/json");
-        }
-        let request = builder
-            .body(body.map(Body::from).unwrap_or_else(Body::empty))
-            .expect("request");
-        let _ = app.clone().oneshot(request).await.expect("response");
-    }
-
-    assert!(
-        gateway.flow_store().list().is_empty(),
-        "no flow record opened for non-POST probes or non-whitelisted paths"
-    );
-}
-
-#[tokio::test]
-async fn flow_store_disabled_path_opens_nothing() {
-    // With the default (disabled) FlowStore, the middleware does zero capture work
-    // and the public `stream_responses` signature still drives the request.
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
-        .await;
-    let gateway = test_gateway(upstream.clone(), MockSearch::default());
-    assert!(
-        !gateway.flow_store().is_enabled(),
-        "default test gateway has a disabled FlowStore"
-    );
-    let app = llmconduit::build_app_from_gateway(Arc::clone(&gateway));
-
-    let body = json!({
-        "model": "glm-5.1",
-        "stream": false,
-        "messages": [{ "role": "user", "content": "Hi" }]
-    });
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).expect("serialize")))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    assert_eq!(response.status().as_u16(), 200);
-    assert!(
-        gateway.flow_store().list().is_empty(),
-        "disabled FlowStore opens nothing"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// D3 — TelemetryGuard (L0/L1 CAS) + cumulative-aware usage.
-// ---------------------------------------------------------------------------
-
-/// Open a flow record directly in the ENABLED store (mirrors what the middleware's
-/// `log_api_call` does) so a direct `stream_responses_with_api_call_id` call drives
-/// the L1 engine guard against a live record. Returns the minted `api_call_id`.
-fn d3_open_flow(gateway: &Gateway) -> String {
-    let api_call_id = format!("api_{}", uuid::Uuid::new_v4().simple());
-    gateway.flow_store().open(
-        api_call_id.clone(),
-        "POST".to_string(),
-        "/v1/responses".to_string(),
-        llmconduit::dashboard_flow::redact_headers(&axum::http::HeaderMap::new()),
-        None,
-        llmconduit::dashboard_flow::ClientAttribution::none(),
-    );
-    api_call_id
-}
-
-/// Poll the record's status until it is no longer `Open` (the spawned `run_turn`
-/// finalizes in a separate task AFTER the stream drains), or panic on timeout.
-async fn d3_await_terminal(
+/// Poll the debug hub until its request leaves `Running` (the spawned `run_turn`
+/// reports its terminal in a separate task), returning the terminal status and
+/// error, or panic on timeout.
+async fn debug_terminal(
     gateway: &Gateway,
-    api_call_id: &str,
-) -> std::sync::Arc<llmconduit::dashboard_flow::FlowRecord> {
+) -> (llmconduit::monitor::DebugRequestStatus, Option<String>) {
     for _ in 0..1000 {
-        if let Some(record) = gateway.flow_store().detail(api_call_id)
-            && record.status != llmconduit::dashboard_flow::FlowStatus::Open
-        {
-            return record;
+        let terminal = gateway
+            .debug_snapshot()
+            .messages
+            .into_iter()
+            .find_map(|message| match message {
+                llmconduit::monitor::DebugWsMessage::RequestStatus { status, error, .. }
+                    if status != llmconduit::monitor::DebugRequestStatus::Running =>
+                {
+                    Some((status, error))
+                }
+                _ => None,
+            });
+        if let Some(terminal) = terminal {
+            return terminal;
         }
         tokio::task::yield_now().await;
     }
-    panic!("flow record never reached a terminal status");
+    panic!("the debug hub never recorded a terminal status");
 }
 
 #[tokio::test]
-async fn d3_completed_flow_finalizes_with_cumulative_usage() {
-    // A clean stream with a single cumulative usage chunk: the record finalizes
-    // Completed and its usage equals the chunk total.
+async fn debug_usage_reports_chunk_totals() {
+    // A clean stream with a single cumulative usage chunk: the usage reported to
+    // the debug hub equals the chunk total.
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![
@@ -4434,368 +4000,24 @@ async fn d3_completed_flow_finalizes_with_cumulative_usage() {
             Ok(usage_chunk("chat-1", 100, 40, 140, Some(10), Some(7))),
         ])
         .await;
-    let gateway = test_gateway_with_flow_store(upstream, MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
+    let gateway = test_gateway(upstream, MockSearch::default());
 
     let request = base_request(vec![user_message("hi")]);
     let stream = gateway
         .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
+        .stream_responses(request)
         .await
         .expect("stream");
     let _events = collect_stream(stream).await; // drain to completion
 
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Completed
-    );
-    let usage = record.usage.expect("usage upserted");
-    assert_eq!(usage.total, 140);
-    assert_eq!(usage.prompt, 100);
-    assert_eq!(usage.completion, 40);
-    // Gap 07: the upstream REPORTED cached/reasoning details, so they are `Some`
-    // (measured), not `None` (unavailable) and not a bare `i64`.
-    assert_eq!(usage.cached, Some(10));
-    assert_eq!(usage.reasoning, Some(7));
-    // Monotonic latency stamped (Instant-based), terminal reason set.
-    assert!(record.elapsed_ms.is_some());
-    assert!(record.finished_ms.is_some());
-    assert_eq!(
-        record.terminal_reason.as_deref(),
-        Some("response.completed")
-    );
-    // The claim CAS reached Finalized (exactly-once).
-    assert_eq!(
-        record.claim.load(std::sync::atomic::Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
+    assert_eq!(debug_usage(&gateway), Some((100, 40, 140, 10, 7)));
 }
 
 #[tokio::test]
-async fn gap02_phases_populate_on_real_streamed_turn() {
-    // Gap 02 acceptance: a real streamed turn populates ALL six per-phase timestamps
-    // on the FlowRecord (and the body-free SnapshotFlowSummary projection), and they
-    // are monotonic: ingress ≤ normalization ≤ routing ≤ first_content_delta ≤
-    // stream_end ≤ finalize.
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk("chat-1", 100, 40, 140, Some(10), Some(7))),
-        ])
-        .await;
-    let gateway = test_gateway_with_flow_store(upstream, MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("hi")]);
-    let stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-    let _events = collect_stream(stream).await; // drain to completion
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    let p = record.phases;
-    assert!(p.ingress_ms.is_some(), "ingress stamped");
-    assert!(p.normalization_done_ms.is_some(), "normalization stamped");
-    assert!(
-        p.routing_decision_ms.is_some(),
-        "routing stamped (on the wire)"
-    );
-    assert!(
-        p.first_content_delta_ms.is_some(),
-        "first_content_delta stamped (a content delta was streamed)"
-    );
-    assert!(
-        p.stream_end_ms.is_some(),
-        "stream_end stamped (clean completion)"
-    );
-    assert!(p.finalize_ms.is_some(), "finalize stamped (terminal)");
-
-    // Monotonic across all measured phases.
-    let order = [
-        ("ingress", p.ingress_ms.unwrap()),
-        ("normalization", p.normalization_done_ms.unwrap()),
-        ("routing", p.routing_decision_ms.unwrap()),
-        ("first_content_delta", p.first_content_delta_ms.unwrap()),
-        ("stream_end", p.stream_end_ms.unwrap()),
-        ("finalize", p.finalize_ms.unwrap()),
-    ];
-    for win in order.windows(2) {
-        assert!(
-            win[0].1 <= win[1].1,
-            "phase order violated: {}={} > {}={}",
-            win[0].0,
-            win[0].1,
-            win[1].0,
-            win[1].1
-        );
-    }
-
-    // The body-free summary projection carries the SAME phases (the WS/snapshot wire),
-    // and serializes them as numeric siblings — never the zero sentinel.
-    let summary = gateway
-        .flow_store()
-        .snapshot_summaries()
-        .into_iter()
-        .find(|s| s.api_call_id == api_call_id)
-        .expect("summary for the flow");
-    assert_eq!(summary.phases, p, "summary mirrors the record's phases");
-    let json = serde_json::to_string(&summary).expect("serialize summary");
-    assert!(json.contains("\"first_content_delta_ms\":"));
-    // Don't-lie-with-zeros at the wire: every MEASURED phase is a real epoch-ms value
-    // (> 0), never the `0` sentinel that would be indistinguishable from "didn't
-    // happen". (Assert on the structured values, not a substring — `elapsed_ms` is a
-    // legitimately-0 monotonic delta on a sub-ms mock turn and must not trip this.)
-    for (name, value) in [
-        ("ingress", p.ingress_ms),
-        ("normalization", p.normalization_done_ms),
-        ("routing", p.routing_decision_ms),
-        ("first_content_delta", p.first_content_delta_ms),
-        ("stream_end", p.stream_end_ms),
-        ("finalize", p.finalize_ms),
-    ] {
-        assert!(
-            value.unwrap() > 0,
-            "measured phase `{name}` must be a real epoch ms, never the 0 sentinel"
-        );
-    }
-}
-
-#[tokio::test]
-async fn gap02_reasoning_deltas_do_not_stamp_ttft_content_does() {
-    // Gap 02 acceptance (the load-bearing TTFT semantics): `first_content_delta_ms`
-    // stamps on the FIRST CONTENT delta only. Prove BOTH directions on real streamed
-    // turns:
-    //   (a) a stream that emits ONLY reasoning deltas (no content) finishes with
-    //       first_content_delta_ms == None — reasoning deltas DO NOT stamp it; and
-    //   (b) a stream that emits reasoning deltas THEN a content delta stamps it (so it
-    //       was the content delta, not the earlier reasoning, that set TTFT).
-
-    // (a) reasoning-only stream → no content delta ever ⇒ TTFT None.
-    let reasoning_only = MockUpstream::default();
-    reasoning_only
-        .push_response(vec![
-            Ok(reasoning_chunk("chat-r", "thinking hard")),
-            Ok(reasoning_chunk("chat-r", " still thinking")),
-            Ok(usage_chunk("chat-r", 10, 0, 10, None, Some(8))),
-        ])
-        .await;
-    let gw_a = test_gateway_with_flow_store(reasoning_only, MockSearch::default());
-    let api_a = d3_open_flow(&gw_a);
-    let stream_a = gw_a
-        .clone()
-        .stream_responses_with_api_call_id(
-            base_request(vec![user_message("hi")]),
-            Some(api_a.clone()),
-        )
-        .await
-        .expect("stream");
-    let _ = collect_stream(stream_a).await;
-    let rec_a = d3_await_terminal(&gw_a, &api_a).await;
-    assert_eq!(
-        rec_a.status,
-        llmconduit::dashboard_flow::FlowStatus::Completed,
-        "reasoning-only turn still completes"
-    );
-    assert!(
-        rec_a.phases.first_content_delta_ms.is_none(),
-        "reasoning deltas (no content) must NOT stamp TTFT — got {:?}",
-        rec_a.phases.first_content_delta_ms
-    );
-    // It DID stream (reasoning) and DID complete, so stream_end is stamped — only TTFT
-    // is absent, proving the gate is content-specific, not a missing-seam artifact.
-    assert!(
-        rec_a.phases.stream_end_ms.is_some(),
-        "the reasoning-only turn still reached a clean stream end"
-    );
-
-    // (b) reasoning THEN content → TTFT stamped, and ordered AFTER normalization/routing.
-    let reasoning_then_content = MockUpstream::default();
-    reasoning_then_content
-        .push_response(vec![
-            Ok(reasoning_chunk("chat-rc", "let me think")),
-            Ok(content_chunk("chat-rc", "Answer")),
-            Ok(usage_chunk("chat-rc", 10, 5, 15, None, Some(4))),
-        ])
-        .await;
-    let gw_b = test_gateway_with_flow_store(reasoning_then_content, MockSearch::default());
-    let api_b = d3_open_flow(&gw_b);
-    let stream_b = gw_b
-        .clone()
-        .stream_responses_with_api_call_id(
-            base_request(vec![user_message("hi")]),
-            Some(api_b.clone()),
-        )
-        .await
-        .expect("stream");
-    let _ = collect_stream(stream_b).await;
-    let rec_b = d3_await_terminal(&gw_b, &api_b).await;
-    let p = rec_b.phases;
-    assert!(
-        p.first_content_delta_ms.is_some(),
-        "a content delta after reasoning DOES stamp TTFT"
-    );
-    assert!(
-        p.routing_decision_ms.unwrap() <= p.first_content_delta_ms.unwrap(),
-        "TTFT is at/after the routing decision (the content arrived after dispatch)"
-    );
-    assert!(
-        p.first_content_delta_ms.unwrap() <= p.stream_end_ms.unwrap(),
-        "TTFT precedes stream end"
-    );
-}
-
-#[tokio::test]
-async fn gap02_error_before_content_leaves_ttft_and_stream_end_none() {
-    // Gap 02 acceptance: a flow that errors BEFORE any content delta has
-    // first_content_delta_ms == None (don't-lie-with-zeros — absent, never 0), and no
-    // clean stream_end either; but finalize still stamps (every terminal does).
-    let upstream = MockUpstream::default();
-    // The upstream stream yields an error as its first item — no content is ever
-    // emitted to the client.
-    upstream
-        .push_response(vec![Err(llmconduit::error::AppError::upstream(
-            "upstream exploded before first token",
-        ))])
-        .await;
-    let gateway = test_gateway_with_flow_store(upstream, MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("hi")]);
-    let stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-    let _events = collect_stream(stream).await; // drains the failed stream
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Failed,
-        "an upstream error before content finalizes Failed"
-    );
-    let p = record.phases;
-    assert!(
-        p.first_content_delta_ms.is_none(),
-        "no content delta was emitted ⇒ TTFT is None, NEVER 0 — got {:?}",
-        p.first_content_delta_ms
-    );
-    assert!(
-        p.stream_end_ms.is_none(),
-        "the turn never reached a clean stream end ⇒ stream_end None"
-    );
-    // Finalize still fired for the failed terminal (right edge always present).
-    assert!(
-        p.finalize_ms.is_some(),
-        "every terminal stamps finalize, even Failed"
-    );
-    // And the absent phases serialize as ABSENT on the body-free summary (not 0/null).
-    let summary = gateway
-        .flow_store()
-        .snapshot_summaries()
-        .into_iter()
-        .find(|s| s.api_call_id == api_call_id)
-        .expect("summary");
-    let json = serde_json::to_string(&summary).expect("serialize");
-    assert!(
-        !json.contains("first_content_delta_ms"),
-        "an unmeasured TTFT must be ABSENT from the wire, not 0/null: {json}"
-    );
-    assert!(!json.contains("stream_end_ms"), "stream_end absent: {json}");
-}
-
-#[tokio::test]
-async fn gap02_cancel_before_first_content_delta_leaves_ttft_none() {
-    // Gap 02 (review round 1, HIGH): TTFT is stamped ONLY AFTER the first content
-    // delta's `send_event` is delivered to the client. If the client hangs up BEFORE
-    // any content delta is delivered, `first_content_delta_ms` stays None — a closed /
-    // cancelled stream must NOT record a TTFT for a token the client never saw.
-    //
-    // The upstream parks (never yields a content chunk) so the engine is suspended in
-    // `next_upstream_chunk`'s `tx.closed()` select when the client drops the receiver:
-    // the content arm is never reached, and the flow finalizes Cancelled with TTFT None.
-    // (The DELIVERED-then-cancelled direction — TTFT IS kept — is asserted by
-    // `d3_midstream_cancel_finalizes_cancelled_with_last_usage`, which drains a content
-    // delta before hanging up.)
-    let upstream = PendingChunkUpstream::new();
-    let stream_polled = upstream.stream_polled.notified();
-    let stream_dropped = upstream.stream_dropped.notified();
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("count")]);
-    let mut stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-
-    // Drain the preamble (`response.created`, `response.in_progress`) — these are NOT
-    // content deltas, so they must not stamp TTFT. The upstream then parks waiting for a
-    // chunk that never comes, so no `output_text.delta` is ever produced or delivered.
-    let _created = stream.next().await;
-    let _in_progress = stream.next().await;
-    tokio::time::timeout(std::time::Duration::from_secs(2), stream_polled)
-        .await
-        .expect("upstream parked before yielding any content chunk");
-
-    // Client hangs up BEFORE the first content delta is delivered.
-    drop(stream);
-    tokio::time::timeout(std::time::Duration::from_secs(2), stream_dropped)
-        .await
-        .expect("upstream stream dropped after the client hung up pre-content");
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Cancelled,
-        "a pre-content hang-up finalizes Cancelled"
-    );
-    let p = record.phases;
-    assert!(
-        p.first_content_delta_ms.is_none(),
-        "no content delta was delivered to the client ⇒ TTFT is None, NEVER stamped for \
-         an undelivered token — got {:?}",
-        p.first_content_delta_ms
-    );
-    // Routing was decided (the request reached the wire) and finalize always stamps —
-    // so the absent TTFT is the content-specific gate firing, not a missing-seam
-    // artifact. There was no clean stream end either (the client hung up mid-stream).
-    assert!(
-        p.routing_decision_ms.is_some(),
-        "the request was dispatched to the upstream (routing stamped)"
-    );
-    assert!(
-        p.stream_end_ms.is_none(),
-        "a cancelled stream never reached a clean stream end ⇒ stream_end None"
-    );
-    assert!(
-        p.finalize_ms.is_some(),
-        "every terminal stamps finalize, even Cancelled"
-    );
-    // And the absent TTFT serializes as ABSENT on the body-free summary (not 0/null).
-    let summary = gateway
-        .flow_store()
-        .snapshot_summaries()
-        .into_iter()
-        .find(|s| s.api_call_id == api_call_id)
-        .expect("summary for the cancelled flow");
-    let json = serde_json::to_string(&summary).expect("serialize summary");
-    assert!(
-        !json.contains("first_content_delta_ms"),
-        "an undelivered TTFT must be ABSENT from the wire, not 0/null: {json}"
-    );
-}
-
-#[tokio::test]
-async fn d3_multi_chunk_usage_does_not_double_count() {
+async fn debug_usage_does_not_double_count_cumulative_chunks() {
     // THE no-double-count test: a single turn emits MULTIPLE cumulative usage
-    // chunks. The record's usage must equal the FINAL chunk total, not the sum of
-    // the chunk totals.
+    // chunks. The usage reported to the debug hub must equal the FINAL chunk
+    // total, not the sum of the chunk totals.
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![
@@ -4807,105 +4029,59 @@ async fn d3_multi_chunk_usage_does_not_double_count() {
             Ok(usage_chunk("chat-1", 100, 40, 140, None, None)),
         ])
         .await;
-    let gateway = test_gateway_with_flow_store(upstream, MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
+    let gateway = test_gateway(upstream, MockSearch::default());
 
     let request = base_request(vec![user_message("hi")]);
     let stream = gateway
         .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
+        .stream_responses(request)
         .await
         .expect("stream");
     let _events = collect_stream(stream).await;
 
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    let usage = record.usage.expect("usage upserted");
     assert_eq!(
-        usage.total, 140,
-        "record holds the LAST cumulative total (140), not the sum 110+125+140"
+        debug_usage(&gateway),
+        Some((100, 40, 140, 0, 0)),
+        "the hub holds the LAST cumulative total (140), not the sum 110+125+140"
     );
-    assert_eq!(usage.completion, 40);
 }
 
 #[tokio::test]
-async fn d3_no_usage_chunk_leaves_usage_none() {
-    // A turn with no usage chunk contributes no usage; the record finalizes
-    // Completed with `usage = None`.
+async fn debug_usage_absent_without_a_usage_chunk() {
+    // A turn with no usage chunk reports no usage to the debug hub.
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
         .await;
-    let gateway = test_gateway_with_flow_store(upstream, MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
+    let gateway = test_gateway(upstream, MockSearch::default());
 
     let request = base_request(vec![user_message("hi")]);
     let stream = gateway
         .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
+        .stream_responses(request)
         .await
         .expect("stream");
     let _events = collect_stream(stream).await;
 
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Completed
-    );
-    assert!(record.usage.is_none(), "no usage chunk → usage None");
+    assert_eq!(debug_usage(&gateway), None, "no usage chunk → no usage");
 }
 
 #[tokio::test]
-async fn d3_pre_spawn_error_finalizes_failed_not_cancelled() {
-    // A PRE-SPAWN early return (here an unsupported `previous_response_id`, which
-    // fails canonical lowering BEFORE the tokio::spawn) must finalize the record
-    // Failed — NOT leave it Open and NOT fall through to the Drop fallback's
-    // Cancelled — with no usage (none was upserted before the spawn). This is the
-    // engine.rs lowering/budget pre-spawn seam.
-    let gateway = test_gateway_with_flow_store(MockUpstream::default(), MockSearch::default());
-    let api_call_id = d3_open_flow(&gateway);
-
-    let mut request = base_request(vec![user_message("hi")]);
-    request.previous_response_id = Some("resp_does_not_exist".to_string());
-    let result = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await;
-    assert!(
-        result.is_err(),
-        "pre-spawn lowering error surfaces to the caller"
-    );
-
-    let record = gateway.flow_store().detail(&api_call_id).expect("record");
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Failed,
-        "pre-spawn error finalized Failed (not Open, not Cancelled)"
-    );
-    assert!(record.usage.is_none(), "no usage upserted pre-spawn");
-    assert!(record.elapsed_ms.is_some(), "monotonic latency stamped");
-    assert_eq!(
-        record.claim.load(std::sync::atomic::Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
-}
-
-#[tokio::test]
-async fn d3_midstream_cancel_finalizes_cancelled_with_last_usage() {
-    // A midstream cancel AFTER a usage chunk: the record finalizes Cancelled and
-    // RETAINS the last upserted cumulative usage (NOT zero). This also exercises the
-    // L1 guard crossing the tokio::spawn (it compiles + runs).
+async fn midstream_client_hangup_drops_upstream_and_keeps_last_usage() {
+    // A client hang-up AFTER a usage chunk, while the engine is parked waiting
+    // for the next upstream chunk: the upstream stream is dropped, and the debug
+    // hub records the disconnect and RETAINS the last reported cumulative usage.
     let upstream = ChunkThenPendingUpstream::new(vec![
         content_chunk("chat-1", "Hel"),
         usage_chunk("chat-1", 100, 20, 120, Some(5), None),
     ]);
     let stream_polled = upstream.stream_polled.notified();
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
-    let api_call_id = d3_open_flow(&gateway);
+    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
 
     let request = base_request(vec![user_message("count")]);
     let mut stream = gateway
         .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
+        .stream_responses(request)
         .await
         .expect("stream");
 
@@ -4923,211 +4099,46 @@ async fn d3_midstream_cancel_finalizes_cancelled_with_last_usage() {
         .expect("upstream parked after its canned chunks");
 
     // Client hangs up mid-stream.
-    drop(stream);
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Cancelled,
-        "midstream cancel finalized Cancelled"
-    );
-    let usage = record.usage.expect("last usage retained, not zero");
-    assert_eq!(
-        usage.total, 120,
-        "cancel keeps the LAST upserted cumulative total"
-    );
-    assert_eq!(usage.cached, Some(5));
-    // Gap 02 (review round 1): the content delta "Hel" WAS delivered (the test drained
-    // it off the SSE stream) BEFORE the hang-up, so TTFT is stamped — a cancel AFTER the
-    // first content delta reaches the client keeps the true TTFT. (The None direction —
-    // a hang-up BEFORE any content delta is delivered — is the dedicated test
-    // `gap02_cancel_before_first_content_delta_leaves_ttft_none`.)
-    assert!(
-        record.phases.first_content_delta_ms.is_some(),
-        "the first content delta was delivered before the cancel ⇒ TTFT stamped — got {:?}",
-        record.phases.first_content_delta_ms
-    );
-    assert_eq!(
-        record.claim.load(std::sync::atomic::Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
-}
-
-#[tokio::test]
-async fn d6_kill_midchunk_terminates_stream_cancelled_no_leak() {
-    // D6 CORE: a server-side kill (NOT a client hang-up) of a live, parked stream
-    // cancels it cleanly — the record finalizes Cancelled, the upstream stream is torn
-    // down (no orphan/dup), the client stream ends with a terminal `response.failed`
-    // (not a half-open hang), and the AbortHub leaks no entry. `abort()` while the
-    // CLIENT is still connected (tx NOT closed) proves the kill composes with — does
-    // not depend on — the `tx.closed()` hang-up path.
-    let upstream = ChunkThenPendingUpstream::new(vec![
-        content_chunk("chat-1", "Hel"),
-        usage_chunk("chat-1", 100, 20, 120, Some(5), None),
-    ]);
-    let stream_polled = upstream.stream_polled.notified();
     let stream_dropped = upstream.stream_dropped.notified();
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("count")]);
-    let mut stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-
-    // Drain the early SSE events until the upstream is parked waiting for more.
-    let mut early = Vec::new();
-    while early.len() < 2 {
-        match stream.next().await {
-            Some(event) => early.push(event),
-            None => break,
-        }
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(2), stream_polled)
-        .await
-        .expect("upstream parked after its canned chunks");
-
-    // The token is registered while the flow is live.
-    assert_eq!(
-        gateway.abort_hub().live_len(),
-        1,
-        "live flow registered exactly one kill token"
-    );
-
-    // SERVER-SIDE kill (client still connected — we still hold `stream`).
-    assert!(
-        gateway.abort(&api_call_id),
-        "abort found the live token → true"
-    );
-
-    // The stream terminates cleanly: it yields a terminal `response.failed` (the engine
-    // surfaced cancelled() and emitted the terminal event) and then ENDS — collecting
-    // the remainder must not hang.
-    let mut saw_failed = false;
-    let drain = async {
-        while let Some(event) = stream.next().await {
-            if event.event == "response.failed" {
-                saw_failed = true;
-            }
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), drain)
-        .await
-        .expect("killed stream terminated (did not hang)");
-    assert!(
-        saw_failed,
-        "killed stream ended with a terminal response.failed, not a half-open hang"
-    );
-
-    // The upstream stream was actually dropped — the engine tore down upstream work on
-    // cancel (no orphan task, no duplicated/replayed tokens).
+    drop(stream);
     tokio::time::timeout(std::time::Duration::from_secs(2), stream_dropped)
         .await
-        .expect("upstream stream dropped on kill (engine cancelled upstream work)");
+        .expect("upstream stream dropped after the client hung up");
 
-    // The record finalized Cancelled (the kill is a cancel, not a failure), keeping the
-    // last upserted usage, and the AbortHub leaked no entry.
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
     assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Cancelled,
-        "server-side kill finalized Cancelled"
+        debug_terminal(&gateway).await,
+        (
+            llmconduit::monitor::DebugRequestStatus::Failed,
+            Some("client disconnected".to_string())
+        )
     );
     assert_eq!(
-        record.usage.expect("last usage retained").total,
-        120,
-        "kill keeps the LAST upserted cumulative total"
-    );
-    assert_eq!(
-        record.claim.load(std::sync::atomic::Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
-    assert_eq!(
-        gateway.abort_hub().live_len(),
-        0,
-        "no AbortHub entry leaks after the killed flow finalized"
+        debug_usage(&gateway),
+        Some((100, 20, 120, 5, 0)),
+        "the hang-up keeps the LAST reported cumulative total"
     );
 }
 
 #[tokio::test]
-async fn d6_completed_flow_leaves_no_abort_hub_entry() {
-    // No-leak invariant on the HAPPY path: a cleanly Completed flow removes its kill
-    // token (the guard removes on the explicit Completed finalize too, not just Drop),
-    // so the map is bounded by in-flight streams, never the 512-record history.
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk("chat-1", 100, 40, 140, None, None)),
-        ])
-        .await;
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream));
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("hi")]);
-    let stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-    let _events = collect_stream(stream).await; // drain to completion
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Completed
-    );
-    assert_eq!(
-        gateway.abort_hub().live_len(),
-        0,
-        "Completed flow removed its kill token (no leak)"
-    );
-    // A kill of the now-finished flow is a 404-class miss (the entry is gone).
-    assert!(
-        !gateway.abort(&api_call_id),
-        "abort of a finished flow returns false (→ 404)"
-    );
-}
-
-#[tokio::test]
-async fn d6_abort_unknown_flow_returns_false() {
-    // 404-class: aborting an id that was never registered returns false. (The kill
-    // handler maps this to 404; here we assert the Gateway primitive directly.)
-    let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hi"))])
-        .await;
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream));
-    assert!(
-        !gateway.abort("api_does_not_exist"),
-        "unknown api_call_id → false (→ 404)"
-    );
-}
-
-#[tokio::test]
-async fn d3_cancel_during_send_finalizes_cancelled_not_failed() {
-    // D3 R1 #1: a client that drops the SSE receiver while the engine is BLOCKED
-    // inside `send_event`'s `tx.send().await` (the channel is full because the
-    // client never drained it) must finalize the flow Cancelled — NOT Failed.
-    // Before the fix `send_event` mapped a closed receiver to `AppError::internal`,
-    // which the spawned choke (is_cancelled() == false) classified Failed. This is
-    // the MID-SEND cancel path, distinct from `d3_midstream_cancel_*` whose cancel
-    // lands while parked in `next_upstream_chunk`.
+async fn client_hangup_during_blocked_send_drops_upstream() {
+    // A client that drops the SSE receiver while the engine is BLOCKED inside
+    // `send_event`'s `tx.send().await` (the channel is full because the client
+    // never drained it) cancels the turn: the upstream stream is dropped. This
+    // is the MID-SEND cancel path, distinct from
+    // `midstream_client_hangup_drops_upstream_and_keeps_last_usage`, whose
+    // cancel lands while parked in `next_upstream_chunk`.
     use std::sync::atomic::Ordering;
 
     let flood = 300; // » the 128-slot channel, so the engine blocks on send.
     let upstream = FloodThenParkUpstream::new(flood);
     let yielded = Arc::clone(&upstream.yielded);
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
-    let api_call_id = d3_open_flow(&gateway);
+    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
 
     let request = base_request(vec![user_message("flood")]);
     // Hold the stream but NEVER poll it, so nothing drains the channel.
     let stream = gateway
         .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
+        .stream_responses(request)
         .await
         .expect("stream");
 
@@ -5166,185 +4177,12 @@ async fn d3_cancel_during_send_finalizes_cancelled_not_failed() {
         .await
         .expect("upstream stream dropped after the client hung up mid-send");
 
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
     assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Cancelled,
-        "client disconnect DURING a tx.send finalizes Cancelled, not Failed"
-    );
-    assert_eq!(
-        record.terminal_reason.as_deref(),
-        Some("client_disconnected"),
-        "carries the cancellation terminal reason, not an internal-error string"
-    );
-    assert_eq!(
-        record.claim.load(Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
-}
-
-#[tokio::test]
-async fn d6_kill_during_full_channel_send_unblocks_and_tears_down() {
-    // D6 R1: a dashboard KILL while the engine is BLOCKED inside `send_event`'s
-    // `tx.send().await` — the client is CONNECTED but NOT draining, so the 128-slot
-    // SSE channel is FULL — must unblock the send via the abort token, finalize the
-    // flow Cancelled, tear the upstream stream down, and leak no AbortHub entry.
-    // Before composing the token into `send_event`, the send only resolved on
-    // capacity OR a fully-closed receiver, so this kill was MISSED: the task parked
-    // here forever and the AbortHub entry stayed live until the client drained.
-    // This is the SEND counterpart to `d3_cancel_during_send_*` (which hangs up) and
-    // to `d6_kill_midchunk_*` (whose kill lands while parked in `next_upstream_chunk`,
-    // NOT mid-send).
-    use std::sync::atomic::Ordering;
-
-    let flood = 300; // » the 128-slot channel, so the engine blocks on send.
-    let upstream = FloodThenParkUpstream::new(flood);
-    let yielded = Arc::clone(&upstream.yielded);
-    let stream_dropped = upstream.stream_dropped.notified();
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
-    let api_call_id = d3_open_flow(&gateway);
-
-    let request = base_request(vec![user_message("flood")]);
-    // Hold the stream but NEVER poll it before the kill, so nothing drains the channel
-    // and the engine is forced to block INSIDE `tx.send().await`.
-    let mut stream = gateway
-        .clone()
-        .stream_responses_with_api_call_id(request, Some(api_call_id.clone()))
-        .await
-        .expect("stream");
-
-    // On the current-thread test runtime the spawned `run_turn` only runs while we
-    // await. Yield until the upstream's yield-count goes quiescent: that is EXACTLY
-    // when the engine is blocked on a full channel (it cannot pull the next chunk
-    // until a send completes, and no send can complete while we never drain).
-    let mut last = usize::MAX;
-    let mut stable = 0;
-    let mut guard = 0;
-    while stable < 200 {
-        tokio::task::yield_now().await;
-        let now = yielded.load(Ordering::SeqCst);
-        if now == last {
-            stable += 1;
-        } else {
-            stable = 0;
-            last = now;
-        }
-        guard += 1;
-        assert!(guard < 1_000_000, "engine never went quiescent (mid-send)");
-    }
-    assert!(
-        last > 0 && last < flood,
-        "engine blocked on a full channel mid-flood (yielded {last} of {flood}), \
-         i.e. parked inside tx.send — not drained, not still at 0"
-    );
-
-    // The kill token is registered while the flow is live, and the CLIENT is still
-    // connected (we still hold `stream`, never dropped it) — so this proves the kill
-    // composes with, and does NOT depend on, the `tx.closed()` hang-up path.
-    assert_eq!(
-        gateway.abort_hub().live_len(),
-        1,
-        "live flow registered exactly one kill token"
-    );
-
-    // SERVER-SIDE kill while the engine is parked inside `tx.send().await`.
-    assert!(
-        gateway.abort(&api_call_id),
-        "abort found the live token → true"
-    );
-
-    // Draining now lets the queued events flush; the engine's blocked send unblocked
-    // via the token (→ cancelled()), `run_turn` returned, and the stream ENDS with a
-    // terminal `response.failed` — collecting the remainder must not hang. (Without the
-    // fix the send would still be parked here and this drain would time out.)
-    let mut saw_failed = false;
-    let drain = async {
-        while let Some(event) = stream.next().await {
-            if event.event == "response.failed" {
-                saw_failed = true;
-            }
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), drain)
-        .await
-        .expect("killed mid-send stream unblocked + terminated (did not hang)");
-    assert!(
-        saw_failed,
-        "killed stream ended with a terminal response.failed, not a half-open hang"
-    );
-
-    // The upstream stream was actually dropped — the engine tore down upstream work on
-    // the kill (no orphan task), proving the blocked send did not strand upstream.
-    tokio::time::timeout(std::time::Duration::from_secs(5), stream_dropped)
-        .await
-        .expect("upstream stream dropped on mid-send kill (upstream work torn down)");
-
-    let record = d3_await_terminal(&gateway, &api_call_id).await;
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Cancelled,
-        "a kill DURING a full-channel tx.send finalizes Cancelled, not Failed"
-    );
-    assert_eq!(
-        record.terminal_reason.as_deref(),
-        Some("client_disconnected"),
-        "carries the cancellation terminal reason, not an internal-error string"
-    );
-    assert_eq!(
-        record.claim.load(Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
-    );
-    assert_eq!(
-        gateway.abort_hub().live_len(),
-        0,
-        "no AbortHub entry leaks after the killed-mid-send flow finalized"
-    );
-}
-
-#[tokio::test]
-async fn d3_extractor_failure_l0_guard_finalizes_no_orphan() {
-    // A malformed JSON body is rejected by the axum `Json` extractor BEFORE the
-    // request reaches the engine, so the record is never ClaimedL1. The L0
-    // middleware guard's Drop finalizes it Failed("unhandled") — no orphan Open.
-    let gateway = test_gateway_with_flow_store(MockUpstream::default(), MockSearch::default());
-    let app = llmconduit::build_app_from_gateway(Arc::clone(&gateway));
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(Body::from("{ this is not valid json"))
-                .expect("request"),
+        debug_terminal(&gateway).await,
+        (
+            llmconduit::monitor::DebugRequestStatus::Failed,
+            Some("client disconnected".to_string())
         )
-        .await
-        .expect("response");
-    // axum rejects the body (4xx) before the handler runs.
-    assert!(
-        response.status().is_client_error(),
-        "extractor rejected the malformed body: {}",
-        response.status()
-    );
-
-    // The record was opened by the middleware, then finalized by the L0 Drop.
-    let records = gateway.flow_store().list();
-    assert_eq!(records.len(), 1, "one record opened by middleware");
-    let record = &records[0];
-    assert_eq!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Failed,
-        "L0 guard finalized the orphan Failed (no record stuck Open)"
-    );
-    assert_eq!(record.terminal_reason.as_deref(), Some("unhandled"));
-    assert_ne!(
-        record.status,
-        llmconduit::dashboard_flow::FlowStatus::Open,
-        "no orphan left Open"
-    );
-    assert_eq!(
-        record.claim.load(std::sync::atomic::Ordering::SeqCst),
-        llmconduit::dashboard_flow::CLAIM_FINALIZED,
     );
 }
 
@@ -5397,7 +4235,6 @@ fn test_gateway_with_config_and_raw_output(
         image_cache,
         MonitorHub::new(128),
         raw_output,
-        llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
     ))
 }
 
@@ -8639,7 +7476,6 @@ async fn cancels_mid_stream_when_client_disconnects() {
         image_cache,
         MonitorHub::new(128),
         None,
-        llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
     ));
 
     let request = base_request(vec![user_message("count")]);
@@ -8668,8 +7504,7 @@ async fn cancels_mid_stream_when_client_disconnects() {
 // barrier + assembly. AC-7 (pre-spawn failure), AC-8 (completed streaming),
 // AC-9 (mid-stream disconnect). All go through the REAL HTTP router so the
 // middleware gate, served-body tee, and engine terminal seam are exercised end
-// to end. `turn_capture_dir` is set so `TurnCapture::enabled` arms capture
-// independent of the (disabled) dashboard flow store.
+// to end. `turn_capture_dir` is set so `TurnCapture::enabled` arms capture.
 // ---------------------------------------------------------------------------
 
 /// A fresh, process-unique capture dir under the system temp dir (no `tempfile`
@@ -8711,7 +7546,6 @@ fn gateway_with_capture_dir(upstream: Arc<dyn UpstreamClient>, config: Config) -
             image_cache,
             MonitorHub::new(128),
             None,
-            llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
         )
         .with_turn_capture(capture),
     )
@@ -10764,7 +9598,7 @@ async fn e1_repair_round_is_cancellable_on_client_hangup() {
     // Clone the signal handles BEFORE moving the upstream into the gateway.
     let repair_polled = Arc::clone(&upstream.repair_polled);
     let repair_dropped = Arc::clone(&upstream.repair_dropped);
-    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream));
+    let gateway = test_gateway_with_upstream_client(Arc::new(upstream));
 
     let mut stream = gateway
         .stream_responses(base_request(vec![user_message("go")]))
@@ -10855,8 +9689,8 @@ async fn build_app_with_gateway_wires_disabled_turn_capture_by_default() {
 // ---------------------------------------------------------------------------
 
 /// A gateway with a `MockUpstream` and an ENABLED `TurnCapture` writing under
-/// `dir`, but the dashboard FlowStore DISABLED — i.e. `--with-debug-ui` OFF. Proves
-/// turn capture's own gate fires independent of the debug UI (spec Design #1).
+/// `dir`. Served through `build_app_from_gateway` it runs with `--with-debug-ui`
+/// OFF, proving turn capture's own gate fires independent of the debug UI.
 fn test_gateway_with_turn_capture(upstream: MockUpstream, dir: std::path::PathBuf) -> Arc<Gateway> {
     let config = test_config();
     upstream.set_finalization_policies(
@@ -10876,8 +9710,6 @@ fn test_gateway_with_turn_capture(upstream: MockUpstream, dir: std::path::PathBu
             image_cache,
             MonitorHub::new(128),
             None,
-            // Dashboard OFF: turn capture must still fire off its own gate.
-            llmconduit::dashboard_flow::DashboardFlowStore::disabled(),
         )
         .with_turn_capture(llmconduit::turn_capture::TurnCapture::enabled(dir)),
     )
@@ -10898,13 +9730,13 @@ fn turn_capture_temp_dir() -> std::path::PathBuf {
 // fast the turn finalizes — and its appearance also proves finalize completed in
 // bounded time.
 
-/// AC-4 (+ AC-6a): with the dashboard OFF (FlowStore disabled) and
+/// AC-4 (+ AC-6a): with the debug UI OFF and
 /// `turn_capture_dir` set, a streaming `/v1/messages` turn still runs the
 /// turn-capture own gate — writing BOTH the `inbound_request` and `served_response`
 /// sections under `.work/<api_call_id>/`, and the served section is the EXACT
 /// streaming SSE bytes the client received.
 #[tokio::test]
-async fn f1b_turn_capture_writes_sections_with_dashboard_off() {
+async fn f1b_turn_capture_writes_sections_with_debug_ui_off() {
     let dir = turn_capture_temp_dir();
     let upstream = MockUpstream::default();
     upstream
@@ -10915,10 +9747,6 @@ async fn f1b_turn_capture_writes_sections_with_dashboard_off() {
         ])
         .await;
     let gateway = test_gateway_with_turn_capture(upstream, dir.clone());
-    assert!(
-        !gateway.flow_store().is_enabled(),
-        "dashboard FlowStore must be OFF (own-gate proof)"
-    );
     assert!(gateway.turn_capture().is_enabled());
     let app = llmconduit::build_app_from_gateway(Arc::clone(&gateway));
 

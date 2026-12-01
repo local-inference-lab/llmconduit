@@ -1,13 +1,11 @@
 pub mod adapters;
 pub mod cli;
 pub mod config;
-pub mod dashboard_flow;
 pub mod debug_ui;
 pub mod engine;
 pub mod error;
 pub mod http;
 pub mod log_rotation;
-pub mod metrics;
 pub mod models;
 pub mod monitor;
 pub(crate) mod proxy_headers;
@@ -19,8 +17,7 @@ pub mod request_log;
 pub mod search;
 pub(crate) mod sse_guard;
 /// Crate-internal, test-only peak-allocation probe (the crate's single
-/// `#[global_allocator]`), shared by the `sse_guard` reject-path and
-/// `dashboard_flow::capture_body` heap-bound tests.
+/// `#[global_allocator]`), used by the `sse_guard` reject-path heap-bound tests.
 #[cfg(test)]
 pub(crate) mod test_alloc_probe;
 pub(crate) mod tool_delta_gate;
@@ -91,17 +88,7 @@ pub fn build_app_with_gateway_and_options(
     raw_output: Option<RawOutput>,
     options: AppOptions,
 ) -> (axum::Router, Arc<Gateway>) {
-    let (app, gateway) = build_app_generation(config, raw_output, options, None);
-    if options.with_debug_ui && tokio::runtime::Handle::try_current().is_ok() {
-        gateway.spawn_provider_health_publisher();
-        crate::metrics::spawn_snapshot_task(
-            gateway.metrics().clone(),
-            gateway.flow_store().clone(),
-            gateway.provider_health_publisher(),
-            gateway.monitor_hub(),
-        );
-    }
-    (app, gateway)
+    build_app_generation(config, raw_output, options, None)
 }
 
 pub(crate) fn build_app_generation(
@@ -122,25 +109,6 @@ pub(crate) fn build_app_generation(
         MonitorHub::new(512)
     } else {
         MonitorHub::disabled()
-    };
-    // D1 dashboard FlowStore: enabled only when the debug UI is on, mirroring the
-    // monitor's zero-overhead `disabled()` split.
-    let flow_store = if let Some(previous) = previous {
-        previous.flow_store().clone()
-    } else if options.with_debug_ui {
-        crate::dashboard_flow::DashboardFlowStore::new()
-    } else {
-        crate::dashboard_flow::DashboardFlowStore::disabled()
-    };
-    // D5 MetricsLayer: enabled only when the debug UI is on (same zero-overhead
-    // `disabled()` split). The app owner starts the coordinated snapshot task
-    // under the same gate, so production runs no ring/histogram/snapshot work.
-    let metrics = if let Some(previous) = previous {
-        previous.metrics().clone()
-    } else if options.with_debug_ui {
-        crate::metrics::MetricsLayer::new()
-    } else {
-        crate::metrics::MetricsLayer::disabled()
     };
     // F1 (Topic F) durable per-turn capture: opt-in, config-only gate --
     // constructed regardless of `--with-debug-ui` (works even when the debug
@@ -179,10 +147,9 @@ pub(crate) fn build_app_generation(
                 max_sse_frame_bytes,
             )
             .with_finalization_policies(finalization_policies.clone())
-            // D2: every leaf shares the dashboard FlowStore handle (a cheap `Clone`
-            // of the inner `Arc<Mutex>`; `disabled()` no-ops when the debug UI is
-            // off) so the single point that sees the on-wire body can capture it.
-            .with_flow_store(flow_store.clone())
+            // Every leaf reports the requests it sends to the debug-UI hub, which
+            // is disabled when the debug UI is off.
+            .with_monitor(monitor.clone())
         };
     let upstream: Arc<dyn crate::upstream::UpstreamClient> = if routing_mode {
         let providers = config
@@ -258,9 +225,9 @@ pub(crate) fn build_app_generation(
             config.upstream_request_log_path.clone(),
         );
         if config.strict_routing || config.fallback_upstreams.is_empty() {
-            // D2: the BARE leaf is the engine's upstream directly — no routing/
-            // failover layer owns the `provider` serving field, so mark this leaf to
-            // synthesize `provider = "primary"`.
+            // The bare leaf is the engine's upstream directly, with no routing or
+            // failover layer to name the serving provider, so mark this leaf to
+            // record the provider label `"primary"`.
             Arc::new(primary_upstream.into_bare_primary())
         } else {
             let mut providers = vec![FailoverUpstreamProvider::new(
@@ -307,9 +274,7 @@ pub(crate) fn build_app_generation(
         image_cache,
         monitor,
         raw_output,
-        flow_store,
     )
-    .with_metrics(metrics)
     .with_turn_capture(turn_capture);
     let gateway = Arc::new(match previous {
         Some(previous) => gateway.with_runtime_state_from(previous),

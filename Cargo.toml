@@ -42,11 +42,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
-# D6 AbortHub: `CancellationToken` for server-side flow kill. Race-free `cancelled()`
-# future (no lost-wakeup, unlike a hand-rolled `Notify`) composed alongside every
-# engine `tx.closed()` client-hangup select. Already a transitive dep; the `rt` feature
-# is the one that gates `tokio_util::sync::CancellationToken` (it pulls in the token's
-# `futures-util` + `tokio/sync` machinery) in tokio-util 0.7.
+# `tokio_util::task::AbortOnDropHandle` (the `rt` feature) stops the config watcher
+# when the reloadable app is dropped; `tokio_util::sync::PollSender` backs the
+# turn-capture sink.
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -71,10 +69,3 @@ pretty_assertions = "1"
 # WebSocket tests (`axum::serve` + a raw upgrade request).
 tokio = { version = "1", features = ["test-util", "net", "io-util"] }
 wiremock = "0.6"
-# D5: criterion benches the zero-cost `MetricsLayer::disabled()` path (no work, no
-# lock) vs the enabled record path, and per-domain seq updates under contention.
-criterion = "0.5"
-
-[[bench]]
-name = "metrics"
-harness = false

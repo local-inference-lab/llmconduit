@@ -34,9 +34,10 @@ use crate::models::responses::ResponseUsage;
 use crate::models::responses::ResponsesEnvelope;
 use crate::models::responses::ResponsesRequest;
 use crate::models::responses::WebSearchAction;
-use crate::monitor::DebugEventImage;
 use crate::monitor::MonitorEventKind;
 use crate::monitor::MonitorHub;
+use crate::monitor::PAYLOAD_PREVIEW_CHAR_LIMIT;
+use crate::monitor::preview_json_limited_with_images;
 use crate::raw::RawOutput;
 use crate::replay::ReplayRecord;
 use crate::replay::ReplayStore;
@@ -46,8 +47,6 @@ use crate::tool_delta_gate::DeltaDecision;
 use crate::tool_delta_gate::DeltaEmission;
 use crate::tool_delta_gate::ToolDeltaGate;
 use crate::upstream::MODEL_CATALOG_TTL;
-use crate::upstream::ProviderHealth;
-use crate::upstream::ProviderHealthPublisher;
 use crate::upstream::UpstreamClient;
 use crate::upstream::UpstreamModelEntry;
 use crate::upstream::canonical_model_key;
@@ -143,42 +142,14 @@ pub struct Gateway {
     image_cache: Arc<ImageCache>,
     monitor: MonitorHub,
     raw_output: Option<RawOutput>,
-    /// D1 dashboard FlowStore: authoritative per-flow records + capture seam.
-    /// `DashboardFlowStore::disabled()` when `--with-debug-ui` is off, so every
-    /// store op is a no-op and the production hot path is unchanged.
-    flow_store: crate::dashboard_flow::DashboardFlowStore,
     upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
-    /// D4 published topology health: the latest versioned
-    /// `Arc<ProviderHealthSnapshot>`, swapped by the publication task (1 s tick +
-    /// cooldown-deadline wake) when `--with-debug-ui` is on. Always present (a
-    /// cheap shared handle) so `upstream_health()` and the snapshot readers do not
-    /// branch on the debug flag; the TASK that refreshes it is gated. Cloning the
-    /// Gateway shares the inner `Arc`, keeping the derived `Clone`.
-    provider_health: ProviderHealthPublisher,
-    /// D5 aggregated-metrics layer: per-window rings + histograms + the coordinated
-    /// body-free snapshot ring. `MetricsLayer::disabled()` when `--with-debug-ui` is
-    /// off (every op a no-op, zero lock), built `new()` + attached via
-    /// `with_metrics` in the `with_debug_ui` DI branch — mirroring how the FlowStore/
-    /// monitor are gated. The engine records into it at the D3 TERMINAL finalize seam
-    /// (NOT the middleware); the 5 s snapshot task reads it under the fixed
-    /// FlowStore→Metrics lock order.
-    metrics: crate::metrics::MetricsLayer,
-    /// F1 (Topic F) durable per-turn capture handle (see `turn_capture.rs`).
+    /// Durable per-turn capture handle (see `turn_capture.rs`).
     /// `TurnCapture::disabled()` when `turn_capture_dir` is unset -- every op
-    /// a no-op (no thread, no alloc, no fs). Unlike the FlowStore/metrics/
-    /// monitor triad above, this is NOT gated on `--with-debug-ui`: the DI
-    /// root (`lib.rs`) attaches it unconditionally via `with_turn_capture`,
-    /// keyed only on `config.turn_capture_dir` (spec Design overview #1 --
-    /// its own instrumentation gate, independent of the debug UI).
+    /// a no-op (no thread, no alloc, no fs). Unlike the monitor above, this is
+    /// NOT gated on `--with-debug-ui`: the DI root (`lib.rs`) attaches it
+    /// unconditionally via `with_turn_capture`, keyed only on
+    /// `config.turn_capture_dir`.
     turn_capture: crate::turn_capture::TurnCapture,
-    /// D6 AbortHub: the live-cancellation registry keyed by `api_call_id`, so the
-    /// dashboard kill route can cancel a stuck server-side stream. Gated identically to
-    /// the FlowStore (enabled iff `flow_store.is_enabled()`), because the D3 L1 guard —
-    /// which registers/removes the kill token — only exists on the enabled FlowStore
-    /// path. `disabled()` makes every op a no-op (no map, no lock), so production keeps
-    /// zero overhead. Cloning the Gateway shares the inner `Arc`, keeping the derived
-    /// `Clone`.
-    abort_hub: crate::dashboard_flow::AbortHub,
     /// Throttle state for the "requested model not served → fell back to the
     /// default catalog model" WARN. Every request resolves the model TWICE (the
     /// HTTP layer to label the response, then the engine to drive the upstream
@@ -186,14 +157,12 @@ pub struct Gateway {
     /// twice per request forever. Keyed by requested model; fires at most once
     /// every five minutes, independently of catalog refreshes.
     model_fallback_warned: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
-    /// E1: always-on (NOT dashboard-gated) bounded counter for hallucinated
-    /// unoffered tool calls, keyed `{provider, served_model, outcome}`. The
-    /// incident this guards was INVISIBLE in production logs, so unlike the
-    /// dashboard `MetricsLayer` (which is `disabled()` without `--with-debug-ui`)
-    /// this aggregate is always live; the `tracing::warn!` at the reject site is
-    /// the primary operator signal and this is the bounded count. Raw tool names
-    /// are NEVER labels (cardinality). `Arc<Mutex<..>>` so a cloned `Gateway`
-    /// shares one count, mirroring `model_fallback_warned`.
+    /// Always-on bounded counter for hallucinated unoffered tool calls, keyed
+    /// `{provider, served_model, outcome}`, independent of `--with-debug-ui`.
+    /// The `tracing::warn!` at the reject site is the primary operator signal
+    /// and this is the bounded count. Raw tool names are NEVER labels
+    /// (cardinality). `Arc<Mutex<..>>` so a cloned `Gateway` shares one count,
+    /// mirroring `model_fallback_warned`.
     unknown_tool_call_counts: Arc<std::sync::Mutex<BTreeMap<UnknownToolCounterKey, u64>>>,
     /// Process-wide negative capability cache for the optional backend
     /// `/tokenize` endpoint. The routing implementation probes all eligible
@@ -530,13 +499,12 @@ fn candidate_context_floor(plan: &crate::upstream::BackendCandidatePlan) -> Opti
         .min()
 }
 
-/// F1c (review r1, finding #3): the clean-completion shape `run_turn` reports up to
-/// the terminal seam so the turn-capture artifact status can distinguish a genuine
-/// stop from a max-token truncation. A `finish_reason: length` turn completes
-/// cleanly (`Ok`) at the HTTP/serving layer -- the dashboard `FlowStore` still counts
-/// it `Completed` -- but its response was CUT SHORT, so the capture artifact must not
-/// claim `completed` (don't-lie-with-zeros); it maps to `incomplete`. Failed /
-/// cancelled turns are the `Err` arm and never reach this type.
+/// The clean-completion shape `run_turn` reports up to the terminal seam so the
+/// turn-capture artifact status can distinguish a genuine stop from a max-token
+/// truncation. A `finish_reason: length` turn completes cleanly (`Ok`) at the
+/// HTTP/serving layer, but its response was CUT SHORT, so the capture artifact
+/// must not claim `completed`; it maps to `incomplete`. Failed / cancelled turns
+/// are the `Err` arm and never reach this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnCompletion {
     /// The turn ended on a genuine stop (upstream `response.completed`).
@@ -544,19 +512,6 @@ enum TurnCompletion {
     /// The turn was truncated by the upstream output-token cap (`finish_reason:
     /// length` ⇒ `response.incomplete`).
     Incomplete,
-}
-
-/// F1c: map the engine's terminal `FlowStatus` to the turn-capture artifact status
-/// string. `Open` never reaches a terminal seam; treat it as `failed` defensively
-/// rather than emit a non-terminal status into the artifact.
-fn flow_status_artifact_str(status: crate::dashboard_flow::FlowStatus) -> &'static str {
-    match status {
-        crate::dashboard_flow::FlowStatus::Completed => "completed",
-        crate::dashboard_flow::FlowStatus::Cancelled => "cancelled",
-        crate::dashboard_flow::FlowStatus::Failed | crate::dashboard_flow::FlowStatus::Open => {
-            "failed"
-        }
-    }
 }
 
 fn build_upstream_extra_body(
@@ -657,24 +612,6 @@ fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
     *destination = source.clone();
 }
 
-/// The nearest FUTURE cooldown deadline in a health vector, as a duration from
-/// now (D4 publication-task wake). Each `cooling_until_ms` is wall-clock epoch-ms;
-/// we subtract the current epoch-ms to get the remaining time. `None` when no
-/// provider is cooling (the task then just waits for the next 1 s tick). A
-/// deadline already at/behind now yields `Duration::ZERO` (wake immediately), so
-/// the elapsed window is observed on the very next recompute.
-fn next_cooldown_wake(health: &[ProviderHealth]) -> Option<std::time::Duration> {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    health
-        .iter()
-        .filter_map(|provider| provider.cooling_until_ms)
-        .map(|until_ms| std::time::Duration::from_millis(until_ms.saturating_sub(now_ms)))
-        .min()
-}
-
 impl Gateway {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -686,17 +623,7 @@ impl Gateway {
         image_cache: Arc<ImageCache>,
         monitor: MonitorHub,
         raw_output: Option<RawOutput>,
-        flow_store: crate::dashboard_flow::DashboardFlowStore,
     ) -> Self {
-        // D6: gate the AbortHub on the SAME flag as the FlowStore — the L1 guard that
-        // owns the kill token's lifecycle only exists when the store is enabled, so a
-        // disabled store ⇒ a disabled hub (no map, no lock) keeps production overhead
-        // at zero without widening this constructor or touching the DI root.
-        let abort_hub = if flow_store.is_enabled() {
-            crate::dashboard_flow::AbortHub::new()
-        } else {
-            crate::dashboard_flow::AbortHub::disabled()
-        };
         Self {
             config,
             replay_store,
@@ -706,13 +633,7 @@ impl Gateway {
             image_cache,
             monitor,
             raw_output,
-            flow_store,
-            abort_hub,
             upstream_model_catalog: Arc::new(Mutex::new(None)),
-            provider_health: ProviderHealthPublisher::default(),
-            // D5: disabled by default (zero overhead); the DI root attaches an
-            // enabled layer via `with_metrics` in the `--with-debug-ui` branch.
-            metrics: crate::metrics::MetricsLayer::disabled(),
             // F1: disabled by default (zero overhead); the DI root attaches an
             // enabled sink via `with_turn_capture` when `turn_capture_dir` is
             // configured -- independent of `--with-debug-ui`.
@@ -759,27 +680,11 @@ impl Gateway {
             .clone()
     }
 
-    /// Attach the D5 enabled [`MetricsLayer`](crate::metrics::MetricsLayer) (built in
-    /// the `--with-debug-ui` DI branch). Consuming builder so it threads through the
-    /// `Gateway::new(...)` → `Arc::new` construction WITHOUT widening the constructor
-    /// signature (every test that builds a bare `Gateway` keeps the default
-    /// `disabled()` layer — zero overhead).
-    pub fn with_metrics(mut self, metrics: crate::metrics::MetricsLayer) -> Self {
-        self.metrics = metrics;
-        self
-    }
-
-    /// Access the D5 metrics layer. `is_enabled()` is `false` when the debug UI is
-    /// off, in which case every metrics op is a no-op (zero lock, zero work).
-    pub fn metrics(&self) -> &crate::metrics::MetricsLayer {
-        &self.metrics
-    }
-
     /// Attach the F1 [`TurnCapture`](crate::turn_capture::TurnCapture) sink (built in
     /// the DI root from `config.turn_capture_dir`). Consuming builder so it threads
     /// through the `Gateway::new(...)` → `Arc::new` construction WITHOUT widening the
     /// constructor signature (every test that builds a bare `Gateway` keeps the
-    /// default `disabled()` sink -- zero overhead). Mirrors `with_metrics`.
+    /// default `disabled()` sink -- zero overhead).
     pub fn with_turn_capture(mut self, turn_capture: crate::turn_capture::TurnCapture) -> Self {
         self.turn_capture = turn_capture;
         self
@@ -792,83 +697,6 @@ impl Gateway {
         &self.turn_capture
     }
 
-    /// D5: record a TERMINAL response into the metrics rings at the engine's D3
-    /// terminal finalize seam — co-located with `guard.finalize(...)` so it fires at
-    /// the SAME single CAS-guarded choke point (exactly once per flow, NOT from the
-    /// middleware, NOT per chunk). Sources the served model + endpoint + upstream + the
-    /// flow's FINAL cumulative usage from the GUARD's own evict-safe copy
-    /// ([`TerminalMetricsInputs`](crate::dashboard_flow::TerminalMetricsInputs)) — the
-    /// endpoint captured at claim, the model/upstream/usage from the shared
-    /// `ServingToken` the guard holds — NOT by re-reading the record via `detail()`.
-    /// D5 R3 (MEDIUM): the FlowStore can prune (TTL) or evict (cap) a long-running /
-    /// high-concurrency flow BEFORE this runs, so a `detail()` re-read would `None`-out
-    /// and make the authoritative metrics layer UNDERCOUNT completed requests; recording
-    /// from the guard's own copy makes metrics independent of FlowStore retention. The
-    /// latency is the guard's monotonic `elapsed`. No-op when the metrics layer is
-    /// disabled OR the guard never finalized a live record (bare/non-instrumented
-    /// paths), so it is zero-overhead off the dashboard path. MUST be called AFTER
-    /// `guard.finalize(...)` (which assembles the inputs).
-    fn record_terminal_metrics(
-        &self,
-        guard: &crate::dashboard_flow::TelemetryGuard,
-        status: crate::dashboard_flow::FlowStatus,
-        elapsed_ms: u128,
-    ) {
-        if !self.metrics.is_enabled() {
-            return;
-        }
-        // The guard assembled the authoritative served-model / endpoint / upstream
-        // attribution + final cumulative usage at finalize, from its claim-captured
-        // endpoint + the shared ServingToken — so this is evict-safe (no `detail()`
-        // re-read of a possibly-pruned record).
-        let Some(inputs) = guard.terminal_metrics() else {
-            return;
-        };
-        // D5 R1 #2: record the terminal response AND the flow's FINAL cumulative token
-        // usage in ONE atomic metrics call (single lock, single epoch/slot), into the
-        // SAME `{status, model, endpoint, upstream}` bucket — so a concurrent 5 s
-        // snapshot can never split the count and the tokens across two different 1 s
-        // slots.
-        self.metrics.record_terminal(
-            status,
-            inputs.model_served.as_deref(),
-            &inputs.endpoint,
-            inputs.upstream.as_deref(),
-            elapsed_ms,
-            inputs.usage,
-            // Gap 12: the evict-safe per-attempt trace (spec 03) feeds the per-provider
-            // latency/error rings off the SAME terminal payload as `usage` — NOT a
-            // re-read of the evictable FlowStore record, so a failed primary on a flow
-            // whose record was pruned/evicted before finalize is still counted.
-            &inputs.attempts,
-        );
-    }
-
-    /// Access the dashboard FlowStore (D1). `is_enabled()` is `false` when the
-    /// debug UI is off, in which case every store op is a no-op.
-    pub fn flow_store(&self) -> &crate::dashboard_flow::DashboardFlowStore {
-        &self.flow_store
-    }
-
-    /// D6: access the AbortHub (the live-cancellation registry keyed by `api_call_id`).
-    /// Disabled (every op a no-op) when the debug UI is off.
-    pub fn abort_hub(&self) -> &crate::dashboard_flow::AbortHub {
-        &self.abort_hub
-    }
-
-    /// D6: cancel the live server-side stream for `api_call_id`, returning whether a
-    /// live token was found (`true` ⇒ a stream was cancelled; `false` ⇒ unknown or
-    /// already-finished flow — the kill route maps this to `200`/`404`). The kill flips
-    /// the flow's shared `CancellationToken`; the engine's cancel sites (composed with
-    /// the existing `tx.closed()` client-hangup checks) then surface
-    /// `AppError::cancelled()` (HTTP 499) and the L1 guard's `Drop` finalizes the record
-    /// `Cancelled` (which also removes the token from the hub). No tokens are duplicated
-    /// or replayed — a mid-stream kill is a cancel, not a retry (AGENTS.md "Failover
-    /// only pre-first-chunk").
-    pub fn abort(&self, api_call_id: &str) -> bool {
-        self.abort_hub.abort(api_call_id)
-    }
-
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -878,8 +706,6 @@ impl Gateway {
     }
 
     pub(crate) fn with_runtime_state_from(mut self, previous: &Self) -> Self {
-        self.abort_hub = previous.abort_hub.clone();
-        self.provider_health = previous.provider_health.clone();
         self.unknown_tool_call_counts = previous.unknown_tool_call_counts.clone();
         if self.config.image_cache_max_size == previous.config.image_cache_max_size
             && self.config.image_cache_ttl_secs == previous.config.image_cache_ttl_secs
@@ -922,67 +748,6 @@ impl Gateway {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = capability;
     }
 
-    /// D4: the current per-upstream health + counters (lock-free read through
-    /// the `UpstreamClient` trait). This is the LIVE view computed on demand; the
-    /// publication task calls it on each tick to refresh the versioned snapshot.
-    /// Bare/single-upstream gateways return an empty vector (no provider layer
-    /// owns health), matching the trait default.
-    pub fn upstream_health(&self) -> Vec<ProviderHealth> {
-        self.upstream.provider_health()
-    }
-
-    /// D4: the published topology-health handle. D5's 5 s snapshot task captures
-    /// `latest()` (one `Arc`); D7b broadcasts it as a `TopologyUpdate`. Always
-    /// present — the refreshing TASK is what `--with-debug-ui` gates, not this
-    /// accessor.
-    pub fn provider_health_publisher(&self) -> ProviderHealthPublisher {
-        self.provider_health.clone()
-    }
-
-    /// Spawn the D4 topology-health publication task (gated by `--with-debug-ui`
-    /// at the DI root — production must NOT run this, keeping the disabled path
-    /// zero-overhead). The task COALESCES publications on a 1 s tick AND wakes
-    /// early at the nearest provider cooldown deadline, so an IDLE cooling→Healthy
-    /// transition is published with no traffic. It does NOT republish per served
-    /// flow (the atomics update continuously; the snapshot reads them at tick
-    /// time), so it allocates O(providers) at most once per second, never per
-    /// request.
-    ///
-    /// The task holds only `Arc` clones (the upstream client + the publisher), so
-    /// it is `Send + 'static` and outlives this call; it runs for the process
-    /// lifetime (the gateway is an `Arc` held by the server). Returns the
-    /// `JoinHandle` so a caller/test can abort it deterministically.
-    pub fn spawn_provider_health_publisher(&self) -> tokio::task::JoinHandle<()> {
-        let upstream = Arc::clone(&self.upstream);
-        let publisher = self.provider_health.clone();
-        // Publish an initial snapshot immediately so a consumer that reads before
-        // the first tick still sees the current health (version 1), not the empty
-        // default.
-        publisher.publish(upstream.provider_health());
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let health = upstream.provider_health();
-                // Wake at the nearest future cooldown deadline if one is sooner
-                // than the next 1 s tick, so an idle cooling→Healthy flip is
-                // published right at the deadline (not up to a second late).
-                let next_deadline = next_cooldown_wake(&health);
-                publisher.publish(health);
-                match next_deadline {
-                    Some(wake) if wake < std::time::Duration::from_secs(1) => {
-                        // A tiny epsilon past the deadline so the recomputed status
-                        // observes the window as elapsed.
-                        tokio::time::sleep(wake + std::time::Duration::from_millis(1)).await;
-                    }
-                    _ => {
-                        tick.tick().await;
-                    }
-                }
-            }
-        })
-    }
-
     /// Resolve `request_model` to the served upstream model and whether the
     /// resolution was GENUINE (the request truly maps to the served backend, not
     /// a catalog-default fallback). `genuine` is a byproduct of the one
@@ -1009,41 +774,16 @@ impl Gateway {
     /// Forward one SSE event to the client and (in `--raw` mode) mirror it to
     /// stdout.
     ///
-    /// D3 (R1 #1): a `tx.send` failure has exactly ONE cause here — the SSE
-    /// receiver was dropped, i.e. the client hung up MID-SEND (not parked in
+    /// A `tx.send` failure has exactly one cause here: the SSE receiver was
+    /// dropped, i.e. the client hung up mid-send (not parked in
     /// `next_upstream_chunk`'s `tx.closed()` select). `mpsc::Sender::send`
     /// awaits capacity and only errors when every receiver is gone, so this is
-    /// unambiguously a cancellation, NOT an internal error. Returning
-    /// `AppError::cancelled()` (HTTP 499) makes this the SINGLE source of truth
-    /// so the spawned finalize choke classifies the flow `Cancelled`, honoring
-    /// the AGENTS.md hard rule that a client hang-up surfaces as cancellation.
-    /// (The `raw_output` write below is a genuine local IO fault and stays
-    /// `internal`.) The old per-call `failure_message` argument is gone because a
-    /// closed receiver is no longer a generic internal error needing a detail.
-    ///
-    /// D6 (R1): the SEND itself is CANCELLABLE. A full-but-OPEN 128-slot channel
-    /// (client connected but not draining) parks `tx.send().await` on capacity —
-    /// `send` only resolves on capacity OR a fully-closed receiver, so without
-    /// composing the kill token a dashboard `abort()` was MISSED: the task blocked
-    /// here forever, upstream work was never torn down, and the AbortHub entry
-    /// stayed live until the client finally drained/disconnected. Racing the send
-    /// against `abort_token.cancelled()` makes BOTH a closed channel (hang-up, the
-    /// D3 path above) AND the kill token (dashboard kill) cancel the send; the kill
-    /// branch surfaces `cancelled()` (499), so `run_turn` returns Cancelled at the
-    /// spawn terminal-match → upstream dropped, the finalizing guard removes the
-    /// AbortHub entry. `biased` checks the (rare) kill before the send each poll.
-    async fn send_event(
-        &self,
-        tx: &mpsc::Sender<SseEvent>,
-        event: SseEvent,
-        abort_token: &tokio_util::sync::CancellationToken,
-    ) -> AppResult<()> {
+    /// a cancellation, not an internal error, and returns
+    /// `AppError::cancelled()` (HTTP 499). The `raw_output` write below is a
+    /// genuine local IO fault and stays `internal`.
+    async fn send_event(&self, tx: &mpsc::Sender<SseEvent>, event: SseEvent) -> AppResult<()> {
         let raw_event = event.clone();
-        tokio::select! {
-            biased;
-            _ = abort_token.cancelled() => return Err(AppError::cancelled()),
-            result = tx.send(event) => result.map_err(|_| AppError::cancelled())?,
-        }
+        tx.send(event).await.map_err(|_| AppError::cancelled())?;
         if let Some(raw_output) = &self.raw_output {
             raw_output
                 .write_sse_event(&raw_event)
@@ -1061,7 +801,6 @@ impl Gateway {
         response_id: &str,
         tx: &mpsc::Sender<SseEvent>,
         emission: DeltaEmission,
-        abort_token: &tokio_util::sync::CancellationToken,
     ) -> AppResult<()> {
         let DeltaEmission {
             call_id,
@@ -1078,12 +817,8 @@ impl Gateway {
                 delta: delta.clone(),
             }
         });
-        self.send_event(
-            tx,
-            function_call_args_delta_event(call_id, name, delta),
-            abort_token,
-        )
-        .await
+        self.send_event(tx, function_call_args_delta_event(call_id, name, delta))
+            .await
     }
 
     /// Drive a [`ToolDeltaGate`] decision to the wire, in order. `None` emits
@@ -1096,12 +831,11 @@ impl Gateway {
         response_id: &str,
         tx: &mpsc::Sender<SseEvent>,
         decision: DeltaDecision,
-        abort_token: &tokio_util::sync::CancellationToken,
     ) -> AppResult<()> {
         match decision {
             DeltaDecision::None => {}
             DeltaDecision::One(emission) => {
-                self.emit_function_call_delta(response_id, tx, emission, abort_token)
+                self.emit_function_call_delta(response_id, tx, emission)
                     .await?;
             }
             DeltaDecision::Flush {
@@ -1122,7 +856,6 @@ impl Gateway {
                             name,
                             delta,
                         },
-                        abort_token,
                     )
                     .await?;
                 }
@@ -1135,7 +868,6 @@ impl Gateway {
                             name,
                             delta,
                         },
-                        abort_token,
                     )
                     .await?;
                 }
@@ -1149,7 +881,7 @@ impl Gateway {
     /// with no `api_call_id`, so existing callers (tests, non-instrumented paths)
     /// keep this exact signature. The HTTP handlers pass the `api_call_id` from the
     /// request extension via the `_with_api_call_id` variant so the engine can
-    /// `flow_store.link(response_id, api_call_id)` (D1).
+    /// reach the request's turn-capture state.
     pub async fn stream_responses(
         self: Arc<Self>,
         request: ResponsesRequest,
@@ -1162,73 +894,24 @@ impl Gateway {
         request: ResponsesRequest,
         api_call_id: Option<String>,
     ) -> AppResult<ReceiverStream<SseEvent>> {
-        // D2/D3: ONE serving token per flow, allocated here (not per turn) so the L1
-        // telemetry guard built BELOW and every per-turn `BackendChatRequest` in
-        // `run_turn` share the SAME `Arc` — the failover/routing layers tag
-        // `{route, provider}` on it, and the guard reads that pair at finalize.
-        let serving_token = Arc::new(crate::upstream::ServingToken::default());
-        // D3 L1: claim the flow record (`OpenL0 → ClaimedL1`) BEFORE any pre-spawn
-        // early return. A lowering/budget failure below finalizes the record
-        // explicitly `Failed` (via `finalize_pre_spawn_err`) so it carries the right
-        // terminal — and even if a future pre-spawn path forgot to, the guard's
-        // `Drop` is the backstop (never an orphan stuck `Open`). `None` when the
-        // store is disabled or no `api_call_id` was threaded (the public
-        // `stream_responses` wrapper / non-instrumented paths), so this is
-        // zero-overhead off the dashboard path. On the success path the guard moves
-        // into the `tokio::spawn` below (it holds only `Arc`s + an `Instant`, so it
-        // is `Send`) and the spawned body finalizes it from the typed `Result`.
-        let telemetry_guard = api_call_id.as_deref().and_then(|id| {
-            self.flow_store()
-                .engine_guard(id, Arc::clone(&serving_token), self.abort_hub())
-        });
-        // D6: the flow's cancellation token. The L1 guard registered it in the AbortHub
-        // under `api_call_id` (so the kill route can flip it) and exposes a clone here;
-        // the engine composes it with every `tx.closed()` client-hangup check below so a
-        // kill surfaces `AppError::cancelled()` (499) exactly like a hang-up. Off the
-        // dashboard path (no guard — disabled store or no `api_call_id`) this is a fresh
-        // never-cancelled token, so the compose sites are uniform and zero-overhead (an
-        // atomic-load `false` + a `cancelled()` future that never fires) with no per-site
-        // `Option` branching.
-        let abort_token = telemetry_guard
-            .as_ref()
-            .map(|guard| guard.abort_token())
-            .unwrap_or_default();
-        // F1c: the turn-capture ENGINE guard. `state(id)` reaches the SAME per-turn
-        // state the HTTP layer's `start()` registered (F1b), so the engine terminal
-        // and the served-body tee share one state. `None` when capture is disabled or
-        // no `api_call_id` was threaded (the public wrapper / non-instrumented paths).
-        // Built HERE, BEFORE the pre-spawn `?` paths (so a lowering/budget failure
-        // finalizes it via `finalize_pre_spawn_err`), and moved into the terminal
-        // `tokio::spawn` below — mirroring `telemetry_guard`. `new` CLAIMS the turn so
-        // the middleware backstop stays inert; the guard's `Drop` is the
-        // abandoned/panicked-turn fallback (`failed`, or `cancelled` if the abort
-        // token fired).
+        // The turn-capture engine guard. `state(id)` reaches the same per-turn
+        // state the HTTP layer's `start()` registered, so the engine terminal and
+        // the served-body tee share one state. `None` when capture is disabled or
+        // no `api_call_id` was threaded (the public wrapper / non-instrumented
+        // paths). Built here, before the pre-spawn `?` paths (so a lowering/budget
+        // failure finalizes it via `finalize_pre_spawn_err`), and moved into the
+        // terminal `tokio::spawn` below. `new` claims the turn so the middleware
+        // backstop stays inert; the guard's `Drop` is the abandoned/panicked-turn
+        // fallback (`failed`).
         let capture_guard = api_call_id.as_deref().and_then(|id| {
             self.turn_capture()
                 .state(id)
-                .map(|state| crate::turn_capture::CaptureGuard::new(state, abort_token.clone()))
+                .map(crate::turn_capture::CaptureGuard::new)
         });
-        // D3: a pre-spawn early return (replay baseline lookup, lowering/validation,
-        // or budgeting below) must finalize the record `Failed` with the correct
-        // reason — NOT fall through to the `Drop` fallback's `Cancelled`. Helper to
-        // finalize-then-return on the `?` paths without duplicating the guard plumbing.
+        // A pre-spawn early return (replay baseline lookup, lowering/validation, or
+        // budgeting below) finalizes the capture guard `failed` with the error as
+        // its reason, rather than falling through to the guard's `Drop` fallback.
         let finalize_pre_spawn_err = |err: AppError| -> AppError {
-            if let Some(guard) = &telemetry_guard {
-                guard.finalize(
-                    crate::dashboard_flow::FlowStatus::Failed,
-                    Some(err.to_string()),
-                );
-                // D5: record the terminal into the metrics rings at the SAME seam as
-                // the finalize (co-located so a pre-spawn failure is counted exactly
-                // once, with the guard's monotonic latency, from the guard's own
-                // evict-safe inputs). No-op when metrics off. Runs AFTER the finalize
-                // above, which assembled those inputs.
-                self.record_terminal_metrics(
-                    guard,
-                    crate::dashboard_flow::FlowStatus::Failed,
-                    guard.elapsed().as_millis(),
-                );
-            }
             // F1c: a pre-spawn failure (bad request / lowering / budget) is always
             // `failed`. Record it on the capture guard so the artifact carries the
             // terminal reason; the served side is the error body the handler returns
@@ -1240,12 +923,6 @@ impl Gateway {
             err
         };
 
-        // D2 (D13 R1 HIGH): the ORIGINAL request model, captured BEFORE resolution so
-        // the flow record's `model_requested` reflects what the CLIENT asked for (an
-        // alias / ad-hoc route / profile name), distinct from the resolved/served
-        // model the leaf records as `model_served`. Stamped onto the record via
-        // `set_normalized` below alongside the normalized canonical body.
-        let model_requested = request.model.clone();
         let (resolved_model, request_genuine) = self
             .resolve_request_model(&request.model)
             .await
@@ -1350,24 +1027,6 @@ impl Gateway {
                     tail_request.tools.is_empty(),
                 );
             }
-        }
-        // D2 (D13 R1 HIGH): capture the NORMALIZED canonical body — the
-        // `ResponsesRequest` the engine operates on AFTER the inbound→canonical
-        // adapter, system-prompt prefixing, image-agent strip, and tool stripping,
-        // i.e. the settled internal Responses protocol, just BEFORE lowering to the
-        // upstream chat payload. This feeds the 3-pane inspector's MIDDLE pane
-        // (inbound → NORMALIZED → upstream). Keyed by `api_call_id` (the store key),
-        // captured via the O(CAP) redacting mint so a multi-MiB prompt is never
-        // serialized in full. No-op when the store is disabled or no `api_call_id`
-        // was threaded (the public wrapper / non-instrumented paths). Done after the
-        // pre-spawn `?` paths above could have early-returned, but BEFORE lowering so
-        // it reflects exactly what the engine hands to `lower_request_with_image_agent`.
-        if self.flow_store().is_enabled()
-            && let Some(api_call_id) = api_call_id.as_deref()
-        {
-            let normalized = crate::dashboard_flow::capture_body_from_value(&request);
-            self.flow_store()
-                .set_normalized(api_call_id, Some(model_requested), Some(normalized));
         }
         // Lower the canonical request to the upstream chat payload BEFORE
         // budgeting. The `?` surfaces any lowering/validation error (invalid
@@ -1474,17 +1133,6 @@ impl Gateway {
             }
         }
 
-        // Gap 02: the routing/lowering decision is now SETTLED — the served model is
-        // resolved, the candidate plan was fetched, and the canonical request lowered
-        // to the upstream chat payload without error (every pre-spawn `?` above passed).
-        // Stamp the `routing_decision` phase HERE, at the engine seam, so it fires for
-        // every upstream client (mock or real) the instant the engine commits to a
-        // backend — distinct from the leaf's later on-the-wire body capture. First
-        // write-wins keeps the FIRST decision on a multi-turn flow. Gated on
-        // `api_call_id` so the production hot path skips the call.
-        if let Some(api_call_id) = api_call_id.as_deref() {
-            self.flow_store().stamp_routing_decision(api_call_id);
-        }
         // Chat-message length of the replayed prefix (the baseline handed to
         // lowering above). Threaded into `run_turn` so its pre-send adjacency
         // merge is tail-scoped and never rewrites the cache-stable prefix.
@@ -1510,69 +1158,30 @@ impl Gateway {
                     estimated_input_tokens,
                     resolved_model,
                     vision_session,
-                    // D1 (R1 #9): the engine binds `response_id → api_call_id` at
-                    // the RequestStarted emission seam inside `run_turn`, not here.
                     api_call_id,
-                    // D2/D3: the shared serving token (tagged by routing/failover,
-                    // read by the guard at finalize) threaded onto every per-turn
-                    // `BackendChatRequest`.
-                    serving_token,
                     tx.clone(),
-                    // D6: the flow's kill token, composed with every `tx.closed()`
-                    // client-hangup check inside `run_turn` + its helpers.
-                    abort_token,
                 )
                 .await;
-            // D3 L1: finalize the flow record at THIS single choke point (the spawned
-            // body) from the typed `result`, then let the guard drop. `is_cancelled()`
-            // (HTTP 499 — client hung up) ⇒ `Cancelled`; any other error ⇒ `Failed`;
-            // `Ok` ⇒ `Completed`. The guard's own `Drop` (below, when this closure
-            // returns) is the LAST-resort fallback for a path that never reached here
-            // — a panic INSIDE `run_turn` unwinds through this closure and drops the
-            // guard, finalizing `Cancelled`. The CAS makes the explicit finalize win
-            // and the drop then no-op (idempotent).
-            // Resolve the terminal status ONCE so the same value drives the FlowStore
-            // finalize, the D5 metrics record, AND the F1c capture terminal (all
-            // co-located at this single choke point → recorded exactly once).
-            // `is_cancelled()` (499 — client hung up) ⇒ Cancelled; any other error ⇒
-            // Failed; `Ok` ⇒ Completed.
-            let (status, reason) = match &result {
-                // Both a genuine stop and a `length` truncation are `Ok` and count as
-                // `Completed` for the dashboard/metrics (a successful HTTP serve); the
-                // capture artifact splits them below (finding #3).
-                Ok(_) => (
-                    crate::dashboard_flow::FlowStatus::Completed,
-                    "response.completed".to_string(),
-                ),
-                Err(err) if err.is_cancelled() => (
-                    crate::dashboard_flow::FlowStatus::Cancelled,
-                    "client_disconnected".to_string(),
-                ),
-                Err(err) => (crate::dashboard_flow::FlowStatus::Failed, err.to_string()),
-            };
-            if let Some(guard) = &telemetry_guard {
-                guard.finalize(status, Some(reason.clone()));
-                // D5: record the terminal into the metrics rings (sources served
-                // model + endpoint + upstream + final usage from the guard's own
-                // evict-safe inputs — no `detail()` re-read — + the guard's monotonic
-                // latency). No-op when the metrics layer is off. Runs AFTER
-                // `guard.finalize`, which assembled those inputs.
-                gateway.record_terminal_metrics(guard, status, guard.elapsed().as_millis());
-            }
-            // F1c: report the SAME engine terminal to the capture guard (status +
-            // reason come from the engine seam ONLY, never the served tee). Idempotent
-            // first-writer-wins; the both-`done` barrier assembles + evicts once the
-            // served tee's `served_done` has also fired.
-            // Finding #3 (don't-lie-with-zeros): a `length`-truncated turn is `Ok` but
-            // its response was cut short, so the ARTIFACT status is `incomplete`
-            // (`response.incomplete`) even though the dashboard `status` above stays
-            // `Completed`. Genuine stop / failed / cancelled map from the `FlowStatus`.
+            // Report the engine terminal to the turn-capture guard (status and
+            // reason come from the engine seam only, never the served tee).
+            // Idempotent first-writer-wins; the both-`done` barrier assembles and
+            // evicts once the served tee's `served_done` has also fired. A
+            // `length`-truncated turn is `Ok` but its response was cut short, so
+            // its artifact status is `incomplete`. `is_cancelled()` (499, client
+            // hung up) maps to `cancelled`; any other error to `failed`.
             if let Some(guard) = &capture_guard {
-                let (capture_status, capture_reason) = match &result {
-                    Ok(TurnCompletion::Incomplete) => ("incomplete", "response.incomplete"),
-                    _ => (flow_status_artifact_str(status), reason.as_str()),
-                };
-                guard.finalize(capture_status, Some(capture_reason));
+                match &result {
+                    Ok(TurnCompletion::Incomplete) => {
+                        guard.finalize("incomplete", Some("response.incomplete"));
+                    }
+                    Ok(TurnCompletion::Completed) => {
+                        guard.finalize("completed", Some("response.completed"));
+                    }
+                    Err(err) if err.is_cancelled() => {
+                        guard.finalize("cancelled", Some("client_disconnected"));
+                    }
+                    Err(err) => guard.finalize("failed", Some(&err.to_string())),
+                }
             }
             if let Err(err) = &result {
                 if tx.is_closed() {
@@ -1588,21 +1197,7 @@ impl Gateway {
                     .emit_with(response_id.as_str(), || MonitorEventKind::Failed {
                         message: err.to_string(),
                     });
-                // The terminal `response.failed` is the client's ONLY signal that the
-                // turn failed/was killed, so it must DELIVER, not cancel: pass a fresh
-                // never-cancelled token. (The flow's own token is already flipped on a
-                // kill — composing it here would suppress the terminal event.) Teardown
-                // is already done by this point — `run_turn` returned (upstream dropped)
-                // and `guard.finalize` above removed the AbortHub entry — so this last
-                // best-effort send blocks on nothing but client backpressure, and the
-                // `tx.is_closed()` early-return above already covers a hung-up client.
-                let _ = gateway
-                    .send_event(
-                        &tx,
-                        failure_event(err),
-                        &tokio_util::sync::CancellationToken::new(),
-                    )
-                    .await;
+                let _ = gateway.send_event(&tx, failure_event(err)).await;
             }
         });
         Ok(ReceiverStream::new(rx))
@@ -1767,49 +1362,15 @@ impl Gateway {
         // images against, and the signal to suppress `analyzeImage` streamed
         // deltas from the client.
         vision_session: Option<String>,
-        // D1 (R1 #9): the inbound `api_call_id` for this flow (when the request was
-        // captured by the dashboard FlowStore), so `link(response_id, api_call_id)`
-        // fires at the RequestStarted seam below.
+        // The inbound `api_call_id` of the request, when it has one, used to reach
+        // the request's turn-capture state.
         api_call_id: Option<String>,
-        // D2/D3: the flow's shared serving token (allocated once in
-        // `stream_responses_with_api_call_id`, tagged by routing/failover) threaded
-        // onto every per-turn `BackendChatRequest`. The D3 L1 telemetry guard stays
-        // in the spawn closure (the single finalize choke point) rather than here, so
-        // the terminal status is classified from `run_turn`'s typed `Result`
-        // (cancelled vs failed vs completed) and the guard's `Drop` still covers a
-        // panic inside this function (it unwinds through the closure).
-        serving_token: Arc<crate::upstream::ServingToken>,
         tx: mpsc::Sender<SseEvent>,
-        // D6: the flow's cancellation token (registered in the AbortHub by the L1 guard
-        // under `api_call_id`). COMPOSED with — never a replacement for — every existing
-        // `tx.closed()` client-hangup check: a kill flips this token and each cancel site
-        // surfaces `AppError::cancelled()` (499) just like a hang-up, with no token
-        // duplication. A fresh never-cancelled token off the dashboard path.
-        abort_token: tokio_util::sync::CancellationToken,
     ) -> AppResult<TurnCompletion> {
-        // D5 R3 (MEDIUM): record the resolved served model onto the shared serving
-        // token so the L1 telemetry guard (which holds the token) can attribute the
-        // metrics bucket's model at finalize WITHOUT re-reading the FlowStore record —
-        // which may be pruned/evicted by the time a long-running flow finalizes. The
-        // route/provider + final usage are also carried on the token (set by the
-        // failover/routing layers + the usage upsert below), making the guard's
-        // terminal metrics fully independent of FlowStore retention.
-        //
-        // D5 R4 (MEDIUM): this `upstream_model` is the engine's PRE-routing model; the
-        // leaf rewrites `request.model` on failover/routing and then finalizes the ACTUAL
-        // on-wire model onto the same token (`set_model_served_final`, which overwrites
-        // this guess). So this write is the FALLBACK for the no-leaf / error-before-
-        // dispatch path; the leaf's value wins when a flow reaches the wire.
-        serving_token.set_model_served(upstream_model.clone());
-        // D1 (R1 #9): bind this flow's `response_id` to its inbound `api_call_id`
-        // exactly ONCE, at the RequestStarted emission seam (not pre-spawn). No-op
-        // when the FlowStore is disabled or no `api_call_id` was threaded (the
-        // public `stream_responses` wrapper). `response_id` stays the `resp_{uuid}`
-        // API contract — never collapsed to the `api_call_id`.
-        if let Some(api_call_id) = &api_call_id {
-            self.flow_store()
-                .link(response_id.clone(), api_call_id.clone());
-        }
+        // Names the provider that serves this response, for the unknown-tool
+        // warn log and counter. Shared with every upstream request of the
+        // response: the bare leaf or the failover layer records the name.
+        let serving_provider = Arc::new(crate::upstream::ServingProvider::default());
         self.monitor.emit_with(response_id.as_str(), || {
             MonitorEventKind::RequestStarted {
                 model: request.model.clone(),
@@ -2072,13 +1633,9 @@ impl Gateway {
                     });
             }
         }
-        self.send_event(
-            &tx,
-            created_event(&response_id, estimated_input_tokens),
-            &abort_token,
-        )
-        .await?;
-        self.send_event(&tx, in_progress_event(&response_id), &abort_token)
+        self.send_event(&tx, created_event(&response_id, estimated_input_tokens))
+            .await?;
+        self.send_event(&tx, in_progress_event(&response_id))
             .await?;
 
         let mut public_history = request.input.clone();
@@ -2086,7 +1643,6 @@ impl Gateway {
         let mut event_state = ResponseEventState::default();
 
         let mut accumulated_usage = AccumulatedUsage::default();
-        let mut upstream_request_index = 0usize;
         let mut web_search_rounds = 0usize;
         // G4: independent round counter for `analyzeImage` server-tool loops, so
         // a model that keeps calling the vision tool cannot hang the turn. This
@@ -2126,14 +1682,6 @@ impl Gateway {
             .get("chat_template_kwargs")
             .and_then(Value::as_object)
             .cloned();
-        // D2: the FRESH per-flow serving token is now allocated in
-        // `stream_responses_with_api_call_id` (so the D3 L1 guard built pre-spawn
-        // shares the SAME `Arc`) and threaded in. The routing layer fills `route`,
-        // the failover layer fills `provider`; because it is per-flow, concurrent
-        // flows never overwrite each other's `{route, provider}` (the rev2
-        // cross-flow race). Cloned (the `Arc`, sharing the token) onto every
-        // per-turn `BackendChatRequest` below so all upstream turns of THIS flow tag
-        // the same token.
         // `build_upstream_extra_body` now runs with EMPTY defaults: the
         // profile/global `upstream_chat_kwargs` merge at the leaf. It still
         // performs the request-extra normalization (remove typed-field defaults
@@ -2169,12 +1717,9 @@ impl Gateway {
             .config
             .resolve_roles_config_for_resolved_model(&request.model, &upstream_model);
         loop {
-            // D6: compose the kill token with the client-hangup check — a dashboard
-            // `abort()` flips `abort_token`, surfacing `cancelled()` (499) like a hang-up.
-            if tx.is_closed() || abort_token.is_cancelled() {
+            if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
-            upstream_request_index += 1;
             // Idempotent, tail-scoped role-adjacency normalization before EVERY
             // upstream send: fold any repair-injected same-role run (e.g. a
             // rewritten `developer` note) into its neighbor. Scoped to the tail
@@ -2210,18 +1755,16 @@ impl Gateway {
                     extra_body: upstream_extra_body.clone(),
                 },
             );
-            // D6: compose kill with hangup before opening the upstream stream.
-            if tx.is_closed() || abort_token.is_cancelled() {
+            if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
             let backend_request = crate::upstream::BackendChatRequest::new(
                 upstream_request.clone(),
                 client_chat_template_kwargs.clone(),
-                // D2: thread the flow's `resp_{uuid}` so the leaf can key its on-wire
-                // capture to this flow's FlowStore record, and share the per-flow
-                // serving token so routing/failover can tag `{route, provider}`.
+                // The response id keys the leaf's debug-UI event; the shared slot
+                // lets the leaf or the failover layer name the serving provider.
                 Some(response_id.clone()),
-                Some(Arc::clone(&serving_token)),
+                Some(Arc::clone(&serving_provider)),
             )
             .with_thinking_override(request.thinking)
             // F1d: attach the turn-capture handle (see above) so the leaf's
@@ -2230,115 +1773,18 @@ impl Gateway {
             let stream_result = tokio::select! {
                 biased;
                 _ = tx.closed() => return Err(AppError::cancelled()),
-                // D6: a kill while awaiting the upstream connect cancels it (499), same
-                // as a hang-up. `biased` keeps the cancel branches highest-priority.
-                _ = abort_token.cancelled() => return Err(AppError::cancelled()),
                 result = self.upstream.stream_chat_completion_with_timeout(
                     &backend_request,
                     self.config.request_timeout,
                 ) => result,
             };
-            // The leaf finalizes profile/provider kwargs only after routing and
-            // failover choose the concrete backend. Emit the debug request AFTER
-            // that dispatch seam and prefer the FlowStore's captured on-wire body;
-            // emitting the engine's pre-routing request here used to hide fields
-            // such as `chat_template_kwargs.enable_thinking` from both debug UIs.
-            // Keep the pre-routing request only as a fallback for uninstrumented
-            // test gateways where the FlowStore is disabled.
-            self.monitor.emit_with(response_id.as_str(), || {
-                let upstream_debug_request = self
-                    .flow_store
-                    .detail(response_id.as_str())
-                    .and_then(|record| record.upstream_body.clone())
-                    .and_then(|body| serde_json::from_slice(&body).ok())
-                    .unwrap_or_else(|| {
-                        sanitize_chat_request(upstream_request.clone(), self.config.flatten_content)
-                    });
-                let upstream_preview = preview_json_limited_with_images(
-                    &upstream_debug_request,
-                    PAYLOAD_PREVIEW_CHAR_LIMIT,
-                );
-                MonitorEventKind::UpstreamRequest {
-                    request_index: upstream_request_index,
-                    message_count: upstream_debug_request.messages.len(),
-                    prompt_chars: upstream_debug_request
-                        .messages
-                        .iter()
-                        .map(|message| {
-                            message.role.chars().count()
-                                + message
-                                    .name
-                                    .as_ref()
-                                    .map(|name| name.chars().count())
-                                    .unwrap_or(0)
-                                + message
-                                    .tool_call_id
-                                    .as_ref()
-                                    .map(|call_id| call_id.chars().count())
-                                    .unwrap_or(0)
-                                + message
-                                    .reasoning_content
-                                    .as_ref()
-                                    .map(|text| text.chars().count())
-                                    .unwrap_or(0)
-                                + message
-                                    .content
-                                    .as_ref()
-                                    .map(|content| content.to_string().chars().count())
-                                    .unwrap_or(0)
-                                + message
-                                    .tool_calls
-                                    .as_ref()
-                                    .map(|tool_calls| {
-                                        tool_calls
-                                            .iter()
-                                            .map(|tool_call| {
-                                                serde_json::to_string(tool_call)
-                                                    .unwrap_or_default()
-                                                    .chars()
-                                                    .count()
-                                            })
-                                            .sum::<usize>()
-                                    })
-                                    .unwrap_or(0)
-                        })
-                        .sum::<usize>()
-                        + upstream_debug_request
-                            .tools
-                            .as_ref()
-                            .map(|tools| {
-                                tools
-                                    .iter()
-                                    .map(|tool| {
-                                        serde_json::to_string(tool)
-                                            .unwrap_or_default()
-                                            .chars()
-                                            .count()
-                                    })
-                                    .sum::<usize>()
-                            })
-                            .unwrap_or(0)
-                        + upstream_debug_request
-                            .extra_body
-                            .values()
-                            .map(|value| value.to_string().chars().count())
-                            .sum::<usize>(),
-                    payload_preview: upstream_preview.text,
-                    payload_truncated: upstream_preview.truncated,
-                    payload_original_chars: upstream_preview.original_chars,
-                    images: upstream_preview.images,
-                }
-            });
             let mut stream = stream_result?;
             let mut state = StreamState::default();
             let mut turn_usage: Option<ChunkUsage> = None;
-            // D3: the flow's cumulative usage BEFORE this turn. OpenAI usage chunks
-            // are cumulative WITHIN a turn, so the record's running total is
-            // `turn_base + <this turn's latest chunk>` — adding the chunk to the base
-            // of PRIOR turns, never chunk-over-chunk (which would double-count). A
-            // single authoritative `accumulated_usage.add(turn_usage)` AFTER the inner
-            // loop advances the base for the NEXT turn of a multi-turn tool loop.
-            let turn_base = accumulated_usage.snapshot();
+            // Usage accumulated over the response's earlier upstream rounds. Usage
+            // chunks are cumulative within a round, so the running total reported
+            // to the debug UI is this base plus the round's latest chunk.
+            let turn_base = accumulated_usage;
             // G4 + E1: per-upstream-turn gate over streamed tool-call argument
             // deltas. It buffers leading deltas (keyed by call_id) until the
             // engine classifies the resolved tool name (`hidden` below), then
@@ -2350,59 +1796,23 @@ impl Gateway {
             // engine forwards its emissions via `emit_function_call_delta`.
             let mut tool_delta_gate = ToolDeltaGate::new();
             loop {
-                let Some(chunk) = Self::next_upstream_chunk(&mut stream, &tx, &abort_token).await?
-                else {
+                let Some(chunk) = Self::next_upstream_chunk(&mut stream, &tx).await? else {
                     break;
                 };
                 if let Some(usage) = chunk.usage.clone() {
-                    // D3 (R1 #2): the cumulative-aware dashboard/monitor UPSERT is the
-                    // ONLY consumer of `total`, and both its sinks are dashboard-only
-                    // (the FlowStore `record_usage` is gated on `api_call_id`, the
-                    // monitor `emit_with` no-ops when disabled). So skip the
-                    // `flow_usage_from_base_and_chunk` construction entirely on the
-                    // production hot path — no `api_call_id` threaded AND the monitor
-                    // disabled — keeping `MonitorHub::disabled()` truly zero-overhead.
-                    // Borrow `usage` here; it is MOVED into `turn_usage` below.
-                    if api_call_id.is_some() || self.monitor.is_enabled() {
-                        // `total` is the flow's running cumulative (turn_base + this
-                        // cumulative chunk), NOT an increment — so a multi-chunk turn
-                        // does not double-count and a midstream cancel keeps this LAST
-                        // upserted total (never zero).
-                        let total = flow_usage_from_base_and_chunk(turn_base, &usage);
-                        if let Some(api_call_id) = &api_call_id {
-                            self.flow_store().record_usage(api_call_id, total);
-                            // D5 R3 (MEDIUM): mirror the cumulative total onto the serving
-                            // token (last-write-wins) so the L1 guard records the flow's
-                            // final usage into the metrics layer even if the FlowStore
-                            // record is pruned/evicted before finalize. Same dashboard-only
-                            // path as `record_usage`, so the disabled path stays zero-cost.
-                            serving_token.set_usage(total);
+                    // The base plus this cumulative chunk is a running total, not an
+                    // increment, so a multi-chunk round does not double-count.
+                    self.monitor.emit_with(response_id.as_str(), || {
+                        let mut total = turn_base;
+                        total.add(usage.clone());
+                        MonitorEventKind::Usage {
+                            prompt: total.input_tokens,
+                            completion: total.output_tokens,
+                            total: total.total_tokens,
+                            cached: total.cached_input_tokens,
+                            reasoning: total.reasoning_output_tokens,
                         }
-                        // D3: emit the usage event to the monitor hub. The `/debug/ws`
-                        // + dashboard surfaces store it on the record + replay it in
-                        // `snapshot()`. D5: the `MetricsLayer` token sum is recorded
-                        // ONCE at the TERMINAL seam (`record_terminal_metrics`, from
-                        // the record's final cumulative `usage`), NOT per chunk — so
-                        // the per-window token sum is the true throughput without
-                        // over-counting cumulative chunks here.
-                        self.monitor
-                            .emit_with(response_id.as_str(), || MonitorEventKind::Usage {
-                                prompt: total.prompt,
-                                completion: total.completion,
-                                total: total.total,
-                                // The BARE `/debug/ws` `DebugWsMessage::Usage` contract is
-                                // integer-only (AGENTS.md — untouched). Gap 07's UNAVAILABLE
-                                // cached/reasoning is a DASHBOARD-surface distinction
-                                // (`FlowUsage`/REST/WS-envelope), so project the optional
-                                // counts to `0` for the legacy debug-UI echo only.
-                                cached: total.cached.unwrap_or(0),
-                                reasoning: total.reasoning.unwrap_or(0),
-                            });
-                    }
-                    // D3: the engine's own accumulated_usage advance (post-loop `add`)
-                    // and the bare `ResponseUsage` for the CLIENT response need only
-                    // the raw chunk — this assignment is ALWAYS required regardless of
-                    // the dashboard gate above.
+                    });
                     turn_usage = Some(usage);
                 }
                 let emissions = state.apply_chunk(&chunk);
@@ -2420,7 +1830,6 @@ impl Gateway {
                             self.send_event(
                                 &tx,
                                 output_item_added_event(item, target.output_index),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2434,24 +1843,8 @@ impl Gateway {
                             self.send_event(
                                 &tx,
                                 output_text_delta_event(target.item_id, target.output_index, delta),
-                                &abort_token,
                             )
                             .await?;
-                            // Gap 02 (true TTFT): stamp `first_content_delta` ONLY AFTER the
-                            // FIRST canonical CONTENT delta's `send_event` returns Ok — i.e.
-                            // the delta was actually handed off to the client. Stamping
-                            // before the `.await?` would record TTFT even when the send fails
-                            // (client hung up / kill token fired) and the first token never
-                            // reached the client (review round 1, HIGH). This arm is
-                            // content-only (reasoning/tool-argument/signature deltas have
-                            // their own arms below), so a stream that emits reasoning or tool
-                            // deltas first does NOT stamp TTFT early. First-write-wins in the
-                            // store makes only the first delivered content delta stamp. Gated
-                            // on an `api_call_id` so the production hot path (no dashboard)
-                            // skips even the disabled-store early-return's call overhead.
-                            if let Some(api_call_id) = &api_call_id {
-                                self.flow_store().stamp_first_content_delta(api_call_id);
-                            }
                         }
                         StreamEmission::ReasoningItemAdded(item) => {
                             let target = event_state.register_item(&item);
@@ -2465,7 +1858,6 @@ impl Gateway {
                             self.send_event(
                                 &tx,
                                 output_item_added_event(item, target.output_index),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2483,7 +1875,6 @@ impl Gateway {
                                     target.output_index,
                                     delta,
                                 ),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2496,7 +1887,6 @@ impl Gateway {
                                     target.output_index,
                                     signature,
                                 ),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2526,7 +1916,7 @@ impl Gateway {
                                         "upstream streamed too many tool-call argument bytes before a tool name",
                                     )
                                 })?;
-                            self.drive_delta_decision(&response_id, &tx, decision, &abort_token)
+                            self.drive_delta_decision(&response_id, &tx, decision)
                                 .await?;
                         }
                         StreamEmission::ContentPartAdded => {
@@ -2534,7 +1924,6 @@ impl Gateway {
                             self.send_event(
                                 &tx,
                                 content_part_added_event(target.item_id, target.output_index),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2543,7 +1932,6 @@ impl Gateway {
                             self.send_event(
                                 &tx,
                                 content_part_done_event(target.item_id, target.output_index, text),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2555,7 +1943,6 @@ impl Gateway {
                                     target.item_id,
                                     target.output_index,
                                 ),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2568,7 +1955,6 @@ impl Gateway {
                                     target.output_index,
                                     text,
                                 ),
-                                &abort_token,
                             )
                             .await?;
                         }
@@ -2578,8 +1964,7 @@ impl Gateway {
                                     delta: delta.clone(),
                                 }
                             });
-                            self.send_event(&tx, refusal_delta_event(delta), &abort_token)
-                                .await?;
+                            self.send_event(&tx, refusal_delta_event(delta)).await?;
                         }
                     }
                 }
@@ -2616,23 +2001,20 @@ impl Gateway {
                         continue;
                     };
                     let decision = tool_delta_gate.flush_pending_client_tool(call_id);
-                    self.drive_delta_decision(&response_id, &tx, decision, &abort_token)
+                    self.drive_delta_decision(&response_id, &tx, decision)
                         .await?;
                 }
             }
             self.emit_completed_public_items(
                 &response_id,
                 &tx,
-                &abort_token,
                 &finalized,
                 &mut public_history,
                 &mut response_output,
                 &mut event_state,
             )
             .await?;
-            // D6: compose kill with hangup after emitting the completed items, before
-            // deciding whether to loop for another turn.
-            if tx.is_closed() || abort_token.is_cancelled() {
+            if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
             if let Some(message) = finalized.internal_assistant_message.clone() {
@@ -2648,13 +2030,9 @@ impl Gateway {
             // a raw `?` abort); any already-streamed text was emitted by
             // `emit_completed_public_items` above and is never retracted.
             if !finalized.rejected_tool_calls.is_empty() {
-                // Provider attribution for the always-on observability (read
-                // lazily — this is a rare path). `served_model` is the resolved
-                // upstream model.
-                let provider = serving_token
-                    .snapshot()
-                    .1
-                    .unwrap_or_else(|| "unknown".to_string());
+                // Provider attribution for the always-on observability.
+                // `served_model` is the resolved upstream model.
+                let provider = serving_provider.get().unwrap_or("unknown");
                 let unknown_tools: Vec<&str> = finalized
                     .rejected_tool_calls
                     .iter()
@@ -2687,7 +2065,7 @@ impl Gateway {
                     // `response.failed` (code `invalid_tool_call`), which the three
                     // inbound converters render in their own format.
                     self.record_unknown_tool_outcome(
-                        &provider,
+                        provider,
                         &upstream_model,
                         UnknownToolOutcome::Exhausted,
                     );
@@ -2757,12 +2135,9 @@ impl Gateway {
             // the `Repaired` outcome exactly once.
             if pending_repair {
                 pending_repair = false;
-                let provider = serving_token
-                    .snapshot()
-                    .1
-                    .unwrap_or_else(|| "unknown".to_string());
+                let provider = serving_provider.get().unwrap_or("unknown");
                 self.record_unknown_tool_outcome(
-                    &provider,
+                    provider,
                     &upstream_model,
                     UnknownToolOutcome::Repaired,
                 );
@@ -2774,7 +2149,6 @@ impl Gateway {
                 &response_id,
                 &finalized,
                 &tx,
-                &abort_token,
                 vision_session.as_deref(),
                 &mut current_messages,
                 roles,
@@ -2910,21 +2284,9 @@ impl Gateway {
             }
         });
         if is_incomplete {
-            self.send_event(&tx, incomplete_event(resource), &abort_token)
-                .await?;
+            self.send_event(&tx, incomplete_event(resource)).await?;
         } else {
-            self.send_event(&tx, completed_event(resource), &abort_token)
-                .await?;
-        }
-        // Gap 02: the terminal `response.completed`/`response.incomplete` has been
-        // emitted — stamp the `stream_end` phase. This is the clean-completion edge
-        // (the spawned closure's `guard.finalize` stamps `finalize` immediately after);
-        // a flow that errored/cancelled before here never reaches this `?`-guarded path,
-        // so `stream_end` stays `None` for it. Gated on `api_call_id` so the production
-        // hot path skips the call. The `?`s above mean we only reach here on a clean
-        // emit, which is exactly the semantics we want.
-        if let Some(api_call_id) = &api_call_id {
-            self.flow_store().stamp_stream_end(api_call_id);
+            self.send_event(&tx, completed_event(resource)).await?;
         }
         self.monitor.emit(response_id, MonitorEventKind::Completed);
         // F1c (finding #3): carry the terminal shape to the seam so the capture
@@ -3123,14 +2485,10 @@ impl Gateway {
     async fn next_upstream_chunk(
         stream: &mut crate::upstream::UpstreamStream,
         tx: &mpsc::Sender<SseEvent>,
-        // D6: the flow's kill token, composed with the `tx.closed()` hangup branch so a
-        // dashboard kill cancels the in-flight chunk read (499) just like a hang-up.
-        abort_token: &tokio_util::sync::CancellationToken,
     ) -> AppResult<Option<ChatCompletionChunk>> {
         tokio::select! {
             biased;
             _ = tx.closed() => Err(AppError::cancelled()),
-            _ = abort_token.cancelled() => Err(AppError::cancelled()),
             result = stream.next() => match result {
                 Some(chunk) => chunk.map(Some),
                 None => Ok(None),
@@ -3143,10 +2501,6 @@ impl Gateway {
         &self,
         response_id: &str,
         tx: &mpsc::Sender<SseEvent>,
-        // D6: the flow's kill token, composed with `tx.closed()` inside `send_event`
-        // so a dashboard kill cancels these terminal-item sends even under full-channel
-        // backpressure (no poll/select site here — the SEND is the only block point).
-        abort_token: &tokio_util::sync::CancellationToken,
         finalized: &FinalizedAssistantTurn,
         public_history: &mut Vec<ResponseItem>,
         response_output: &mut Vec<ResponseItem>,
@@ -3176,7 +2530,6 @@ impl Gateway {
                         target.output_index,
                         reasoning_text,
                     ),
-                    abort_token,
                 )
                 .await?;
             }
@@ -3186,12 +2539,8 @@ impl Gateway {
                     summary: summarize_response_item(&reasoning),
                     payload_preview: preview_json(&reasoning),
                 });
-            self.send_event(
-                tx,
-                output_item_done_event(reasoning, target.output_index),
-                abort_token,
-            )
-            .await?;
+            self.send_event(tx, output_item_done_event(reasoning, target.output_index))
+                .await?;
         }
         if let Some(message) = finalized.message_item.clone() {
             let target = event_state.target_for_item(&message);
@@ -3214,7 +2563,6 @@ impl Gateway {
                             target.output_index,
                             full_text.clone(),
                         ),
-                        abort_token,
                     )
                     .await?;
                     if finalized.content_part_emitted {
@@ -3225,7 +2573,6 @@ impl Gateway {
                                 target.output_index,
                                 full_text,
                             ),
-                            abort_token,
                         )
                         .await?;
                     }
@@ -3239,20 +2586,12 @@ impl Gateway {
                     summary: summarize_response_item(&message),
                     payload_preview: preview_json(&message),
                 });
-            self.send_event(
-                tx,
-                output_item_done_event(message, target.output_index),
-                abort_token,
-            )
-            .await?;
+            self.send_event(tx, output_item_done_event(message, target.output_index))
+                .await?;
         }
         if !finalized.refusal_text.is_empty() {
-            self.send_event(
-                tx,
-                refusal_done_event(finalized.refusal_text.clone()),
-                abort_token,
-            )
-            .await?;
+            self.send_event(tx, refusal_done_event(finalized.refusal_text.clone()))
+                .await?;
         }
         Ok(())
     }
@@ -3273,10 +2612,6 @@ impl Gateway {
         response_id: &str,
         finalized: &FinalizedAssistantTurn,
         tx: &mpsc::Sender<SseEvent>,
-        // D6: the flow's kill token, composed with `tx.closed()` here and forwarded to
-        // the server-tool executors (web search / vision) so a dashboard kill cancels a
-        // stuck tool call (499) the same as a hang-up.
-        abort_token: &tokio_util::sync::CancellationToken,
         vision_session: Option<&str>,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
@@ -3284,7 +2619,7 @@ impl Gateway {
         response_output: &mut Vec<ResponseItem>,
         event_state: &mut ResponseEventState,
     ) -> AppResult<()> {
-        if tx.is_closed() || abort_token.is_cancelled() {
+        if tx.is_closed() {
             return Err(AppError::cancelled());
         }
         let can_search = self.config.brave_api_key.is_some();
@@ -3323,7 +2658,6 @@ impl Gateway {
                             name.clone(),
                             arguments.clone(),
                         ),
-                        abort_token,
                     )
                     .await?;
                 }
@@ -3344,7 +2678,6 @@ impl Gateway {
                 self.send_event(
                     tx,
                     output_item_done_event(tool_call.public_item.clone(), target.output_index),
-                    abort_token,
                 )
                 .await?;
             }
@@ -3361,7 +2694,6 @@ impl Gateway {
                         tool_call,
                         vision_session,
                         tx,
-                        abort_token,
                         current_messages,
                         roles,
                     )
@@ -3372,7 +2704,6 @@ impl Gateway {
                         response_id,
                         tool_call,
                         tx,
-                        abort_token,
                         current_messages,
                         roles,
                         public_history,
@@ -3392,9 +2723,6 @@ impl Gateway {
         response_id: &str,
         tool_call: &ResolvedToolCall,
         tx: &mpsc::Sender<SseEvent>,
-        // D6: the flow's kill token, composed with this executor's `tx.closed()` checks
-        // so a dashboard kill cancels a stuck/slow Brave search (499) like a hang-up.
-        abort_token: &tokio_util::sync::CancellationToken,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
         public_history: &mut Vec<ResponseItem>,
@@ -3429,7 +2757,6 @@ impl Gateway {
         self.send_event(
             tx,
             output_item_added_event(partial, partial_target.output_index),
-            abort_token,
         )
         .await?;
 
@@ -3439,7 +2766,7 @@ impl Gateway {
                 phase: "provider_tool_running".to_string(),
                 detail: format!("web_search {query}"),
             });
-        if tx.is_closed() || abort_token.is_cancelled() {
+        if tx.is_closed() {
             return Err(AppError::cancelled());
         }
         // The search backend (Brave) has no internal timeout; without this
@@ -3449,8 +2776,6 @@ impl Gateway {
         let outcome: SearchOutcome = tokio::select! {
             biased;
             _ = tx.closed() => return Err(AppError::cancelled()),
-            // D6: a kill during the search cancels it (499), same as a hang-up.
-            _ = abort_token.cancelled() => return Err(AppError::cancelled()),
             result = timeout(self.config.request_timeout, self.search.search(&query)) => match result {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(err)) => SearchOutcome {
@@ -3481,7 +2806,6 @@ impl Gateway {
         self.send_event(
             tx,
             output_item_done_event(completed, completed_target.output_index),
-            abort_token,
         )
         .await?;
 
@@ -3517,7 +2841,6 @@ impl Gateway {
                     "results": result_items,
                 }),
             },
-            abort_token,
         )
         .await?;
         self.monitor
@@ -3562,9 +2885,6 @@ impl Gateway {
         tool_call: &ResolvedToolCall,
         vision_session: Option<&str>,
         tx: &mpsc::Sender<SseEvent>,
-        // D6: the flow's kill token, composed with this executor's `tx.closed()` checks
-        // so a dashboard kill cancels a stuck/slow vision call (499) like a hang-up.
-        abort_token: &tokio_util::sync::CancellationToken,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
     ) -> AppResult<()> {
@@ -3579,7 +2899,7 @@ impl Gateway {
         let session_id = vision_session.ok_or_else(|| {
             AppError::internal("analyzeImage dispatched without a vision session")
         })?;
-        if tx.is_closed() || abort_token.is_cancelled() {
+        if tx.is_closed() {
             return Err(AppError::cancelled());
         }
         let vision_request =
@@ -3608,8 +2928,6 @@ impl Gateway {
             tokio::select! {
                 biased;
                 _ = tx.closed() => return Err(AppError::cancelled()),
-                // D6: a kill during the vision call cancels it (499), same as a hang-up.
-                _ = abort_token.cancelled() => return Err(AppError::cancelled()),
                 result = timeout(self.config.request_timeout, self.vision.analyze(&vision_request)) => match result {
                     // Round-3 #3: redact the SUCCESS description before it is
                     // logged (monitor preview below) or injected as a tool
@@ -3769,237 +3087,11 @@ where
 /// timeline). Oversized string leaves are elided without cutting JSON syntax.
 const ITEM_PREVIEW_CHAR_LIMIT: usize = 64 * 1024;
 
-/// Character budget for the large request/upstream/final payload previews
-/// broadcast to the debug UI. Deliberately huge: the debug UI shows message
-/// text in full when the payload fits. Oversized payloads retain their complete
-/// messages[]/input[] structure while large string leaves carry explicit
-/// omission markers; previews are never cut into invalid JSON.
-const PAYLOAD_PREVIEW_CHAR_LIMIT: usize = 8 * 1024 * 1024;
-
 fn preview_json_limited<T>(value: &T, limit: usize) -> String
 where
     T: Serialize,
 {
     preview_json_limited_with_images(value, limit).text
-}
-
-#[derive(Debug)]
-struct JsonPreview {
-    text: String,
-    images: Vec<DebugEventImage>,
-    truncated: bool,
-    original_chars: usize,
-}
-
-fn preview_json_limited_with_images<T>(value: &T, limit: usize) -> JsonPreview
-where
-    T: Serialize,
-{
-    let mut images = Vec::new();
-    let mut value = match serde_json::to_value(value) {
-        Ok(value) => value,
-        Err(err) => {
-            let text = serde_json::to_string_pretty(&serde_json::json!({
-                "serialization_error": err.to_string(),
-            }))
-            .expect("serialization error diagnostic serializes");
-            return JsonPreview {
-                original_chars: text.chars().count(),
-                text,
-                images,
-                truncated: false,
-            };
-        }
-    };
-
-    // Collect image metadata before redaction, then ensure every candidate
-    // preview is derived from the same fully-redacted value.
-    collect_data_image_cards(&value, "$", &mut images);
-    crate::redaction::redact_image_uris_in_value(&mut value);
-    let original =
-        serde_json::to_string_pretty(&value).expect("serde_json::Value always serializes");
-    let original_chars = original.chars().count();
-    if original_chars <= limit {
-        return JsonPreview {
-            text: original,
-            images,
-            truncated: false,
-            original_chars,
-        };
-    }
-
-    // Reduce leaf text progressively while preserving the complete JSON
-    // structure. In particular, every messages[]/input[] entry survives; the UI
-    // can render an explicit per-leaf omission marker without inventing a
-    // syntactically valid prefix that silently loses later turns.
-    let leaf_caps = [
-        (limit / 4).max(64),
-        (limit / 16).max(64),
-        (limit / 64).max(64),
-        (limit / 256).max(64),
-        4 * 1024,
-        1024,
-        256,
-        64,
-    ];
-    let mut previous_cap = usize::MAX;
-    for cap in leaf_caps {
-        if cap >= previous_cap {
-            continue;
-        }
-        previous_cap = cap;
-        let mut candidate = value.clone();
-        elide_long_strings_in_value(&mut candidate, cap);
-        let Ok(rendered) = serde_json::to_string_pretty(&candidate) else {
-            continue;
-        };
-        if rendered.chars().count() <= limit {
-            return JsonPreview {
-                text: rendered,
-                images,
-                truncated: true,
-                original_chars,
-            };
-        }
-    }
-
-    // If object/array structure alone exceeds the budget, return a small VALID
-    // JSON diagnostic instead of cutting through JSON. The event's exact entry
-    // count lets the client reject this as structurally incomplete and fall
-    // back to another payload rather than presenting it as authoritative.
-    let text = serde_json::to_string_pretty(&serde_json::json!({
-        "_llmconduit_debug_preview": {
-            "omitted": true,
-            "reason": "JSON structure exceeds the debug preview budget",
-            "original_chars": original_chars,
-        }
-    }))
-    .expect("debug preview diagnostic serializes");
-    JsonPreview {
-        text,
-        images,
-        truncated: true,
-        original_chars,
-    }
-}
-
-/// Truncate every string LEAF longer than `cap` chars to `cap` chars plus a
-/// `… [+N chars]` marker, in place. Keys are left alone; only values shrink.
-fn elide_long_strings_in_value(value: &mut Value, cap: usize) {
-    match value {
-        Value::String(text) => {
-            let total = text.chars().count();
-            if total > cap {
-                let end = text
-                    .char_indices()
-                    .nth(cap)
-                    .map(|(index, _)| index)
-                    .unwrap_or(text.len());
-                let omitted = total - cap;
-                text.truncate(end);
-                text.push_str(&format!("… [+{omitted} chars]"));
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                elide_long_strings_in_value(item, cap);
-            }
-        }
-        Value::Object(map) => {
-            for (_, item) in map.iter_mut() {
-                elide_long_strings_in_value(item, cap);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-/// Collect debug-UI image metadata cards (mime/size/path) from a JSON value,
-/// WITHOUT copying the raw image bytes/URL (G4 round-4 #4). Read-only: the
-/// preview text redaction happens separately via `redact_image_uris_in_value`.
-fn collect_data_image_cards(value: &Value, path: &str, images: &mut Vec<DebugEventImage>) {
-    match value {
-        Value::String(text) => {
-            if let Some(image) = extract_data_image(text, path, images.len() + 1) {
-                images.push(image);
-            }
-        }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                collect_data_image_cards(item, &format!("{path}[{index}]"), images);
-            }
-        }
-        Value::Object(map) => {
-            for (key, item) in map.iter() {
-                collect_data_image_cards(item, &json_path_child(path, key), images);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn extract_data_image(value: &str, path: &str, index: usize) -> Option<DebugEventImage> {
-    // Case-insensitive `data:image/` prefix (the previous version missed
-    // uppercase `DATA:`). The card carries only descriptors — never the bytes.
-    // UTF-8-SAFE prefix check (round-5): `value` is untrusted request/response
-    // JSON, so a byte slice (`value[..11]`) could land mid-codepoint and panic;
-    // `as_bytes().get(..)` never panics and the prefix is pure ASCII.
-    if !value
-        .as_bytes()
-        .get(.."data:image/".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"))
-    {
-        return None;
-    }
-    let comma_index = value.find(',')?;
-    let header = &value["data:".len()..comma_index];
-    if !header
-        .split(';')
-        .any(|part| part.eq_ignore_ascii_case("base64"))
-    {
-        return None;
-    }
-    let mime_type = header
-        .split(';')
-        .next()
-        .filter(|part| part.to_ascii_lowercase().starts_with("image/"))?
-        .to_string();
-    Some(DebugEventImage {
-        id: format!("image-{index}"),
-        label: format!("image {index}"),
-        path: path.to_string(),
-        mime_type,
-        size_bytes: estimate_base64_payload_bytes(&value[comma_index + 1..]),
-    })
-}
-
-fn estimate_base64_payload_bytes(encoded: &str) -> Option<usize> {
-    let base64_len = encoded.chars().filter(|ch| !ch.is_whitespace()).count();
-    if base64_len == 0 {
-        return Some(0);
-    }
-    let padding = encoded
-        .chars()
-        .rev()
-        .filter(|ch| !ch.is_whitespace())
-        .take_while(|ch| *ch == '=')
-        .count()
-        .min(2);
-    Some((base64_len.saturating_mul(3) / 4).saturating_sub(padding))
-}
-
-fn json_path_child(parent: &str, key: &str) -> String {
-    if key
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        format!("{parent}.{key}")
-    } else {
-        format!(
-            "{parent}[{}]",
-            serde_json::to_string(key).unwrap_or_default()
-        )
-    }
 }
 
 fn summarize_response_item(item: &ResponseItem) -> String {
@@ -4130,12 +3222,12 @@ fn preview_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_data_image;
     use super::preview_json;
     use super::preview_json_limited_with_images;
     use super::preview_text;
     use super::trailing_tool_output_items;
     use crate::models::responses::ResponseItem;
+    use crate::monitor::extract_data_image;
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -4793,30 +3885,13 @@ fn response_item_event_id(item: &ResponseItem) -> Option<String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct AccumulatedUsage {
     input_tokens: i64,
     output_tokens: i64,
     total_tokens: i64,
-    /// Cache-read prompt tokens, or `None` until a chunk REPORTS a cached breakdown
-    /// (gap 07): an upstream that never sends `prompt_tokens_details` leaves this
-    /// `None` (UNAVAILABLE), distinct from a reported `Some(0)`. Once any chunk
-    /// reports it, subsequent chunks accumulate into the `Some`.
-    cached_input_tokens: Option<i64>,
-    /// Reasoning tokens, or `None` until a chunk reports reasoning details / a
-    /// top-level `reasoning_tokens` (gap 07) — UNAVAILABLE vs a reported `Some(0)`.
-    reasoning_output_tokens: Option<i64>,
-}
-
-/// Add an OPTIONAL reported sub-count into an accumulator slot that starts `None`
-/// (gap 07): `None + None = None` (still unreported), but ANY reported chunk promotes
-/// the slot to `Some` and sums subsequent reports. So the flow's cached/reasoning is
-/// UNAVAILABLE only when NO chunk ever reported it; a single reported `0` makes it a
-/// measured `Some(0)`, never collapsing back to unreported.
-fn accumulate_optional(slot: &mut Option<i64>, reported: Option<i64>) {
-    if let Some(value) = reported {
-        *slot = Some(slot.unwrap_or(0) + value);
-    }
+    cached_input_tokens: i64,
+    reasoning_output_tokens: i64,
 }
 
 impl AccumulatedUsage {
@@ -4824,30 +3899,15 @@ impl AccumulatedUsage {
         self.input_tokens += usage.prompt_tokens;
         self.output_tokens += usage.completion_tokens;
         self.total_tokens += usage.total_tokens;
-        accumulate_optional(
-            &mut self.cached_input_tokens,
-            usage.prompt_tokens_details.map(|d| d.cached_tokens),
-        );
+        self.cached_input_tokens += usage
+            .prompt_tokens_details
+            .map(|d| d.cached_tokens)
+            .unwrap_or(0);
         let reasoning_tokens = usage
             .completion_tokens_details
             .map(|d| d.reasoning_tokens)
             .or(usage.reasoning_tokens);
-        accumulate_optional(&mut self.reasoning_output_tokens, reasoning_tokens);
-    }
-
-    /// D3: the running cumulative-so-far as a dashboard [`FlowUsage`] — the
-    /// `turn_base` captured at the START of each turn. Adding a within-turn chunk's
-    /// (already-cumulative) usage to this base gives the flow's CURRENT total
-    /// without double-counting prior turns. The OPTIONAL `cached`/`reasoning` carry
-    /// the gap-07 UNAVAILABLE-vs-reported distinction straight through.
-    fn snapshot(&self) -> crate::dashboard_flow::FlowUsage {
-        crate::dashboard_flow::FlowUsage {
-            prompt: self.input_tokens,
-            completion: self.output_tokens,
-            total: self.total_tokens,
-            cached: self.cached_input_tokens,
-            reasoning: self.reasoning_output_tokens,
-        }
+        self.reasoning_output_tokens += reasoning_tokens.unwrap_or(0);
     }
 
     fn into_response_usage(self) -> Option<ResponseUsage> {
@@ -4858,52 +3918,13 @@ impl AccumulatedUsage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             total_tokens: self.total_tokens,
-            // The CLIENT-facing canonical `ResponseUsage` keeps its integer-only shape
-            // (gap 07's UNAVAILABLE distinction is a dashboard concern, not a client
-            // contract change): an unreported cached/reasoning class projects to `0` here.
             input_tokens_details: Some(ResponseInputTokensDetails {
-                cached_tokens: self.cached_input_tokens.unwrap_or(0),
+                cached_tokens: self.cached_input_tokens,
             }),
             output_tokens_details: Some(ResponseOutputTokensDetails {
-                reasoning_tokens: self.reasoning_output_tokens.unwrap_or(0),
+                reasoning_tokens: self.reasoning_output_tokens,
             }),
         })
-    }
-}
-
-/// D3: combine the turn's CUMULATIVE base (`accumulated_usage.snapshot()` captured
-/// at turn start) with a within-turn usage chunk to get the flow's CURRENT total.
-/// OpenAI usage chunks are cumulative WITHIN a turn, so we add the chunk to the base
-/// of PRIOR turns — never accumulate chunk-over-chunk (that double-counts). Maps the
-/// `ChunkUsage` fields exactly as [`AccumulatedUsage::add`] does (nested cached /
-/// reasoning details, with the top-level `reasoning_tokens` fallback).
-fn flow_usage_from_base_and_chunk(
-    base: crate::dashboard_flow::FlowUsage,
-    chunk: &ChunkUsage,
-) -> crate::dashboard_flow::FlowUsage {
-    // Gap 07: a chunk reports cached/reasoning only when the upstream sent the detail
-    // block. `None` here means UNAVAILABLE for THIS chunk — it folds into the base via
-    // `accumulate_optional`, so the running total stays `None` until SOME chunk reports
-    // the class (then it is a measured `Some`, incl. a reported `0`).
-    let cached = chunk
-        .prompt_tokens_details
-        .as_ref()
-        .map(|d| d.cached_tokens);
-    let reasoning = chunk
-        .completion_tokens_details
-        .as_ref()
-        .map(|d| d.reasoning_tokens)
-        .or(chunk.reasoning_tokens);
-    let mut cached_total = base.cached;
-    accumulate_optional(&mut cached_total, cached);
-    let mut reasoning_total = base.reasoning;
-    accumulate_optional(&mut reasoning_total, reasoning);
-    crate::dashboard_flow::FlowUsage {
-        prompt: base.prompt + chunk.prompt_tokens,
-        completion: base.completion + chunk.completion_tokens,
-        total: base.total + chunk.total_tokens,
-        cached: cached_total,
-        reasoning: reasoning_total,
     }
 }
 

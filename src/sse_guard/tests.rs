@@ -19,9 +19,8 @@ fn frame(data: &str) -> String {
 // `buf = carry ++ chunk` (and the old adapter `Bytes::copy_from_slice`). The
 // genuine reject-path guard is the crate's single allocator probe, which observes
 // EVERY heap allocation by SIZE regardless of which API made it and records the
-// largest one on the arming thread while a guarded region is active. Now shared
-// crate-wide (see `crate::test_alloc_probe`) so `dashboard_flow::capture_body` can
-// reuse the same single `#[global_allocator]`.
+// largest one on the arming thread while a guarded region is active. It lives in
+// `crate::test_alloc_probe`, the crate's single `#[global_allocator]`.
 use crate::test_alloc_probe as alloc_probe;
 
 // --- Boundary-detection internals (white-box: pokes module-private items) ---

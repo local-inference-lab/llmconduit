@@ -1,4 +1,6 @@
+use crate::models::chat::ChatCompletionRequest;
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -7,14 +9,11 @@ use std::time::UNIX_EPOCH;
 use tokio::sync::broadcast;
 
 const DEBUG_PROTOCOL_VERSION: u32 = 2;
-/// 30-minute history TTL. Also reused as the dashboard FlowStore per-record TTL
-/// (D1) so the two stores share one retention value rather than inventing a
-/// second.
-pub(crate) const DEBUG_HISTORY_RETENTION_MS: u128 = 30 * 60 * 1000;
+/// 30-minute history TTL.
+const DEBUG_HISTORY_RETENTION_MS: u128 = 30 * 60 * 1000;
 const REQUEST_TEXT_CHAR_LIMIT: usize = 128 * 1024;
 /// Shared 512-entry cap for monitor records and per-record timeline events.
-/// Also reused as the dashboard FlowStore record cap (D1).
-pub(crate) const REQUEST_EVENT_LIMIT: usize = 512;
+const REQUEST_EVENT_LIMIT: usize = 512;
 /// Aggregate payload-preview budget retained for one request. The latest
 /// previews remain available for transcript reconstruction while older bodies
 /// are explicitly marked as omitted instead of allowing a multi-round request
@@ -50,8 +49,9 @@ pub enum MonitorEventKind {
         payload_entry_count: usize,
         images: Vec<DebugEventImage>,
     },
+    /// One chat POST sent upstream. The hub numbers these per response, so the
+    /// event itself carries no index.
     UpstreamRequest {
-        request_index: usize,
         message_count: usize,
         prompt_chars: usize,
         payload_preview: String,
@@ -89,11 +89,10 @@ pub enum MonitorEventKind {
         phase: String,
         detail: String,
     },
-    /// D3: cumulative token usage for the flow, emitted on each usage-bearing
+    /// Cumulative token usage for the flow, emitted on each usage-bearing
     /// upstream chunk. The values are the flow's RUNNING CUMULATIVE total (the turn
     /// base plus the within-turn cumulative chunk), not an increment — so a
-    /// multi-chunk turn reports the latest total, not a sum. Also written to the
-    /// FlowStore record.
+    /// multi-chunk turn reports the latest total, not a sum.
     Usage {
         prompt: i64,
         completion: i64,
@@ -302,6 +301,14 @@ pub struct MonitorHub {
     state: Arc<Mutex<MonitorState>>,
 }
 
+impl std::fmt::Debug for MonitorHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonitorHub")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct MonitorState {
     history_limit: usize,
@@ -316,6 +323,9 @@ struct DebugRequestRecord {
     events: VecDeque<DebugTimelineEvent>,
     current_event_sequence: u64,
     current_payload_sequence: u64,
+    /// Number of `UpstreamRequest` events applied to this record. The next one
+    /// is reported as round `upstream_request_count + 1`.
+    upstream_request_count: usize,
     active_function_call_id: Option<String>,
     pending_output_backslash: bool,
 }
@@ -356,20 +366,6 @@ impl MonitorHub {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
-    }
-
-    /// The monitor's current event sequence — the transcript domain's per-domain
-    /// cursor (D5). The D5 5 s coordinated snapshot reads this so a cut records which
-    /// monitor sequence it was consistent with (AGENTS.md: per-domain `{domain, seq}`
-    /// cursors, never a single global watermark). `0` on a disabled hub.
-    pub fn last_sequence(&self) -> u64 {
-        if !self.enabled {
-            return 0;
-        }
-        self.state
-            .lock()
-            .expect("monitor state lock poisoned")
-            .last_sequence
     }
 
     pub fn emit(&self, response_id: impl Into<String>, kind: MonitorEventKind) {
@@ -631,7 +627,6 @@ impl MonitorState {
                 messages
             }
             MonitorEventKind::UpstreamRequest {
-                request_index,
                 message_count,
                 prompt_chars,
                 payload_preview,
@@ -641,14 +636,19 @@ impl MonitorState {
             } => {
                 let mut messages = Vec::new();
                 self.ensure_record_message(&event.response_id, event.timestamp_ms, &mut messages);
+                let round = self
+                    .record_mut(&event.response_id)
+                    .map(|record| {
+                        record.upstream_request_count += 1;
+                        record.upstream_request_count
+                    })
+                    .unwrap_or(1);
                 self.push_timeline_event_with_images(
                     &event.response_id,
                     event.sequence,
                     event.timestamp_ms,
                     "upstream_request",
-                    format!(
-                        "round={request_index} messages={message_count} prompt_chars={prompt_chars}"
-                    ),
+                    format!("round={round} messages={message_count} prompt_chars={prompt_chars}"),
                     Some(payload_preview.clone()),
                     DebugPayloadMetadata {
                         truncated: *payload_truncated,
@@ -999,6 +999,7 @@ impl MonitorState {
             events: VecDeque::new(),
             current_event_sequence: event.sequence,
             current_payload_sequence: 0,
+            upstream_request_count: 0,
             active_function_call_id: None,
             pending_output_backslash: false,
         });
@@ -1047,6 +1048,7 @@ impl MonitorState {
             events: VecDeque::new(),
             current_event_sequence: self.last_sequence,
             current_payload_sequence: 0,
+            upstream_request_count: 0,
             active_function_call_id: None,
             pending_output_backslash: false,
         });
@@ -1490,6 +1492,307 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// The [`MonitorEventKind::UpstreamRequest`] event for one chat POST, built
+/// from the request body that goes on the wire.
+pub(crate) fn upstream_request_event(request: &ChatCompletionRequest) -> MonitorEventKind {
+    let preview = preview_json_limited_with_images(request, PAYLOAD_PREVIEW_CHAR_LIMIT);
+    MonitorEventKind::UpstreamRequest {
+        message_count: request.messages.len(),
+        prompt_chars: request
+            .messages
+            .iter()
+            .map(|message| {
+                message.role.chars().count()
+                    + message
+                        .name
+                        .as_ref()
+                        .map(|name| name.chars().count())
+                        .unwrap_or(0)
+                    + message
+                        .tool_call_id
+                        .as_ref()
+                        .map(|call_id| call_id.chars().count())
+                        .unwrap_or(0)
+                    + message
+                        .reasoning_content
+                        .as_ref()
+                        .map(|text| text.chars().count())
+                        .unwrap_or(0)
+                    + message
+                        .content
+                        .as_ref()
+                        .map(|content| content.to_string().chars().count())
+                        .unwrap_or(0)
+                    + message
+                        .tool_calls
+                        .as_ref()
+                        .map(|tool_calls| {
+                            tool_calls
+                                .iter()
+                                .map(|tool_call| {
+                                    serde_json::to_string(tool_call)
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .count()
+                                })
+                                .sum::<usize>()
+                        })
+                        .unwrap_or(0)
+            })
+            .sum::<usize>()
+            + request
+                .tools
+                .as_ref()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .map(|tool| {
+                            serde_json::to_string(tool)
+                                .unwrap_or_default()
+                                .chars()
+                                .count()
+                        })
+                        .sum::<usize>()
+                })
+                .unwrap_or(0)
+            + request
+                .extra_body
+                .values()
+                .map(|value| value.to_string().chars().count())
+                .sum::<usize>(),
+        payload_preview: preview.text,
+        payload_truncated: preview.truncated,
+        payload_original_chars: preview.original_chars,
+        images: preview.images,
+    }
+}
+
+/// Character budget for the large request/upstream/final payload previews
+/// broadcast to the debug UI. Deliberately huge: the debug UI shows message
+/// text in full when the payload fits. Oversized payloads retain their complete
+/// messages[]/input[] structure while large string leaves carry explicit
+/// omission markers; previews are never cut into invalid JSON.
+pub(crate) const PAYLOAD_PREVIEW_CHAR_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct JsonPreview {
+    pub(crate) text: String,
+    pub(crate) images: Vec<DebugEventImage>,
+    pub(crate) truncated: bool,
+    pub(crate) original_chars: usize,
+}
+
+pub(crate) fn preview_json_limited_with_images<T>(value: &T, limit: usize) -> JsonPreview
+where
+    T: Serialize,
+{
+    let mut images = Vec::new();
+    let mut value = match serde_json::to_value(value) {
+        Ok(value) => value,
+        Err(err) => {
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                "serialization_error": err.to_string(),
+            }))
+            .expect("serialization error diagnostic serializes");
+            return JsonPreview {
+                original_chars: text.chars().count(),
+                text,
+                images,
+                truncated: false,
+            };
+        }
+    };
+
+    // Collect image metadata before redaction, then ensure every candidate
+    // preview is derived from the same fully-redacted value.
+    collect_data_image_cards(&value, "$", &mut images);
+    crate::redaction::redact_image_uris_in_value(&mut value);
+    let original =
+        serde_json::to_string_pretty(&value).expect("serde_json::Value always serializes");
+    let original_chars = original.chars().count();
+    if original_chars <= limit {
+        return JsonPreview {
+            text: original,
+            images,
+            truncated: false,
+            original_chars,
+        };
+    }
+
+    // Reduce leaf text progressively while preserving the complete JSON
+    // structure. In particular, every messages[]/input[] entry survives; the UI
+    // can render an explicit per-leaf omission marker without inventing a
+    // syntactically valid prefix that silently loses later turns.
+    let leaf_caps = [
+        (limit / 4).max(64),
+        (limit / 16).max(64),
+        (limit / 64).max(64),
+        (limit / 256).max(64),
+        4 * 1024,
+        1024,
+        256,
+        64,
+    ];
+    let mut previous_cap = usize::MAX;
+    for cap in leaf_caps {
+        if cap >= previous_cap {
+            continue;
+        }
+        previous_cap = cap;
+        let mut candidate = value.clone();
+        elide_long_strings_in_value(&mut candidate, cap);
+        let Ok(rendered) = serde_json::to_string_pretty(&candidate) else {
+            continue;
+        };
+        if rendered.chars().count() <= limit {
+            return JsonPreview {
+                text: rendered,
+                images,
+                truncated: true,
+                original_chars,
+            };
+        }
+    }
+
+    // If object/array structure alone exceeds the budget, return a small VALID
+    // JSON diagnostic instead of cutting through JSON. The event's exact entry
+    // count lets the client reject this as structurally incomplete and fall
+    // back to another payload rather than presenting it as authoritative.
+    let text = serde_json::to_string_pretty(&serde_json::json!({
+        "_llmconduit_debug_preview": {
+            "omitted": true,
+            "reason": "JSON structure exceeds the debug preview budget",
+            "original_chars": original_chars,
+        }
+    }))
+    .expect("debug preview diagnostic serializes");
+    JsonPreview {
+        text,
+        images,
+        truncated: true,
+        original_chars,
+    }
+}
+
+/// Truncate every string LEAF longer than `cap` chars to `cap` chars plus a
+/// `… [+N chars]` marker, in place. Keys are left alone; only values shrink.
+fn elide_long_strings_in_value(value: &mut Value, cap: usize) {
+    match value {
+        Value::String(text) => {
+            let total = text.chars().count();
+            if total > cap {
+                let end = text
+                    .char_indices()
+                    .nth(cap)
+                    .map(|(index, _)| index)
+                    .unwrap_or(text.len());
+                let omitted = total - cap;
+                text.truncate(end);
+                text.push_str(&format!("… [+{omitted} chars]"));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                elide_long_strings_in_value(item, cap);
+            }
+        }
+        Value::Object(map) => {
+            for (_, item) in map.iter_mut() {
+                elide_long_strings_in_value(item, cap);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Collect debug-UI image metadata cards (mime/size/path) from a JSON value,
+/// WITHOUT copying the raw image bytes/URL (G4 round-4 #4). Read-only: the
+/// preview text redaction happens separately via `redact_image_uris_in_value`.
+fn collect_data_image_cards(value: &Value, path: &str, images: &mut Vec<DebugEventImage>) {
+    match value {
+        Value::String(text) => {
+            if let Some(image) = extract_data_image(text, path, images.len() + 1) {
+                images.push(image);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_data_image_cards(item, &format!("{path}[{index}]"), images);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter() {
+                collect_data_image_cards(item, &json_path_child(path, key), images);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+pub(crate) fn extract_data_image(value: &str, path: &str, index: usize) -> Option<DebugEventImage> {
+    // Case-insensitive `data:image/` prefix (the previous version missed
+    // uppercase `DATA:`). The card carries only descriptors — never the bytes.
+    // UTF-8-SAFE prefix check (round-5): `value` is untrusted request/response
+    // JSON, so a byte slice (`value[..11]`) could land mid-codepoint and panic;
+    // `as_bytes().get(..)` never panics and the prefix is pure ASCII.
+    if !value
+        .as_bytes()
+        .get(.."data:image/".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:image/"))
+    {
+        return None;
+    }
+    let comma_index = value.find(',')?;
+    let header = &value["data:".len()..comma_index];
+    if !header
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        return None;
+    }
+    let mime_type = header
+        .split(';')
+        .next()
+        .filter(|part| part.to_ascii_lowercase().starts_with("image/"))?
+        .to_string();
+    Some(DebugEventImage {
+        id: format!("image-{index}"),
+        label: format!("image {index}"),
+        path: path.to_string(),
+        mime_type,
+        size_bytes: estimate_base64_payload_bytes(&value[comma_index + 1..]),
+    })
+}
+
+fn estimate_base64_payload_bytes(encoded: &str) -> Option<usize> {
+    let base64_len = encoded.chars().filter(|ch| !ch.is_whitespace()).count();
+    if base64_len == 0 {
+        return Some(0);
+    }
+    let padding = encoded
+        .chars()
+        .rev()
+        .filter(|ch| !ch.is_whitespace())
+        .take_while(|ch| *ch == '=')
+        .count()
+        .min(2);
+    Some((base64_len.saturating_mul(3) / 4).saturating_sub(padding))
+}
+
+fn json_path_child(parent: &str, key: &str) -> String {
+    if key
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        format!("{parent}.{key}")
+    } else {
+        format!(
+            "{parent}[{}]",
+            serde_json::to_string(key).unwrap_or_default()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DEBUG_HISTORY_RETENTION_MS;
@@ -1891,7 +2194,6 @@ mod tests {
         hub.emit(
             "resp_boundary",
             MonitorEventKind::UpstreamRequest {
-                request_index: 1,
                 message_count: 0,
                 prompt_chars: 0,
                 payload_preview: "{\"messages\":[]}".to_string(),
