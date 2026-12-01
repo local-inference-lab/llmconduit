@@ -1,8 +1,40 @@
+mod common;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::Request;
+use common::ChunkThenPendingUpstream;
+use common::FloodThenParkUpstream;
+use common::MockSearch;
+use common::MockUpstream;
+use common::NotifyOnDrop;
+use common::PendingChunkUpstream;
+use common::SharedBuffer;
+use common::base_request;
+use common::chat_completion_sse_body;
+use common::collect_stream;
+use common::content_chunk;
+use common::debug_terminal;
+use common::debug_usage;
+use common::done_items;
+use common::event_names;
+use common::finish_chunk;
+use common::legacy_function_call_chunk;
+use common::nested_thinking_chunk;
+use common::parse_anthropic_sse_events;
+use common::parse_chat_sse_events;
+use common::parse_responses_sse_events;
+use common::reasoning_chunk;
+use common::test_config;
+use common::test_gateway;
+use common::test_gateway_with_config;
+use common::test_gateway_with_raw_output;
+use common::test_gateway_with_upstream_client;
+use common::tool_call_chunk;
+use common::usage_chunk;
+use common::usage_chunk_with_details;
+use common::user_message;
 use futures::StreamExt;
-use futures::stream;
 use llmconduit::config::Config;
 use llmconduit::config::FallbackUpstreamConfig;
 use llmconduit::config::UpstreamConfig;
@@ -13,9 +45,6 @@ use llmconduit::models::chat::ChatCompletionRequest;
 use llmconduit::models::chat::ChatDelta;
 use llmconduit::models::chat::ChatFunctionCall;
 use llmconduit::models::chat::ChatToolCall;
-use llmconduit::models::chat::ChunkUsage;
-use llmconduit::models::chat::CompletionTokensDetails;
-use llmconduit::models::chat::PromptTokensDetails;
 use llmconduit::models::responses::ContentItem;
 use llmconduit::models::responses::NamespaceToolSpec;
 use llmconduit::models::responses::ReasoningSummaryItem;
@@ -24,16 +53,12 @@ use llmconduit::models::responses::ResponsesRequest;
 use llmconduit::models::responses::ToolSpec;
 use llmconduit::monitor::MonitorHub;
 use llmconduit::raw::RawOutput;
-use llmconduit::search::SearchClient;
 use llmconduit::upstream::UpstreamClient;
 use llmconduit::upstream::UpstreamModelEntry;
 use llmconduit::upstream::UpstreamStream;
 use pretty_assertions::assert_eq;
 use serde_json::Map as JsonMap;
 use serde_json::json;
-use std::collections::VecDeque;
-use std::io;
-use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::Mutex;
@@ -47,343 +72,6 @@ use wiremock::matchers::body_partial_json;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
-
-/// Queue of canned chunk-streams: each inner `Vec` is one response's chunk
-/// sequence (or per-chunk error), popped front-to-back across upstream calls.
-type CannedResponses =
-    Arc<Mutex<VecDeque<Vec<Result<ChatCompletionChunk, llmconduit::error::AppError>>>>>;
-
-#[derive(Clone, Default)]
-struct MockUpstream {
-    requests: Arc<Mutex<Vec<ChatCompletionRequest>>>,
-    responses: CannedResponses,
-    supported_models: Arc<Mutex<Vec<String>>>,
-    supported_model_queries: Arc<Mutex<usize>>,
-    /// Per-model finalization policies (effort/family/kwargs), built from the
-    /// test config by the gateway harness so the mock's leaf-mirror applies the
-    /// SAME profile kwargs the production leaf would (T1). Empty by default
-    /// (most tests don't assert kwargs).
-    finalization_policies: Arc<StdMutex<llmconduit::upstream::BackendFinalizationPolicies>>,
-    token_count: Arc<Mutex<Option<u64>>>,
-}
-
-impl MockUpstream {
-    async fn push_response(
-        &self,
-        chunks: Vec<Result<ChatCompletionChunk, llmconduit::error::AppError>>,
-    ) {
-        self.responses.lock().await.push_back(chunks);
-    }
-
-    async fn set_token_count(&self, count: Option<u64>) {
-        *self.token_count.lock().await = count;
-    }
-
-    /// Set the finalization policies built from the test config, so the mock's
-    /// leaf-mirror applies the same profile/family/effort kwargs the production
-    /// leaf would (T1).
-    fn set_finalization_policies(
-        &self,
-        policies: llmconduit::upstream::BackendFinalizationPolicies,
-    ) {
-        *self.finalization_policies.lock().expect("policies lock") = policies;
-    }
-
-    async fn requests(&self) -> Vec<ChatCompletionRequest> {
-        self.requests.lock().await.clone()
-    }
-
-    async fn set_supported_models<I, S>(&self, models: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        *self.supported_models.lock().await = models.into_iter().map(Into::into).collect();
-    }
-
-    async fn supported_model_queries(&self) -> usize {
-        *self.supported_model_queries.lock().await
-    }
-}
-
-#[async_trait]
-impl UpstreamClient for MockUpstream {
-    async fn stream_chat_completion(
-        &self,
-        backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<UpstreamStream, llmconduit::error::AppError> {
-        // Mirror the production leaf so the recorded request reflects what the
-        // backend would actually receive: per-model `upstream_chat_kwargs` +
-        // `template_family` + effort (clamp/map) + family `chat_template_kwargs`
-        // are applied HERE (T1 moved profile resolution from the engine to the
-        // leaf). Empty policies → the unmapped/clamp path; the per-model
-        // reasoning_effort_map is exercised against the real leaf in
-        // port_config.rs. Tests asserting a RAW pre-leaf `reasoning_effort` rely
-        // on non-family models where the leaf is a no-op on that field.
-        let mut backend = backend.clone();
-        let policies = self
-            .finalization_policies
-            .lock()
-            .expect("policies lock")
-            .clone();
-        llmconduit::upstream::finalize_request_for_backend(&mut backend, &policies);
-        self.requests.lock().await.push(backend.request.clone());
-        let chunks = self
-            .responses
-            .lock()
-            .await
-            .pop_front()
-            .expect("queued upstream response");
-        Ok(Box::pin(stream::iter(chunks)))
-    }
-
-    async fn list_models(&self) -> Result<reqwest::Response, llmconduit::error::AppError> {
-        Err(llmconduit::error::AppError::internal("unused in this test"))
-    }
-
-    async fn count_tokens(
-        &self,
-        backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<Option<u64>, llmconduit::error::AppError> {
-        let mut backend = backend.clone();
-        let policies = self
-            .finalization_policies
-            .lock()
-            .expect("policies lock")
-            .clone();
-        llmconduit::upstream::finalize_request_for_backend(&mut backend, &policies);
-        self.requests.lock().await.push(backend.request);
-        Ok(*self.token_count.lock().await)
-    }
-
-    async fn supported_model_catalog(
-        &self,
-    ) -> Result<Vec<UpstreamModelEntry>, llmconduit::error::AppError> {
-        let mut query_count = self.supported_model_queries.lock().await;
-        *query_count += 1;
-        Ok(self
-            .supported_models
-            .lock()
-            .await
-            .iter()
-            .map(|id| UpstreamModelEntry {
-                id: id.clone(),
-                context_limit: None,
-            })
-            .collect())
-    }
-}
-
-#[derive(Clone)]
-struct PendingChunkUpstream {
-    requests: Arc<Mutex<Vec<ChatCompletionRequest>>>,
-    stream_polled: Arc<Notify>,
-    stream_dropped: Arc<Notify>,
-}
-
-impl PendingChunkUpstream {
-    fn new() -> Self {
-        Self {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            stream_polled: Arc::new(Notify::new()),
-            stream_dropped: Arc::new(Notify::new()),
-        }
-    }
-
-    async fn requests(&self) -> Vec<ChatCompletionRequest> {
-        self.requests.lock().await.clone()
-    }
-}
-
-struct NotifyOnDrop {
-    notify: Arc<Notify>,
-}
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        self.notify.notify_waiters();
-    }
-}
-
-#[async_trait]
-impl UpstreamClient for PendingChunkUpstream {
-    async fn stream_chat_completion(
-        &self,
-        backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<UpstreamStream, llmconduit::error::AppError> {
-        self.requests.lock().await.push(backend.request.clone());
-        let stream_polled = Arc::clone(&self.stream_polled);
-        let stream_dropped = Arc::clone(&self.stream_dropped);
-        let stream = async_stream::stream! {
-            let _drop_guard = NotifyOnDrop {
-                notify: stream_dropped,
-            };
-            stream_polled.notify_waiters();
-            std::future::pending::<()>().await;
-            yield Ok(content_chunk("chat-1", "unreachable"));
-        };
-        Ok(Box::pin(stream))
-    }
-
-    async fn list_models(&self) -> Result<reqwest::Response, llmconduit::error::AppError> {
-        Err(llmconduit::error::AppError::internal("unused in this test"))
-    }
-
-    async fn supported_model_catalog(
-        &self,
-    ) -> Result<Vec<UpstreamModelEntry>, llmconduit::error::AppError> {
-        Ok(vec![UpstreamModelEntry {
-            id: "glm-5.1".to_string(),
-            context_limit: None,
-        }])
-    }
-}
-
-/// Like [`PendingChunkUpstream`] but YIELDS a canned prefix of chunks first, THEN
-/// parks forever — so a test can drive real usage upserts (D3) before triggering a
-/// midstream cancel. `stream_polled` fires once the canned chunks are exhausted and
-/// the stream is parked; `stream_dropped` fires when the client drops the stream.
-#[derive(Clone)]
-struct ChunkThenPendingUpstream {
-    requests: Arc<Mutex<Vec<ChatCompletionRequest>>>,
-    prefix: Arc<Vec<ChatCompletionChunk>>,
-    stream_polled: Arc<Notify>,
-    stream_dropped: Arc<Notify>,
-}
-
-impl ChunkThenPendingUpstream {
-    fn new(prefix: Vec<ChatCompletionChunk>) -> Self {
-        Self {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            prefix: Arc::new(prefix),
-            stream_polled: Arc::new(Notify::new()),
-            stream_dropped: Arc::new(Notify::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl UpstreamClient for ChunkThenPendingUpstream {
-    async fn stream_chat_completion(
-        &self,
-        backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<UpstreamStream, llmconduit::error::AppError> {
-        self.requests.lock().await.push(backend.request.clone());
-        let prefix = Arc::clone(&self.prefix);
-        let stream_polled = Arc::clone(&self.stream_polled);
-        let stream_dropped = Arc::clone(&self.stream_dropped);
-        let stream = async_stream::stream! {
-            let _drop_guard = NotifyOnDrop { notify: stream_dropped };
-            for chunk in prefix.iter() {
-                yield Ok(chunk.clone());
-            }
-            // Canned chunks exhausted; signal and park so the client can cancel.
-            stream_polled.notify_waiters();
-            std::future::pending::<()>().await;
-            yield Ok(content_chunk("chat-1", "unreachable"));
-        };
-        Ok(Box::pin(stream))
-    }
-
-    async fn list_models(&self) -> Result<reqwest::Response, llmconduit::error::AppError> {
-        Err(llmconduit::error::AppError::internal("unused in this test"))
-    }
-
-    async fn supported_model_catalog(
-        &self,
-    ) -> Result<Vec<UpstreamModelEntry>, llmconduit::error::AppError> {
-        Ok(vec![UpstreamModelEntry {
-            id: "glm-5.1".to_string(),
-            context_limit: None,
-        }])
-    }
-}
-
-/// Yields a FLOOD of content chunks (enough that their fan-out of SSE events
-/// overflows the engine's 128-slot channel) then parks. A client that never
-/// drains the channel forces the engine to block INSIDE `send_event`'s
-/// `tx.send().await` — exercising the mid-SEND cancellation path (D3 R1 #1),
-/// distinct from `ChunkThenPendingUpstream` whose cancel lands while the engine
-/// is parked in `next_upstream_chunk`'s `tx.closed()` select. `yielded` counts
-/// chunks handed to the engine; on the current-thread test runtime it freezes
-/// EXACTLY when the engine blocks on a full channel (no other task can run while
-/// the test loops), giving a deterministic "engine is mid-send" signal with no
-/// sleep.
-#[derive(Clone)]
-struct FloodThenParkUpstream {
-    flood: usize,
-    yielded: Arc<std::sync::atomic::AtomicUsize>,
-    stream_dropped: Arc<Notify>,
-}
-
-impl FloodThenParkUpstream {
-    fn new(flood: usize) -> Self {
-        Self {
-            flood,
-            yielded: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            stream_dropped: Arc::new(Notify::new()),
-        }
-    }
-}
-
-#[async_trait]
-impl UpstreamClient for FloodThenParkUpstream {
-    async fn stream_chat_completion(
-        &self,
-        _backend: &llmconduit::upstream::BackendChatRequest,
-    ) -> Result<UpstreamStream, llmconduit::error::AppError> {
-        let flood = self.flood;
-        let yielded = Arc::clone(&self.yielded);
-        let stream_dropped = Arc::clone(&self.stream_dropped);
-        let stream = async_stream::stream! {
-            let _drop_guard = NotifyOnDrop { notify: stream_dropped };
-            for i in 0..flood {
-                yielded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                yield Ok(content_chunk("chat-1", &format!("tok{i} ")));
-            }
-            // Flood exhausted (only reached if the client kept draining); park so a
-            // late cancel still has a stream to drop.
-            std::future::pending::<()>().await;
-            yield Ok(content_chunk("chat-1", "unreachable"));
-        };
-        Ok(Box::pin(stream))
-    }
-
-    async fn list_models(&self) -> Result<reqwest::Response, llmconduit::error::AppError> {
-        Err(llmconduit::error::AppError::internal("unused in this test"))
-    }
-
-    async fn supported_model_catalog(
-        &self,
-    ) -> Result<Vec<UpstreamModelEntry>, llmconduit::error::AppError> {
-        Ok(vec![UpstreamModelEntry {
-            id: "glm-5.1".to_string(),
-            context_limit: None,
-        }])
-    }
-}
-
-#[derive(Clone, Default)]
-struct MockSearch {
-    queries: Arc<Mutex<Vec<String>>>,
-}
-
-#[async_trait]
-impl SearchClient for MockSearch {
-    async fn search(
-        &self,
-        query: &str,
-    ) -> Result<llmconduit::search::SearchOutcome, llmconduit::error::AppError> {
-        self.queries.lock().await.push(query.to_string());
-        Ok(llmconduit::search::SearchOutcome {
-            formatted: format!("Search result for {query}"),
-            sources: vec![llmconduit::search::SearchSource {
-                title: format!("Result for {query}"),
-                url: "https://example.com/result".to_string(),
-            }],
-        })
-    }
-}
 
 #[tokio::test]
 async fn streams_function_call_turn() {
@@ -658,7 +346,14 @@ async fn uses_configured_upstream_model_override() {
     upstream
         .push_response(vec![
             Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk("chat-1", 12, 5, 17, Some(3), Some(2))),
+            Ok(usage_chunk_with_details(
+                "chat-1",
+                12,
+                5,
+                17,
+                Some(3),
+                Some(2),
+            )),
         ])
         .await;
     let gateway = test_gateway_with_config(
@@ -1045,7 +740,14 @@ async fn returns_final_usage_on_response_completed() {
     upstream
         .push_response(vec![
             Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk("chat-1", 12, 5, 17, Some(3), Some(2))),
+            Ok(usage_chunk_with_details(
+                "chat-1",
+                12,
+                5,
+                17,
+                Some(3),
+                Some(2),
+            )),
         ])
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
@@ -1528,7 +1230,7 @@ async fn web_search_preserves_parallel_tool_calls_across_rounds() {
         }];
         let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
         assert!(event_names(&events).contains(&"response.completed"));
-        assert_eq!(search.queries.lock().await.as_slice(), &["weather seattle"]);
+        assert_eq!(search.queries().await.as_slice(), &["weather seattle"]);
         let requests = upstream.requests().await;
         assert_eq!(requests.len(), 2);
         assert!(
@@ -1601,7 +1303,7 @@ async fn hides_web_search_loop_and_sends_tool_result_to_next_round() {
     });
     assert!(ws_done.is_some(), "expected a web_search_call done event");
     assert_eq!(
-        search.queries.lock().await.as_slice(),
+        search.queries().await.as_slice(),
         &["weather seattle".to_string()]
     );
 
@@ -1807,7 +1509,7 @@ async fn web_search_round_limit_withdraws_search_and_lets_the_model_answer() {
 
     let requests = upstream.requests().await;
     assert_eq!(requests.len(), 6, "five search rounds and one answer round");
-    assert_eq!(search.queries.lock().await.len(), 5);
+    assert_eq!(search.queries().await.len(), 5);
     for request in &requests[..5] {
         assert_eq!(offered_tool_names(request), ["echo", "web_search"]);
     }
@@ -1853,7 +1555,7 @@ async fn web_search_round_limit_is_capped_at_the_hard_ceiling() {
 
     let requests = upstream.requests().await;
     assert_eq!(requests.len(), 26, "25 search rounds and one answer round");
-    assert_eq!(search.queries.lock().await.len(), 25);
+    assert_eq!(search.queries().await.len(), 25);
     assert!(requests[24].tools.is_some());
     assert_eq!(requests[25].tools, None);
 }
@@ -1874,7 +1576,7 @@ async fn web_search_call_after_the_round_limit_runs_no_search() {
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
     assert!(event_names(&events).contains(&"response.failed"));
     assert_eq!(
-        search.queries.lock().await.len(),
+        search.queries().await.len(),
         5,
         "no search may run after the round limit"
     );
@@ -3907,67 +3609,6 @@ async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
     assert_eq!(tool_msgs.len(), 3);
 }
 
-/// Like [`test_gateway`] but accepts any upstream trait object, so a test can
-/// drive the engine with a parking mock.
-fn test_gateway_with_upstream_client(upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
-    let config = test_config();
-    Arc::new(Gateway::new(
-        config,
-        upstream,
-        Arc::new(MockSearch::default()),
-        MonitorHub::new(128),
-        None,
-    ))
-}
-
-/// The latest cumulative usage the debug hub retains, as
-/// `(prompt, completion, total, cached, reasoning)`.
-fn debug_usage(gateway: &Gateway) -> Option<(i64, i64, i64, i64, i64)> {
-    gateway
-        .debug_snapshot()
-        .messages
-        .into_iter()
-        .filter_map(|message| match message {
-            llmconduit::monitor::DebugWsMessage::Usage {
-                prompt,
-                completion,
-                total,
-                cached,
-                reasoning,
-                ..
-            } => Some((prompt, completion, total, cached, reasoning)),
-            _ => None,
-        })
-        .next_back()
-}
-
-/// Poll the debug hub until its request leaves `Running` (the spawned `run_turn`
-/// reports its terminal in a separate task), returning the terminal status and
-/// error, or panic on timeout.
-async fn debug_terminal(
-    gateway: &Gateway,
-) -> (llmconduit::monitor::DebugRequestStatus, Option<String>) {
-    for _ in 0..1000 {
-        let terminal = gateway
-            .debug_snapshot()
-            .messages
-            .into_iter()
-            .find_map(|message| match message {
-                llmconduit::monitor::DebugWsMessage::RequestStatus { status, error, .. }
-                    if status != llmconduit::monitor::DebugRequestStatus::Running =>
-                {
-                    Some((status, error))
-                }
-                _ => None,
-            });
-        if let Some(terminal) = terminal {
-            return terminal;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("the debug hub never recorded a terminal status");
-}
-
 #[tokio::test]
 async fn debug_usage_reports_chunk_totals() {
     // A clean stream with a single cumulative usage chunk: the usage reported to
@@ -3976,7 +3617,14 @@ async fn debug_usage_reports_chunk_totals() {
     upstream
         .push_response(vec![
             Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk("chat-1", 100, 40, 140, Some(10), Some(7))),
+            Ok(usage_chunk_with_details(
+                "chat-1",
+                100,
+                40,
+                140,
+                Some(10),
+                Some(7),
+            )),
         ])
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
@@ -4002,10 +3650,10 @@ async fn debug_usage_does_not_double_count_cumulative_chunks() {
         .push_response(vec![
             Ok(content_chunk("chat-1", "Hel")),
             // cumulative usage grows across chunks within the SAME turn:
-            Ok(usage_chunk("chat-1", 100, 10, 110, None, None)),
+            Ok(usage_chunk("chat-1", 100, 10, 110)),
             Ok(content_chunk("chat-1", "lo")),
-            Ok(usage_chunk("chat-1", 100, 25, 125, None, None)),
-            Ok(usage_chunk("chat-1", 100, 40, 140, None, None)),
+            Ok(usage_chunk("chat-1", 100, 25, 125)),
+            Ok(usage_chunk("chat-1", 100, 40, 140)),
         ])
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
@@ -4052,7 +3700,7 @@ async fn midstream_client_hangup_drops_upstream_and_keeps_last_usage() {
     // hub records the disconnect and RETAINS the last reported cumulative usage.
     let upstream = ChunkThenPendingUpstream::new(vec![
         content_chunk("chat-1", "Hel"),
-        usage_chunk("chat-1", 100, 20, 120, Some(5), None),
+        usage_chunk_with_details("chat-1", 100, 20, 120, Some(5), None),
     ]);
     let stream_polled = upstream.stream_polled.notified();
     let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
@@ -4163,369 +3811,6 @@ async fn client_hangup_during_blocked_send_drops_upstream() {
             Some("client disconnected".to_string())
         )
     );
-}
-
-fn test_gateway(upstream: MockUpstream, search: MockSearch) -> Arc<Gateway> {
-    test_gateway_with_config(upstream, search, test_config())
-}
-
-fn test_gateway_with_raw_output(
-    upstream: MockUpstream,
-    search: MockSearch,
-    raw_output: RawOutput,
-) -> Arc<Gateway> {
-    test_gateway_with_config_and_raw_output(upstream, search, test_config(), Some(raw_output))
-}
-
-fn test_gateway_with_config(
-    upstream: MockUpstream,
-    search: MockSearch,
-    config: Config,
-) -> Arc<Gateway> {
-    test_gateway_with_config_and_raw_output(upstream, search, config, None)
-}
-
-fn test_gateway_with_config_and_raw_output(
-    upstream: MockUpstream,
-    search: MockSearch,
-    config: Config,
-    raw_output: Option<RawOutput>,
-) -> Arc<Gateway> {
-    // Build the leaf finalization policies from the test config so the mock's
-    // leaf-mirror applies the SAME profile/family/effort kwargs the production
-    // leaf would (T1 moved profile resolution from the engine to the leaf).
-    upstream.set_finalization_policies(
-        llmconduit::upstream::BackendFinalizationPolicies::from_config(&config),
-    );
-    Arc::new(Gateway::new(
-        config,
-        Arc::new(upstream),
-        Arc::new(search),
-        MonitorHub::new(128),
-        raw_output,
-    ))
-}
-
-fn test_config() -> Config {
-    Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
-        brave_api_key: Some("test-key".to_string()),
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
-    }
-}
-
-fn base_request(input: Vec<ResponseItem>) -> ResponsesRequest {
-    ResponsesRequest {
-        model: "glm-5.1".to_string(),
-        instructions: String::new(),
-        input,
-        tools: Vec::new(),
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
-        reasoning: Some(llmconduit::models::responses::ReasoningRequest {
-            effort: Some("medium".to_string()),
-            summary: None,
-        }),
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
-    }
-}
-
-fn user_message(text: &str) -> ResponseItem {
-    ResponseItem::Message {
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText {
-            text: text.to_string(),
-        }],
-        phase: None,
-    }
-}
-
-fn content_chunk(id: &str, content: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: Some(content.to_string()),
-                reasoning_content: None,
-                tool_calls: None,
-                function_call: None,
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: None,
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
-fn reasoning_chunk(id: &str, reasoning: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: Some(reasoning.to_string()),
-                tool_calls: None,
-                function_call: None,
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: None,
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
-fn nested_thinking_chunk(id: &str, thinking: &str, signature: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: None,
-                tool_calls: None,
-                function_call: None,
-                refusal: None,
-                extra: std::collections::BTreeMap::from([(
-                    "thinking".to_string(),
-                    json!({
-                        "content": thinking,
-                        "signature": signature
-                    }),
-                )]),
-            },
-            finish_reason: None,
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
-fn tool_call_chunk(id: &str, call_id: &str, name: &str, arguments: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: None,
-                tool_calls: Some(vec![ChatToolCall {
-                    id: Some(call_id.to_string()),
-                    index: Some(0),
-                    kind: "function".to_string(),
-                    function: ChatFunctionCall {
-                        name: Some(name.to_string()),
-                        arguments: Some(serde_json::Value::String(arguments.to_string())),
-                    },
-                }]),
-                function_call: None,
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: Some("tool_calls".to_string()),
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
-fn legacy_function_call_chunk(id: &str, name: &str, arguments: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: None,
-                tool_calls: None,
-                function_call: Some(ChatFunctionCall {
-                    name: Some(name.to_string()),
-                    arguments: Some(serde_json::Value::String(arguments.to_string())),
-                }),
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: Some("function_call".to_string()),
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
-fn usage_chunk(
-    id: &str,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    total_tokens: u64,
-    cached_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        usage: Some(ChunkUsage {
-            prompt_tokens: prompt_tokens.try_into().expect("prompt_tokens fits in i64"),
-            completion_tokens: completion_tokens
-                .try_into()
-                .expect("completion_tokens fits in i64"),
-            total_tokens: total_tokens.try_into().expect("total_tokens fits in i64"),
-            reasoning_tokens: None,
-            prompt_tokens_details: cached_tokens.map(|cached_tokens| PromptTokensDetails {
-                cached_tokens: cached_tokens as i64,
-            }),
-            completion_tokens_details: reasoning_tokens.map(|reasoning_tokens| {
-                CompletionTokensDetails {
-                    reasoning_tokens: reasoning_tokens as i64,
-                }
-            }),
-        }),
-        choices: Vec::new(),
-    }
-}
-
-async fn collect_stream(
-    stream: tokio_stream::wrappers::ReceiverStream<llmconduit::engine::SseEvent>,
-) -> Vec<serde_json::Value> {
-    stream
-        .map(|event| {
-            let mut value = event.data;
-            if let serde_json::Value::Object(map) = &mut value {
-                map.insert("_event".to_string(), serde_json::Value::String(event.event));
-            }
-            value
-        })
-        .collect()
-        .await
-}
-
-struct SharedBuffer(Arc<StdMutex<Vec<u8>>>);
-
-impl Write for SharedBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("buffer lock poisoned"))?
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn event_names(events: &[serde_json::Value]) -> Vec<&str> {
-    events
-        .iter()
-        .map(|event| {
-            event["_event"]
-                .as_str()
-                .expect("event name should be present")
-        })
-        .collect()
-}
-
-fn done_items(events: &[serde_json::Value]) -> Vec<ResponseItem> {
-    events
-        .iter()
-        .filter(|event| event["_event"] == "response.output_item.done")
-        .map(|event| serde_json::from_value(event["item"].clone()).expect("response item"))
-        .collect()
-}
-
-fn parse_anthropic_sse_events(body: &str) -> Vec<serde_json::Value> {
-    body.split("\n\n")
-        .filter_map(|block| {
-            block.lines().find_map(|line| {
-                line.strip_prefix("data: ")
-                    .map(|data| serde_json::from_str(data).expect("valid Anthropic SSE JSON"))
-            })
-        })
-        .collect()
-}
-
-/// Parse a raw `/v1/responses` streaming SSE body into its `data:` JSON
-/// payloads (each payload's own `"type"` field mirrors the frame's `event:`
-/// line, so callers filter on `event["type"]`).
-fn parse_responses_sse_events(body: &str) -> Vec<serde_json::Value> {
-    body.split("\n\n")
-        .filter_map(|block| {
-            block.lines().find_map(|line| {
-                line.strip_prefix("data: ")
-                    .map(|data| serde_json::from_str(data).expect("valid Responses SSE JSON"))
-            })
-        })
-        .collect()
-}
-
-fn parse_chat_sse_events(body: &str) -> Vec<serde_json::Value> {
-    body.split("\n\n")
-        .filter_map(|block| {
-            block.lines().find_map(|line| {
-                line.strip_prefix("data: ").and_then(|data| {
-                    (data != "[DONE]")
-                        .then(|| serde_json::from_str(data).expect("valid Chat SSE JSON"))
-                })
-            })
-        })
-        .collect()
-}
-
-fn chat_completion_sse_body(chunks: &[serde_json::Value]) -> String {
-    let mut body = String::new();
-    for chunk in chunks {
-        body.push_str("data: ");
-        body.push_str(&serde_json::to_string(chunk).expect("serialize chat chunk"));
-        body.push_str("\n\n");
-    }
-    body.push_str("data: [DONE]\n\n");
-    body
 }
 
 /// Task 0B1: prove the conformance harness is reachable from THIS integration
@@ -5333,7 +4618,14 @@ async fn chat_completions_returns_non_streaming_json() {
     upstream
         .push_response(vec![
             Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk("chat-1", 12, 5, 17, Some(3), Some(2))),
+            Ok(usage_chunk_with_details(
+                "chat-1",
+                12,
+                5,
+                17,
+                Some(3),
+                Some(2),
+            )),
         ])
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -5534,7 +4826,7 @@ async fn chat_completions_streams_openai_sse() {
         .push_response(vec![
             Ok(content_chunk("chat-1", "Hello")),
             Ok(content_chunk("chat-1", " there")),
-            Ok(usage_chunk("chat-1", 12, 5, 17, None, None)),
+            Ok(usage_chunk("chat-1", 12, 5, 17)),
         ])
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -5691,7 +4983,7 @@ async fn chat_completions_web_search_remains_a_client_function() {
                     serde_json::from_str::<serde_json::Value>(arguments).unwrap()
                 );
             }
-            assert!(search.queries.lock().await.is_empty());
+            assert!(search.queries().await.is_empty());
             let requests = upstream.requests().await;
             assert_eq!(requests.len(), 1);
             let tools = requests[0].tools.as_ref().unwrap();
@@ -5898,7 +5190,7 @@ async fn anthropic_messages_streams_text_response() {
         .push_response(vec![
             Ok(content_chunk("chat-1", "Hello")),
             Ok(content_chunk("chat-1", " there")),
-            Ok(usage_chunk("chat-1", 12, 5, 17, Some(3), None)),
+            Ok(usage_chunk_with_details("chat-1", 12, 5, 17, Some(3), None)),
         ])
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -6934,7 +6226,7 @@ async fn anthropic_client_tool_named_web_search_is_handed_to_the_client() {
         assert_eq!(tools[0].function.name, "web_search");
         assert_eq!(tools[0].function.parameters, Some(schema.clone()));
         assert!(
-            search.queries.lock().await.is_empty(),
+            search.queries().await.is_empty(),
             "stream={stream}: the search backend must not run a client tool"
         );
         assert!(!text.contains("server_tool_use"), "stream={stream}: {text}");
@@ -9130,27 +8422,6 @@ async fn client_tool_arguments_streamed_before_name_are_all_emitted() {
 // Tool-call rounds that are cut short or discarded.
 // ===========================================================================
 
-/// A chunk that carries only a finish reason.
-fn finish_chunk(id: &str, finish_reason: &str) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: None,
-                tool_calls: None,
-                function_call: None,
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: Some(finish_reason.to_string()),
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
 /// One upstream round: some text, then a call to `tool` whose arguments stop in
 /// the middle of the JSON, ended by `finish_reason`.
 fn cut_off_tool_call_round(
@@ -9367,7 +8638,7 @@ async fn web_search_call_cut_off_by_the_token_limit_runs_no_search() {
         events.last().expect("terminal event")["_event"],
         "response.incomplete"
     );
-    assert!(search.queries.lock().await.is_empty());
+    assert!(search.queries().await.is_empty());
     assert!(
         !done_items(&events)
             .iter()
