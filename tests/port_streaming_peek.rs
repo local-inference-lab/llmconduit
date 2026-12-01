@@ -47,7 +47,7 @@
 
 mod common;
 
-use common::MockSearch;
+use common::gateway;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -73,14 +73,9 @@ use tower::ServiceExt;
 /// `common::test_gateway` is fixed to `MockUpstream`), reusing the standard
 /// `common::test_config`.
 fn gateway_with_upstream<U: UpstreamClient + 'static>(upstream: U) -> Arc<Gateway> {
-    let config = common::test_config();
-    Arc::new(Gateway::new(
-        config,
-        Arc::new(upstream),
-        Arc::new(MockSearch::default()),
-        MonitorHub::disabled(),
-        None,
-    ))
+    gateway()
+        .monitor(MonitorHub::disabled())
+        .build_with_client(Arc::new(upstream))
 }
 
 // --------------------------------------------------------------------------

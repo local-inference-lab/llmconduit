@@ -20,7 +20,9 @@ use common::debug_terminal;
 use common::debug_usage;
 use common::done_items;
 use common::event_names;
+use common::fallback_upstream_config;
 use common::finish_chunk;
+use common::gateway;
 use common::parse_anthropic_sse_events;
 use common::parse_chat_sse_events;
 use common::parse_responses_sse_events;
@@ -28,13 +30,13 @@ use common::reasoning_chunk;
 use common::test_config;
 use common::test_gateway;
 use common::test_gateway_with_config;
-use common::test_gateway_with_raw_output;
-use common::test_gateway_with_upstream_client;
 use common::text_response;
 use common::tool_call_delta_chunk;
 use common::tool_call_response;
+use common::upstream_config;
 use common::usage_chunk_with_details;
 use common::user_message;
+use common::v1_url;
 use futures::StreamExt;
 use llmconduit::config::Config;
 use llmconduit::config::FallbackUpstreamConfig;
@@ -47,7 +49,6 @@ use llmconduit::models::responses::ReasoningSummaryItem;
 use llmconduit::models::responses::ResponseItem;
 use llmconduit::models::responses::ResponsesRequest;
 use llmconduit::models::responses::ToolSpec;
-use llmconduit::monitor::MonitorHub;
 use llmconduit::raw::RawOutput;
 use llmconduit::upstream::UpstreamClient;
 use llmconduit::upstream::UpstreamModelEntry;
@@ -83,9 +84,6 @@ async fn streams_function_call_turn() {
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = ResponsesRequest {
-        model: "glm-5.1".to_string(),
-        instructions: String::new(),
-        input: vec![user_message("hello")],
         tools: vec![ToolSpec::Function {
             name: "echo".to_string(),
             description: "Echo back a value".to_string(),
@@ -96,27 +94,8 @@ async fn streams_function_call_turn() {
                 "required": ["value"]
             }),
         }],
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
         reasoning: None,
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
+        ..base_request(vec![user_message("hello")])
     };
 
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream"));
@@ -157,11 +136,9 @@ async fn raw_output_observes_gateway_sse_deltas() {
         )
         .await;
     let buffer = Arc::new(StdMutex::new(Vec::new()));
-    let gateway = test_gateway_with_raw_output(
-        upstream,
-        MockSearch::default(),
-        RawOutput::new(SharedBuffer(Arc::clone(&buffer))),
-    );
+    let gateway = gateway()
+        .raw_output(RawOutput::new(SharedBuffer(Arc::clone(&buffer))))
+        .build(upstream);
 
     let request = base_request(vec![user_message("hello")]);
     let _events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
@@ -349,33 +326,9 @@ async fn uses_configured_upstream_model_override() {
         upstream.clone(),
         MockSearch::default(),
         Config {
-            native_apis: Vec::new(),
-            discovery: Default::default(),
-            bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-            upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-            upstream_api_key: None,
             upstream_model: Some("grok-4".to_string()),
-            system_prompt_prefix: None,
-            upstream_request_log_path: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstreams: Vec::new(),
-            fallback_upstreams: Vec::new(),
-            strict_routing: false,
-            upstream_probe_interval_secs: 5,
-            model_profiles: std::collections::BTreeMap::new(),
-            model_routes: Vec::new(),
-            template_family: None,
-            brave_base_url: "https://example.com/".parse().expect("url"),
             brave_api_key: None,
-            brave_max_results: 5,
-            request_timeout: std::time::Duration::from_secs(30),
-            connect_timeout_secs: 10,
-            max_web_search_rounds: 5,
-            flatten_content: true,
-            debug_log_max_age_hours: None,
-            min_completion_tokens: 4096,
-            max_sse_frame_bytes: 8 * 1024 * 1024,
-            max_request_body_bytes: 10 * 1024 * 1024,
+            ..test_config()
         },
     );
 
@@ -432,33 +385,8 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
         upstream.clone(),
         MockSearch::default(),
         Config {
-            native_apis: Vec::new(),
-            discovery: Default::default(),
-            bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-            upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-            upstream_api_key: None,
             upstream_model: Some("alias-from-config".to_string()),
-            system_prompt_prefix: None,
-            upstream_request_log_path: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstreams: Vec::new(),
-            fallback_upstreams: Vec::new(),
-            strict_routing: false,
-            upstream_probe_interval_secs: 5,
-            model_profiles: std::collections::BTreeMap::new(),
-            model_routes: Vec::new(),
-            template_family: None,
-            brave_base_url: "https://example.com/".parse().expect("url"),
-            brave_api_key: Some("test-key".to_string()),
-            brave_max_results: 5,
-            request_timeout: std::time::Duration::from_secs(30),
-            connect_timeout_secs: 10,
-            max_web_search_rounds: 5,
-            flatten_content: true,
-            debug_log_max_age_hours: None,
-            min_completion_tokens: 4096,
-            max_sse_frame_bytes: 8 * 1024 * 1024,
-            max_request_body_bytes: 10 * 1024 * 1024,
+            ..test_config()
         },
     );
 
@@ -587,19 +515,12 @@ async fn assert_model_catalog_follows_probes(routing: bool) {
 
     let mut config = test_config();
     config.strict_routing = true;
-    config.upstream_base_url = format!("{}/v1/", server.uri()).parse().unwrap();
+    config.upstream_base_url = v1_url(&server.uri());
     if routing {
-        config.upstreams = vec![UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "swappable".to_string(),
-            upstream_base_url: config.upstream_base_url.clone(),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        }];
+        config.upstreams = vec![upstream_config(
+            "swappable",
+            config.upstream_base_url.clone(),
+        )];
     }
     let (app, gateway) = llmconduit::build_app_with_gateway(config).await;
     let listed_models = || async {
@@ -1012,36 +933,13 @@ async fn forwards_configured_upstream_chat_kwargs() {
         upstream.clone(),
         MockSearch::default(),
         Config {
-            native_apis: Vec::new(),
-            discovery: Default::default(),
-            bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-            upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-            upstream_api_key: None,
             upstream_model: Some("GLM-5.1".to_string()),
-            system_prompt_prefix: None,
-            upstream_request_log_path: None,
             upstream_chat_kwargs: JsonMap::from_iter([(
                 "clear_thinking".to_string(),
                 json!(false),
             )]),
-            upstreams: Vec::new(),
-            fallback_upstreams: Vec::new(),
-            strict_routing: false,
-            upstream_probe_interval_secs: 5,
-            model_profiles: std::collections::BTreeMap::new(),
-            model_routes: Vec::new(),
-            template_family: None,
-            brave_base_url: "https://example.com/".parse().expect("url"),
             brave_api_key: None,
-            brave_max_results: 5,
-            request_timeout: std::time::Duration::from_secs(30),
-            connect_timeout_secs: 10,
-            max_web_search_rounds: 5,
-            flatten_content: true,
-            debug_log_max_age_hours: None,
-            min_completion_tokens: 4096,
-            max_sse_frame_bytes: 8 * 1024 * 1024,
-            max_request_body_bytes: 10 * 1024 * 1024,
+            ..test_config()
         },
     );
 
@@ -1071,19 +969,6 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
         upstream.clone(),
         MockSearch::default(),
         Config {
-            native_apis: Vec::new(),
-            discovery: Default::default(),
-            bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-            upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            system_prompt_prefix: None,
-            upstream_request_log_path: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstreams: Vec::new(),
-            fallback_upstreams: Vec::new(),
-            strict_routing: false,
-            upstream_probe_interval_secs: 5,
             model_profiles: std::collections::BTreeMap::from([(
                 "Kimi-K2.6".to_string(),
                 llmconduit::config::ModelProfile {
@@ -1099,19 +984,8 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
                     ..Default::default()
                 },
             )]),
-            model_routes: Vec::new(),
-            template_family: None,
-            brave_base_url: "https://example.com/".parse().expect("url"),
             brave_api_key: None,
-            brave_max_results: 5,
-            request_timeout: std::time::Duration::from_secs(30),
-            connect_timeout_secs: 10,
-            max_web_search_rounds: 5,
-            flatten_content: true,
-            debug_log_max_age_hours: None,
-            min_completion_tokens: 4096,
-            max_sse_frame_bytes: 8 * 1024 * 1024,
-            max_request_body_bytes: 10 * 1024 * 1024,
+            ..test_config()
         },
     );
 
@@ -2177,16 +2051,10 @@ async fn fallback_models_endpoint_filters_to_provider_model_override() {
         .await;
 
     let mut config = test_config();
-    config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
+    config.upstream_base_url = v1_url(&primary.uri());
     config.fallback_upstreams = vec![FallbackUpstreamConfig {
-        native_apis: Vec::new(),
-        name: "fallback".to_string(),
-        upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-        upstream_api_key: None,
         upstream_model: Some("fallback-model".to_string()),
-        exposed_model: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstream_request_log_path: None,
+        ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
     }];
 
     let app = llmconduit::build_app(config).await;
@@ -2245,17 +2113,11 @@ async fn fallback_models_endpoint_without_provider_model_override_passes_list_th
         .await;
 
     let mut config = test_config();
-    config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
-    config.fallback_upstreams = vec![FallbackUpstreamConfig {
-        native_apis: Vec::new(),
-        name: "fallback".to_string(),
-        upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        exposed_model: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstream_request_log_path: None,
-    }];
+    config.upstream_base_url = v1_url(&primary.uri());
+    config.fallback_upstreams = vec![fallback_upstream_config(
+        "fallback",
+        v1_url(&fallback.uri()),
+    )];
 
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -2299,33 +2161,9 @@ async fn proxies_models_endpoint_with_etag() {
         .await;
 
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
+        upstream_base_url: v1_url(&server.uri()),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -2371,33 +2209,10 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         .await;
 
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
+        upstream_base_url: v1_url(&server.uri()),
         upstream_api_key: Some("upstream-secret".to_string()),
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -2449,33 +2264,9 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         .await;
 
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
+        upstream_base_url: v1_url(&server.uri()),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -2530,33 +2321,9 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         .await;
 
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
+        upstream_base_url: v1_url(&server.uri()),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -2616,33 +2383,10 @@ async fn proxies_completions_endpoint_passthrough() {
         .await;
 
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
+        upstream_base_url: v1_url(&server.uri()),
         upstream_api_key: Some("upstream-secret".to_string()),
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -3387,9 +3131,19 @@ async fn merges_assistant_message_and_tool_call_into_single_upstream_message() {
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = ResponsesRequest {
-        model: "glm-5.1".to_string(),
         instructions: "You are helpful.".to_string(),
-        input: vec![
+        tools: vec![ToolSpec::Function {
+            name: "exec_command".to_string(),
+            description: "Run a command".to_string(),
+            strict: false,
+            parameters: json!({
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }),
+        }],
+        reasoning: None,
+        ..base_request(vec![
             user_message("explore the codebase"),
             // Assistant reasoning (from a previous turn)
             ResponseItem::Reasoning {
@@ -3424,38 +3178,7 @@ async fn merges_assistant_message_and_tool_call_into_single_upstream_message() {
                 call_id: "call_abc".to_string(),
                 output: json!("file1.rs\nfile2.rs"),
             },
-        ],
-        tools: vec![ToolSpec::Function {
-            name: "exec_command".to_string(),
-            description: "Run a command".to_string(),
-            strict: false,
-            parameters: json!({
-                "type": "object",
-                "properties": { "cmd": { "type": "string" } },
-                "required": ["cmd"]
-            }),
-        }],
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
-        reasoning: None,
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
+        ])
     };
 
     let _ = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
@@ -3491,9 +3214,23 @@ async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = ResponsesRequest {
-        model: "glm-5.1".to_string(),
         instructions: "You are helpful.".to_string(),
-        input: vec![
+        tools: vec![
+            ToolSpec::Function {
+                name: "read_file".to_string(),
+                description: "Read a file".to_string(),
+                strict: false,
+                parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+            },
+            ToolSpec::Function {
+                name: "grep".to_string(),
+                description: "Search".to_string(),
+                strict: false,
+                parameters: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
+            },
+        ],
+        reasoning: None,
+        ..base_request(vec![
             user_message("read two files"),
             // Three tool calls from the same assistant turn
             ResponseItem::FunctionCall {
@@ -3529,42 +3266,7 @@ async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
                 call_id: "call_3".to_string(),
                 output: json!("no matches"),
             },
-        ],
-        tools: vec![
-            ToolSpec::Function {
-                name: "read_file".to_string(),
-                description: "Read a file".to_string(),
-                strict: false,
-                parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
-            },
-            ToolSpec::Function {
-                name: "grep".to_string(),
-                description: "Search".to_string(),
-                strict: false,
-                parameters: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
-            },
-        ],
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
-        reasoning: None,
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
+        ])
     };
 
     let _ = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
@@ -3679,7 +3381,7 @@ async fn midstream_client_hangup_drops_upstream_and_keeps_last_usage() {
         usage_chunk_with_details("chat-1", 100, 20, 120, Some(5), None),
     ]);
     let stream_polled = upstream.stream_polled.notified();
-    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+    let gateway = gateway().build_with_client(Arc::new(upstream.clone()));
 
     let request = base_request(vec![user_message("count")]);
     let mut stream = gateway
@@ -3735,7 +3437,7 @@ async fn client_hangup_during_blocked_send_drops_upstream() {
     let flood = 300; // » the 128-slot channel, so the engine blocks on send.
     let upstream = FloodThenParkUpstream::new(flood);
     let yielded = Arc::clone(&upstream.yielded);
-    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+    let gateway = gateway().build_with_client(Arc::new(upstream.clone()));
 
     let request = base_request(vec![user_message("flood")]);
     // Hold the stream but NEVER poll it, so nothing drains the channel.
@@ -3861,36 +3563,13 @@ async fn explicit_upstreams_models_endpoint_returns_primary_union_and_hides_fall
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "first".to_string(),
-            upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
             fallback_upstreams: vec![FallbackUpstreamConfig {
-                native_apis: Vec::new(),
-                name: "fallback".to_string(),
-                upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-                upstream_api_key: None,
                 upstream_model: Some("fallback-only".to_string()),
-                exposed_model: None,
-                upstream_chat_kwargs: JsonMap::new(),
-                upstream_request_log_path: None,
+                ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
             }],
+            ..upstream_config("first", v1_url(&first.uri()))
         },
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "second".to_string(),
-            upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
+        upstream_config("second", v1_url(&second.uri())),
     ];
 
     let app = llmconduit::build_app(config).await;
@@ -3951,28 +3630,8 @@ async fn chat_completions_routes_normalized_model_to_first_matching_upstream() {
 
     let mut config = test_config();
     config.upstreams = vec![
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "first".to_string(),
-            upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "second".to_string(),
-            upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
+        upstream_config("first", v1_url(&first.uri())),
+        upstream_config("second", v1_url(&second.uri())),
     ];
 
     let app = llmconduit::build_app(config).await;
@@ -4050,28 +3709,8 @@ async fn chat_completions_defaults_missing_and_unavailable_models_to_first_upstr
 
     let mut config = test_config();
     config.upstreams = vec![
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "first".to_string(),
-            upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "second".to_string(),
-            upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
+        upstream_config("first", v1_url(&first.uri())),
+        upstream_config("second", v1_url(&second.uri())),
     ];
     let app = llmconduit::build_app(config).await;
 
@@ -4168,36 +3807,13 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "first".to_string(),
-            upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
             fallback_upstreams: vec![FallbackUpstreamConfig {
-                native_apis: Vec::new(),
-                name: "fallback".to_string(),
-                upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-                upstream_api_key: None,
                 upstream_model: Some("fallback-model".to_string()),
-                exposed_model: None,
-                upstream_chat_kwargs: JsonMap::new(),
-                upstream_request_log_path: None,
+                ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
             }],
+            ..upstream_config("first", v1_url(&first.uri()))
         },
-        UpstreamConfig {
-            native_apis: Vec::new(),
-            load_balance_group: None,
-            name: "second".to_string(),
-            upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
-            fallback_upstreams: Vec::new(),
-        },
+        upstream_config("second", v1_url(&second.uri())),
     ];
 
     let app = llmconduit::build_app(config).await;
@@ -4283,24 +3899,12 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
 
     let mut config = test_config();
     config.upstreams = vec![UpstreamConfig {
-        native_apis: Vec::new(),
-        load_balance_group: None,
-        name: "first".to_string(),
-        upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstream_request_log_path: None,
         fallback_upstreams: vec![FallbackUpstreamConfig {
-            native_apis: Vec::new(),
-            name: "fallback".to_string(),
-            upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-            upstream_api_key: None,
             upstream_model: Some("z-ai/glm-5.1".to_string()),
             exposed_model: Some("GLM-5.1".to_string()),
-            upstream_chat_kwargs: JsonMap::new(),
-            upstream_request_log_path: None,
+            ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
         }],
+        ..upstream_config("first", v1_url(&first.uri()))
     }];
 
     let app = llmconduit::build_app(config).await;
@@ -4410,15 +4014,10 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
         .await;
 
     let mut config = test_config();
-    config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
+    config.upstream_base_url = v1_url(&primary.uri());
     config.upstream_model = Some("primary-model".to_string());
     config.fallback_upstreams = vec![FallbackUpstreamConfig {
-        native_apis: Vec::new(),
-        name: "fallback".to_string(),
-        upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-        upstream_api_key: None,
         upstream_model: Some("fallback-model".to_string()),
-        exposed_model: None,
         upstream_chat_kwargs: JsonMap::from_iter([
             (
                 "provider".to_string(),
@@ -4435,7 +4034,7 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
                 }),
             ),
         ]),
-        upstream_request_log_path: None,
+        ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
     }];
     config.model_profiles = std::collections::BTreeMap::from([(
         "client-model".to_string(),
@@ -5903,13 +5502,9 @@ async fn internal_error_detail_never_reaches_a_client_body() {
     for strict_routing in [true, false] {
         let mut config = test_config();
         config.strict_routing = strict_routing;
-        let gateway = Arc::new(Gateway::new(
-            config,
-            Arc::new(InternalErrorUpstream),
-            Arc::new(MockSearch::default()),
-            MonitorHub::new(128),
-            None,
-        ));
+        let gateway = gateway()
+            .config(config)
+            .build_with_client(Arc::new(InternalErrorUpstream));
         let app = llmconduit::build_app_from_gateway(gateway);
         let messages = json!({
             "model": "glm-5.1",
@@ -6840,41 +6435,12 @@ async fn cancels_mid_stream_when_client_disconnects() {
     let upstream = PendingChunkUpstream::new();
     let stream_polled = upstream.stream_polled.notified();
     let config = Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: JsonMap::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     };
-    let gateway = Arc::new(Gateway::new(
-        config,
-        Arc::new(upstream.clone()),
-        Arc::new(MockSearch::default()),
-        MonitorHub::new(128),
-        None,
-    ));
+    let gateway = gateway()
+        .config(config)
+        .build_with_client(Arc::new(upstream.clone()));
 
     let request = base_request(vec![user_message("count")]);
     let mut stream = gateway.stream_responses(request).await.expect("stream");
@@ -6990,31 +6556,8 @@ async fn sse_responses_include_connection_keep_alive() {
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = ResponsesRequest {
-        model: "glm-5.1".to_string(),
-        instructions: String::new(),
-        input: vec![user_message("hi")],
-        tools: Vec::new(),
-        tool_choice: json!("auto"),
-        parallel_tool_calls: Some(true),
         reasoning: None,
-        thinking: None,
-        store: false,
-        stream: true,
-        include: Vec::new(),
-        service_tier: None,
-        prompt_cache_key: None,
-        text: None,
-        client_metadata: None,
-        previous_response_id: None,
-        temperature: None,
-        top_p: None,
-        max_output_tokens: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        truncation: None,
-        metadata: None,
-        stop: None,
-        extra_body: Default::default(),
+        ..base_request(vec![user_message("hi")])
     };
 
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -7785,7 +7328,7 @@ async fn e2a_request_intrinsic_400_leaves_no_state_structured_anthropic_error() 
         .await;
 
     let mut config = test_config();
-    config.upstream_base_url = format!("{}/v1/", server.uri()).parse().expect("url");
+    config.upstream_base_url = v1_url(&server.uri());
     let (app, _gateway) = llmconduit::build_app_with_gateway_and_options(
         config,
         None,
@@ -8064,7 +7607,7 @@ async fn e1_repair_round_is_cancellable_on_client_hangup() {
     // Clone the signal handles BEFORE moving the upstream into the gateway.
     let repair_polled = Arc::clone(&upstream.repair_polled);
     let repair_dropped = Arc::clone(&upstream.repair_dropped);
-    let gateway = test_gateway_with_upstream_client(Arc::new(upstream));
+    let gateway = gateway().build_with_client(Arc::new(upstream));
 
     let mut stream = gateway
         .stream_responses(base_request(vec![user_message("go")]))
@@ -8479,7 +8022,7 @@ async fn anthropic_client_disconnect_cancels_the_turn_while_reasoning_is_suppres
     let upstream = ChunkThenPendingUpstream::new(vec![reasoning_chunk("chat-1", "thinking")]);
     let stream_polled = upstream.stream_polled.notified();
     let stream_dropped = upstream.stream_dropped.notified();
-    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+    let gateway = gateway().build_with_client(Arc::new(upstream.clone()));
 
     let response = post_json(
         &gateway,
@@ -8509,7 +8052,7 @@ async fn chat_client_disconnect_cancels_the_turn_while_no_events_are_produced() 
     let upstream = PendingChunkUpstream::new();
     let stream_polled = upstream.stream_polled.notified();
     let stream_dropped = upstream.stream_dropped.notified();
-    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+    let gateway = gateway().build_with_client(Arc::new(upstream.clone()));
 
     let response = post_json(
         &gateway,

@@ -14,7 +14,9 @@ pub use sse::*;
 pub use upstream::*;
 
 use llmconduit::config::Config;
+use llmconduit::config::FallbackUpstreamConfig;
 use llmconduit::config::PersistedConfig;
+use llmconduit::config::UpstreamConfig;
 use llmconduit::engine::Gateway;
 use llmconduit::models::responses::ContentItem;
 use llmconduit::models::responses::ReasoningRequest;
@@ -24,6 +26,7 @@ use llmconduit::monitor::DebugRequestStatus;
 use llmconduit::monitor::DebugWsMessage;
 use llmconduit::monitor::MonitorHub;
 use llmconduit::raw::RawOutput;
+use llmconduit::search::SearchClient;
 use llmconduit::upstream::BackendFinalizationPolicies;
 use llmconduit::upstream::UpstreamClient;
 use serde_json::Map as JsonMap;
@@ -31,6 +34,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
+use url::Url;
 
 pub const TEST_IMAGE_DATA_URL: &str =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA=";
@@ -74,51 +78,114 @@ pub fn config_from_yaml(yaml: &str) -> Config {
     Config::from_persisted(&persisted).expect("resolve config")
 }
 
+/// The `/v1/` base URL of the server at `server_uri`.
+pub fn v1_url(server_uri: &str) -> Url {
+    format!("{server_uri}/v1/").parse().expect("url")
+}
+
+/// An `upstreams` entry with no model override, kwargs or fallbacks.
+pub fn upstream_config(name: &str, upstream_base_url: Url) -> UpstreamConfig {
+    UpstreamConfig {
+        name: name.to_string(),
+        load_balance_group: None,
+        upstream_base_url,
+        upstream_api_key: None,
+        upstream_model: None,
+        upstream_chat_kwargs: JsonMap::new(),
+        upstream_request_log_path: None,
+        native_apis: Vec::new(),
+        fallback_upstreams: Vec::new(),
+    }
+}
+
+/// A `fallback_upstreams` entry with no model override, alias or kwargs.
+pub fn fallback_upstream_config(name: &str, upstream_base_url: Url) -> FallbackUpstreamConfig {
+    FallbackUpstreamConfig {
+        name: name.to_string(),
+        upstream_base_url,
+        upstream_api_key: None,
+        upstream_model: None,
+        exposed_model: None,
+        upstream_chat_kwargs: JsonMap::new(),
+        upstream_request_log_path: None,
+        native_apis: Vec::new(),
+    }
+}
+
+/// Builds a [`Gateway`] over test doubles. Unset parts default to
+/// [`test_config`], a fresh [`MockSearch`], a recording debug hub and no raw
+/// output.
+pub struct GatewayBuilder {
+    config: Config,
+    search: Arc<dyn SearchClient>,
+    monitor: MonitorHub,
+    raw_output: Option<RawOutput>,
+}
+
+/// Start building a gateway.
+pub fn gateway() -> GatewayBuilder {
+    GatewayBuilder {
+        config: test_config(),
+        search: Arc::new(MockSearch::default()),
+        monitor: MonitorHub::new(128),
+        raw_output: None,
+    }
+}
+
+impl GatewayBuilder {
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn search(mut self, search: impl SearchClient + 'static) -> Self {
+        self.search = Arc::new(search);
+        self
+    }
+
+    /// Replace the debug hub, for example with `MonitorHub::disabled()`.
+    pub fn monitor(mut self, monitor: MonitorHub) -> Self {
+        self.monitor = monitor;
+        self
+    }
+
+    /// Mirror every streamed delta to `raw_output`.
+    pub fn raw_output(mut self, raw_output: RawOutput) -> Self {
+        self.raw_output = Some(raw_output);
+        self
+    }
+
+    /// A gateway over `upstream`, which records requests as finalized for
+    /// this builder's configuration.
+    pub fn build(self, upstream: MockUpstream) -> Arc<Gateway> {
+        upstream.set_finalization_policies(BackendFinalizationPolicies::from_config(&self.config));
+        self.build_with_client(Arc::new(upstream))
+    }
+
+    /// A gateway over any upstream client.
+    pub fn build_with_client(self, upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
+        Arc::new(Gateway::new(
+            self.config,
+            upstream,
+            self.search,
+            self.monitor,
+            self.raw_output,
+        ))
+    }
+}
+
+/// A gateway over `upstream` and `search` with the default test configuration.
 pub fn test_gateway(upstream: MockUpstream, search: MockSearch) -> Arc<Gateway> {
-    test_gateway_with_config(upstream, search, test_config())
+    gateway().search(search).build(upstream)
 }
 
-pub fn test_gateway_with_raw_output(
-    upstream: MockUpstream,
-    search: MockSearch,
-    raw_output: RawOutput,
-) -> Arc<Gateway> {
-    test_gateway_with_config_and_raw_output(upstream, search, test_config(), Some(raw_output))
-}
-
+/// A gateway over `upstream` and `search` with `config`.
 pub fn test_gateway_with_config(
     upstream: MockUpstream,
     search: MockSearch,
     config: Config,
 ) -> Arc<Gateway> {
-    test_gateway_with_config_and_raw_output(upstream, search, config, None)
-}
-
-pub fn test_gateway_with_config_and_raw_output(
-    upstream: MockUpstream,
-    search: MockSearch,
-    config: Config,
-    raw_output: Option<RawOutput>,
-) -> Arc<Gateway> {
-    upstream.set_finalization_policies(BackendFinalizationPolicies::from_config(&config));
-    Arc::new(Gateway::new(
-        config,
-        Arc::new(upstream),
-        Arc::new(search),
-        MonitorHub::new(128),
-        raw_output,
-    ))
-}
-
-/// A gateway over any upstream client, with the default test configuration.
-pub fn test_gateway_with_upstream_client(upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
-    Arc::new(Gateway::new(
-        test_config(),
-        upstream,
-        Arc::new(MockSearch::default()),
-        MonitorHub::new(128),
-        None,
-    ))
+    gateway().config(config).search(search).build(upstream)
 }
 
 /// A streaming Responses request for `glm-5.1` with medium reasoning effort

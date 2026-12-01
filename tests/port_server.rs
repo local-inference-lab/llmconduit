@@ -30,8 +30,13 @@ use common::MockSearch;
 use common::MockUpstream;
 use common::base_request;
 use common::collect_stream;
+use common::fallback_upstream_config;
+use common::test_config;
 use common::test_gateway_with_config;
+use common::upstream_config;
 use common::user_message;
+use common::v1_url;
+use llmconduit::config::FallbackUpstreamConfig;
 
 use serde_json::json;
 use tower::ServiceExt;
@@ -352,33 +357,9 @@ async fn preflight_multipart_text_budgets_like_flattened_string() {
 /// Non-streaming `/v1/responses` config pointed at a wiremock upstream.
 fn config_for(server_uri: &str) -> Config {
     Config {
-        native_apis: Vec::new(),
-        discovery: Default::default(),
-        bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-        upstream_base_url: format!("{server_uri}/v1/").parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        system_prompt_prefix: None,
-        upstream_request_log_path: None,
-        upstream_chat_kwargs: serde_json::Map::new(),
-        upstreams: Vec::new(),
-        fallback_upstreams: Vec::new(),
-        strict_routing: false,
-        upstream_probe_interval_secs: 5,
-        model_profiles: std::collections::BTreeMap::new(),
-        model_routes: Vec::new(),
-        template_family: None,
-        brave_base_url: "https://example.com/".parse().expect("url"),
+        upstream_base_url: v1_url(server_uri),
         brave_api_key: None,
-        brave_max_results: 5,
-        request_timeout: std::time::Duration::from_secs(30),
-        connect_timeout_secs: 10,
-        max_web_search_rounds: 5,
-        flatten_content: true,
-        debug_log_max_age_hours: None,
-        min_completion_tokens: 4096,
-        max_sse_frame_bytes: 8 * 1024 * 1024,
-        max_request_body_bytes: 10 * 1024 * 1024,
+        ..test_config()
     }
 }
 
@@ -477,17 +458,7 @@ async fn preflight_routing_caps_against_provider_context_window() {
         .await;
 
     let mut config = config_for(&server.uri());
-    config.upstreams = vec![llmconduit::config::UpstreamConfig {
-        native_apis: Vec::new(),
-        load_balance_group: None,
-        name: "routed".to_string(),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
-        upstream_api_key: None,
-        upstream_model: None,
-        upstream_chat_kwargs: serde_json::Map::new(),
-        upstream_request_log_path: None,
-        fallback_upstreams: Vec::new(),
-    }];
+    config.upstreams = vec![upstream_config("routed", v1_url(&server.uri()))];
 
     let app = llmconduit::build_app(config).await;
     let response = app
@@ -570,15 +541,9 @@ async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
         .await;
 
     let mut config = config_for(&server.uri());
-    config.fallback_upstreams = vec![llmconduit::config::FallbackUpstreamConfig {
-        native_apis: Vec::new(),
-        name: "fallback".to_string(),
-        upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
-        upstream_api_key: None,
+    config.fallback_upstreams = vec![FallbackUpstreamConfig {
         upstream_model: Some("fallback-model".to_string()),
-        exposed_model: None,
-        upstream_chat_kwargs: serde_json::Map::new(),
-        upstream_request_log_path: None,
+        ..fallback_upstream_config("fallback", v1_url(&server.uri()))
     }];
     // The primary also serves (top-level fallback_upstreams ⇒ FailoverUpstreamClient
     // with the primary as provider 0 + the fallback as provider 1).

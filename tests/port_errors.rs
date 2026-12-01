@@ -11,7 +11,22 @@
 
 mod common;
 
+use axum::body::Body;
+use axum::http::Request;
+use common::chat_text_sse_body;
+use common::fallback_upstream_config;
+use common::test_config;
+use common::v1_url;
+use llmconduit::config::Config;
+use llmconduit::config::FallbackUpstreamConfig;
 use llmconduit::upstream::classify_context_overflow;
+use serde_json::Value;
+use serde_json::json;
+use tower::ServiceExt;
+use uuid::Uuid;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const MIN_FLOOR: i64 = 4096;
 
@@ -314,497 +329,448 @@ fn custom_floor_clamps_reduced_budget() {
     assert_eq!(retry.max_completion_tokens, 8192);
 }
 
-mod integration {
-    use crate::common::chat_text_sse_body;
-    use serde_json::Value;
-    use serde_json::json;
-    use tower::ServiceExt;
-    use wiremock::matchers::method;
-    use wiremock::matchers::path;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use axum::body::Body;
-    use axum::http::Request;
-    use llmconduit::config::Config;
-    use llmconduit::config::FallbackUpstreamConfig;
-    use uuid::Uuid;
-
-    fn config_for(server_uri: &str) -> Config {
-        Config {
-            native_apis: Vec::new(),
-            discovery: Default::default(),
-            bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
-            upstream_base_url: format!("{server_uri}/v1/").parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: None,
-            system_prompt_prefix: None,
-            upstream_request_log_path: None,
-            upstream_chat_kwargs: serde_json::Map::new(),
-            upstreams: Vec::new(),
-            fallback_upstreams: Vec::new(),
-            strict_routing: false,
-            upstream_probe_interval_secs: 5,
-            model_profiles: std::collections::BTreeMap::new(),
-            model_routes: Vec::new(),
-            template_family: None,
-            brave_base_url: "https://example.com/".parse().expect("url"),
-            brave_api_key: None,
-            brave_max_results: 5,
-            request_timeout: std::time::Duration::from_secs(30),
-            connect_timeout_secs: 10,
-            max_web_search_rounds: 5,
-            flatten_content: true,
-            debug_log_max_age_hours: None,
-            min_completion_tokens: 4096,
-            max_sse_frame_bytes: 8 * 1024 * 1024,
-            max_request_body_bytes: 10 * 1024 * 1024,
-        }
+fn config_for(server_uri: &str) -> Config {
+    Config {
+        upstream_base_url: v1_url(server_uri),
+        brave_api_key: None,
+        ..test_config()
     }
+}
 
-    /// Upstream returns a context-limit 400 on the first chat POST, then 200 on
-    /// the retry. The leaf client must shrink `max_completion_tokens` and retry
-    /// exactly once (two POSTs total), and the turn must succeed. The reduced
-    /// budget is checked on the second (retried) upstream request body.
-    #[tokio::test]
-    async fn upstream_context_limit_400_then_200_retries_once_with_reduced_budget() {
-        let server = MockServer::start().await;
+/// Upstream returns a context-limit 400 on the first chat POST, then 200 on
+/// the retry. The leaf client must shrink `max_completion_tokens` and retry
+/// exactly once (two POSTs total), and the turn must succeed. The reduced
+/// budget is checked on the second (retried) upstream request body.
+#[tokio::test]
+async fn upstream_context_limit_400_then_200_retries_once_with_reduced_budget() {
+    let server = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"id": "test-model"}]
-            })))
-            .mount(&server)
-            .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "test-model"}]
+        })))
+        .mount(&server)
+        .await;
 
-        // First chat POST -> context-limit 400. ctx=65536, input=1000,
-        // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(
-                "This model's maximum context length is 65536 tokens. However, you requested \
-                 250000 output tokens and your prompt contains 1000 input tokens.",
-            ))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
+    // First chat POST -> context-limit 400. ctx=65536, input=1000,
+    // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(
+            "This model's maximum context length is 65536 tokens. However, you requested \
+             250000 output tokens and your prompt contains 1000 input tokens.",
+        ))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
 
-        // Retry -> 200 with a normal SSE body.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
-            )
-            .with_priority(2)
-            .mount(&server)
-            .await;
+    // Retry -> 200 with a normal SSE body.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
 
-        let app = llmconduit::build_app(config_for(&server.uri())).await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "model": "test-model",
-                            "stream": false,
-                            "max_tokens": 250000,
-                            "messages": [{"role": "user", "content": "hi"}]
-                        })
-                        .to_string(),
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    let app = llmconduit::build_app(config_for(&server.uri())).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": false,
+                        "max_tokens": 250000,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
 
-        assert_eq!(response.status().as_u16(), 200, "turn should succeed");
-        let body_bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("read body");
-        let body: Value = serde_json::from_slice(&body_bytes).expect("json body");
-        assert_eq!(
-            body["choices"][0]["message"]["content"].as_str(),
-            Some("hello after retry")
-        );
+    assert_eq!(response.status().as_u16(), 200, "turn should succeed");
+    let body_bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    let body: Value = serde_json::from_slice(&body_bytes).expect("json body");
+    assert_eq!(
+        body["choices"][0]["message"]["content"].as_str(),
+        Some("hello after retry")
+    );
 
-        let chat_requests: Vec<_> = server
-            .received_requests()
-            .await
-            .expect("requests")
-            .into_iter()
-            .filter(|request| {
-                request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
-            })
-            .collect();
+    let chat_requests: Vec<_> = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .collect();
 
-        // Exactly ONE retry: the original POST plus a single re-request.
-        assert_eq!(
-            chat_requests.len(),
-            2,
-            "expected exactly one shrink-and-retry"
-        );
+    // Exactly ONE retry: the original POST plus a single re-request.
+    assert_eq!(
+        chat_requests.len(),
+        2,
+        "expected exactly one shrink-and-retry"
+    );
 
-        let first: Value = serde_json::from_slice(&chat_requests[0].body).expect("first body json");
-        assert_eq!(
-            first["max_tokens"].as_i64(),
-            Some(250000),
-            "first attempt keeps the caller's requested budget"
-        );
+    let first: Value = serde_json::from_slice(&chat_requests[0].body).expect("first body json");
+    assert_eq!(
+        first["max_tokens"].as_i64(),
+        Some(250000),
+        "first attempt keeps the caller's requested budget"
+    );
 
-        let retried: Value =
-            serde_json::from_slice(&chat_requests[1].body).expect("retry body json");
-        assert_eq!(
-            retried["max_tokens"].as_i64(),
-            Some(64436),
-            "retry carries the reduced completion budget"
-        );
-    }
+    let retried: Value = serde_json::from_slice(&chat_requests[1].body).expect("retry body json");
+    assert_eq!(
+        retried["max_tokens"].as_i64(),
+        Some(64436),
+        "retry carries the reduced completion budget"
+    );
+}
 
-    /// A configured `upstream_chat_kwargs` max-token ALIAS (`max_completion_tokens`)
-    /// flows into the request `extra_body` when the caller sends no max-token
-    /// field. On a context-overflow retry the leaf shrinks the typed
-    /// `max_output_tokens` (serialized as `max_tokens`) but must also STRIP the
-    /// stale alias so the upstream cannot honor the oversized value and defeat the
-    /// retry. The retried body must carry only the reduced `max_tokens` and none
-    /// of the max-token aliases.
-    #[tokio::test]
-    async fn retry_strips_max_token_aliases_from_extra_body() {
-        let server = MockServer::start().await;
+/// A configured `upstream_chat_kwargs` max-token ALIAS (`max_completion_tokens`)
+/// flows into the request `extra_body` when the caller sends no max-token
+/// field. On a context-overflow retry the leaf shrinks the typed
+/// `max_output_tokens` (serialized as `max_tokens`) but must also STRIP the
+/// stale alias so the upstream cannot honor the oversized value and defeat the
+/// retry. The retried body must carry only the reduced `max_tokens` and none
+/// of the max-token aliases.
+#[tokio::test]
+async fn retry_strips_max_token_aliases_from_extra_body() {
+    let server = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"id": "test-model"}]
-            })))
-            .mount(&server)
-            .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "test-model"}]
+        })))
+        .mount(&server)
+        .await;
 
-        // First chat POST -> context-limit 400. ctx=65536, input=1000,
-        // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(
-                "This model's maximum context length is 65536 tokens. However, you requested \
-                 250000 output tokens and your prompt contains 1000 input tokens.",
-            ))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
+    // First chat POST -> context-limit 400. ctx=65536, input=1000,
+    // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(
+            "This model's maximum context length is 65536 tokens. However, you requested \
+             250000 output tokens and your prompt contains 1000 input tokens.",
+        ))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
 
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
-            )
-            .with_priority(2)
-            .mount(&server)
-            .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
 
-        let mut config = config_for(&server.uri());
-        // A configured max-token alias default. Because the caller sends no
-        // max-token field, the engine leaves this in the request extra_body, so
-        // the leaf retry sees a stale alias that must be stripped.
-        config.upstream_chat_kwargs =
-            serde_json::Map::from_iter([("max_completion_tokens".to_string(), json!(250000))]);
+    let mut config = config_for(&server.uri());
+    // A configured max-token alias default. Because the caller sends no
+    // max-token field, the engine leaves this in the request extra_body, so
+    // the leaf retry sees a stale alias that must be stripped.
+    config.upstream_chat_kwargs =
+        serde_json::Map::from_iter([("max_completion_tokens".to_string(), json!(250000))]);
 
-        let app = llmconduit::build_app(config).await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "model": "test-model",
-                            "stream": false,
-                            "messages": [{"role": "user", "content": "hi"}]
-                        })
-                        .to_string(),
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    let app = llmconduit::build_app(config).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
 
-        assert_eq!(response.status().as_u16(), 200, "turn should succeed");
+    assert_eq!(response.status().as_u16(), 200, "turn should succeed");
 
-        let chat_requests: Vec<_> = server
-            .received_requests()
-            .await
-            .expect("requests")
-            .into_iter()
-            .filter(|request| {
-                request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
-            })
-            .collect();
-        assert_eq!(
-            chat_requests.len(),
-            2,
-            "expected exactly one shrink-and-retry"
-        );
+    let chat_requests: Vec<_> = server
+        .received_requests()
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .collect();
+    assert_eq!(
+        chat_requests.len(),
+        2,
+        "expected exactly one shrink-and-retry"
+    );
 
-        // First attempt: the configured alias is present (no typed field yet).
-        let first: Value = serde_json::from_slice(&chat_requests[0].body).expect("first body json");
-        assert_eq!(
-            first["max_completion_tokens"].as_i64(),
-            Some(250000),
-            "first attempt carries the configured alias default"
-        );
+    // First attempt: the configured alias is present (no typed field yet).
+    let first: Value = serde_json::from_slice(&chat_requests[0].body).expect("first body json");
+    assert_eq!(
+        first["max_completion_tokens"].as_i64(),
+        Some(250000),
+        "first attempt carries the configured alias default"
+    );
 
-        // Retry: only the reduced typed `max_tokens` survives; every alias is gone.
-        let retried: Value =
-            serde_json::from_slice(&chat_requests[1].body).expect("retry body json");
-        assert_eq!(
-            retried["max_tokens"].as_i64(),
-            Some(64436),
-            "retry carries the reduced completion budget on the typed field"
-        );
-        assert!(
-            retried.get("max_completion_tokens").is_none(),
-            "retry must strip the stale max_completion_tokens alias"
-        );
-        assert!(
-            retried.get("max_output_tokens").is_none(),
-            "retry must not leak a max_output_tokens alias"
-        );
-    }
+    // Retry: only the reduced typed `max_tokens` survives; every alias is gone.
+    let retried: Value = serde_json::from_slice(&chat_requests[1].body).expect("retry body json");
+    assert_eq!(
+        retried["max_tokens"].as_i64(),
+        Some(64436),
+        "retry carries the reduced completion budget on the typed field"
+    );
+    assert!(
+        retried.get("max_completion_tokens").is_none(),
+        "retry must strip the stale max_completion_tokens alias"
+    );
+    assert!(
+        retried.get("max_output_tokens").is_none(),
+        "retry must not leak a max_output_tokens alias"
+    );
+}
 
-    /// A context-window overflow that PERSISTS after the single shrink-and-retry
-    /// is a same-provider sizing problem, not a provider failure. With a fallback
-    /// upstream configured, the leaf must surface a TERMINAL error so the failover
-    /// client does NOT re-send the same oversized prompt to the next provider.
-    /// We prove the fallback is never contacted and the turn fails (it does not
-    /// silently succeed via the fallback).
-    #[tokio::test]
-    async fn persistent_overflow_after_retry_does_not_fail_over_to_next_provider() {
-        let primary = MockServer::start().await;
-        let fallback = MockServer::start().await;
+/// A context-window overflow that PERSISTS after the single shrink-and-retry
+/// is a same-provider sizing problem, not a provider failure. With a fallback
+/// upstream configured, the leaf must surface a TERMINAL error so the failover
+/// client does NOT re-send the same oversized prompt to the next provider.
+/// We prove the fallback is never contacted and the turn fails (it does not
+/// silently succeed via the fallback).
+#[tokio::test]
+async fn persistent_overflow_after_retry_does_not_fail_over_to_next_provider() {
+    let primary = MockServer::start().await;
+    let fallback = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"id": "primary-model"}]
-            })))
-            .mount(&primary)
-            .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "primary-model"}]
+        })))
+        .mount(&primary)
+        .await;
 
-        // Primary returns a context-overflow on BOTH the first POST and the retry.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(
-                "This model's maximum context length is 65536 tokens. However, you requested \
-                 250000 output tokens and your prompt contains 1000 input tokens.",
-            ))
-            .mount(&primary)
-            .await;
+    // Primary returns a context-overflow on BOTH the first POST and the retry.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(
+            "This model's maximum context length is 65536 tokens. However, you requested \
+             250000 output tokens and your prompt contains 1000 input tokens.",
+        ))
+        .mount(&primary)
+        .await;
 
-        // Fallback would happily succeed -- it must NEVER be reached.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
-            )
-            .mount(&fallback)
-            .await;
+    // Fallback would happily succeed -- it must NEVER be reached.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
+        )
+        .mount(&fallback)
+        .await;
 
-        let mut config = config_for(&primary.uri());
-        config.upstream_model = Some("primary-model".to_string());
-        config.fallback_upstreams = vec![FallbackUpstreamConfig {
-            native_apis: Vec::new(),
-            name: "fallback".to_string(),
-            upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
-            upstream_api_key: None,
-            upstream_model: Some("fallback-model".to_string()),
-            exposed_model: None,
-            upstream_chat_kwargs: serde_json::Map::new(),
-            upstream_request_log_path: None,
-        }];
+    let mut config = config_for(&primary.uri());
+    config.upstream_model = Some("primary-model".to_string());
+    config.fallback_upstreams = vec![FallbackUpstreamConfig {
+        upstream_model: Some("fallback-model".to_string()),
+        ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
+    }];
 
-        let app = llmconduit::build_app(config).await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "model": "primary-model",
-                            "stream": false,
-                            "max_tokens": 250000,
-                            "messages": [{"role": "user", "content": "hi"}]
-                        })
-                        .to_string(),
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    let app = llmconduit::build_app(config).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "primary-model",
+                        "stream": false,
+                        "max_tokens": 250000,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
 
-        // Terminal upstream error (502), NOT a 200 produced by failing over.
-        assert_eq!(
-            response.status().as_u16(),
-            502,
-            "a persistent overflow must surface terminally, not succeed via failover"
-        );
-        let body_bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("read body");
-        let body: Value = serde_json::from_slice(&body_bytes).expect("json body");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("persisted after shrink-and-retry")),
-            "error should describe the persistent overflow, got: {body}"
-        );
+    // Terminal upstream error (502), NOT a 200 produced by failing over.
+    assert_eq!(
+        response.status().as_u16(),
+        502,
+        "a persistent overflow must surface terminally, not succeed via failover"
+    );
+    let body_bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    let body: Value = serde_json::from_slice(&body_bytes).expect("json body");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("persisted after shrink-and-retry")),
+        "error should describe the persistent overflow, got: {body}"
+    );
 
-        // Primary saw exactly the original POST plus one retry.
-        let primary_posts = primary
-            .received_requests()
-            .await
-            .expect("primary requests")
-            .into_iter()
-            .filter(|request| {
-                request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
-            })
-            .count();
-        assert_eq!(
-            primary_posts, 2,
-            "primary should get exactly one shrink-and-retry (2 POSTs)"
-        );
+    // Primary saw exactly the original POST plus one retry.
+    let primary_posts = primary
+        .received_requests()
+        .await
+        .expect("primary requests")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .count();
+    assert_eq!(
+        primary_posts, 2,
+        "primary should get exactly one shrink-and-retry (2 POSTs)"
+    );
 
-        // The fallback provider must NEVER have been contacted.
-        let fallback_posts = fallback
-            .received_requests()
-            .await
-            .expect("fallback requests")
-            .into_iter()
-            .filter(|request| {
-                request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
-            })
-            .count();
-        assert_eq!(
-            fallback_posts, 0,
-            "a same-provider context overflow must NOT fail over to the next provider"
-        );
-    }
+    // The fallback provider must NEVER have been contacted.
+    let fallback_posts = fallback
+        .received_requests()
+        .await
+        .expect("fallback requests")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .count();
+    assert_eq!(
+        fallback_posts, 0,
+        "a same-provider context overflow must NOT fail over to the next provider"
+    );
+}
 
-    /// Both the original POST and the G1 shrink-and-retry POST must land in the
-    /// JSONL request log so the reduced budget is observable to `analyze-log`.
-    /// Before T10 only the first POST was logged; here we assert the file holds
-    /// two lines (original budget, then the reduced one) and that `analyze-log`
-    /// reports the `max_tokens` change between them.
-    #[tokio::test]
-    async fn shrink_and_retry_post_is_logged() {
-        let server = MockServer::start().await;
+/// Both the original POST and the G1 shrink-and-retry POST must land in the
+/// JSONL request log so the reduced budget is observable to `analyze-log`.
+/// Before T10 only the first POST was logged; here we assert the file holds
+/// two lines (original budget, then the reduced one) and that `analyze-log`
+/// reports the `max_tokens` change between them.
+#[tokio::test]
+async fn shrink_and_retry_post_is_logged() {
+    let server = MockServer::start().await;
 
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"id": "test-model"}]
-            })))
-            .mount(&server)
-            .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "test-model"}]
+        })))
+        .mount(&server)
+        .await;
 
-        // First chat POST -> context-limit 400. ctx=65536, input=1000,
-        // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(
-                "This model's maximum context length is 65536 tokens. However, you requested \
-                 250000 output tokens and your prompt contains 1000 input tokens.",
-            ))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
+    // First chat POST -> context-limit 400. ctx=65536, input=1000,
+    // margin=100 => reduced budget = 65536 - 100 - 1000 = 64436.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(
+            "This model's maximum context length is 65536 tokens. However, you requested \
+             250000 output tokens and your prompt contains 1000 input tokens.",
+        ))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
 
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
-            )
-            .with_priority(2)
-            .mount(&server)
-            .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
 
-        let log_path = std::env::temp_dir().join(format!(
-            "llmconduit-retry-log-{}.jsonl",
-            Uuid::new_v4().simple()
-        ));
-        let mut config = config_for(&server.uri());
-        config.upstream_request_log_path = Some(log_path.clone());
+    let log_path = std::env::temp_dir().join(format!(
+        "llmconduit-retry-log-{}.jsonl",
+        Uuid::new_v4().simple()
+    ));
+    let mut config = config_for(&server.uri());
+    config.upstream_request_log_path = Some(log_path.clone());
 
-        let app = llmconduit::build_app(config).await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "model": "test-model",
-                            "stream": false,
-                            "max_tokens": 250000,
-                            "messages": [{"role": "user", "content": "hi"}]
-                        })
-                        .to_string(),
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    let app = llmconduit::build_app(config).await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": false,
+                        "max_tokens": 250000,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
 
-        assert_eq!(response.status().as_u16(), 200, "turn should succeed");
-        let _ = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("read body");
+    assert_eq!(response.status().as_u16(), 200, "turn should succeed");
+    let _ = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
 
-        let logged = std::fs::read_to_string(&log_path).expect("read request log");
-        let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(
-            lines.len(),
-            2,
-            "both the original and the retry POST must be logged, got: {logged}"
-        );
+    let logged = std::fs::read_to_string(&log_path).expect("read request log");
+    let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "both the original and the retry POST must be logged, got: {logged}"
+    );
 
-        let first: Value = serde_json::from_str(lines[0]).expect("first logged request");
-        assert_eq!(
-            first["max_tokens"].as_i64(),
-            Some(250000),
-            "first logged request keeps the caller's budget"
-        );
-        let retried: Value = serde_json::from_str(lines[1]).expect("retried logged request");
-        assert_eq!(
-            retried["max_tokens"].as_i64(),
-            Some(64436),
-            "second logged request carries the reduced retry budget"
-        );
+    let first: Value = serde_json::from_str(lines[0]).expect("first logged request");
+    assert_eq!(
+        first["max_tokens"].as_i64(),
+        Some(250000),
+        "first logged request keeps the caller's budget"
+    );
+    let retried: Value = serde_json::from_str(lines[1]).expect("retried logged request");
+    assert_eq!(
+        retried["max_tokens"].as_i64(),
+        Some(64436),
+        "second logged request carries the reduced retry budget"
+    );
 
-        // `analyze-log` diffs consecutive request lines, so the reduced budget
-        // surfaces as a changed `max_tokens` path -- both POSTs are visible to it.
-        let report =
-            llmconduit::request_log::analyze_request_log(&log_path, 10).expect("analyze log");
-        assert!(
-            report.contains("$.max_tokens"),
-            "analyze-log should report the reduced-budget retry diff, got: {report}"
-        );
+    // `analyze-log` diffs consecutive request lines, so the reduced budget
+    // surfaces as a changed `max_tokens` path -- both POSTs are visible to it.
+    let report = llmconduit::request_log::analyze_request_log(&log_path, 10).expect("analyze log");
+    assert!(
+        report.contains("$.max_tokens"),
+        "analyze-log should report the reduced-budget retry diff, got: {report}"
+    );
 
-        let _ = std::fs::remove_file(&log_path);
-    }
+    let _ = std::fs::remove_file(&log_path);
 }

@@ -11,7 +11,11 @@ mod common;
 
 use common::chat_text_sse_body;
 use common::config_from_yaml;
+use common::fallback_upstream_config;
+use common::upstream_config;
+use common::v1_url;
 use llmconduit::config::Config;
+use llmconduit::config::FallbackUpstreamConfig;
 use serde_json::json;
 use tower::ServiceExt;
 use wiremock::Mock;
@@ -123,21 +127,13 @@ async fn chat_post_hits(server: &MockServer) -> usize {
 fn strict_config(primary: &MockServer, secondary: Option<&MockServer>) -> Config {
     let mut config = common::test_config();
     config.strict_routing = true;
-    config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().unwrap();
+    config.upstream_base_url = v1_url(&primary.uri());
     if let Some(secondary) = secondary {
         config.upstreams = [primary, secondary]
             .iter()
             .enumerate()
-            .map(|(index, server)| llmconduit::config::UpstreamConfig {
-                native_apis: Vec::new(),
-                load_balance_group: None,
-                name: format!("provider-{index}"),
-                upstream_base_url: format!("{}/v1/", server.uri()).parse().unwrap(),
-                upstream_api_key: None,
-                upstream_model: None,
-                upstream_chat_kwargs: Default::default(),
-                upstream_request_log_path: None,
-                fallback_upstreams: Vec::new(),
+            .map(|(index, server)| {
+                upstream_config(&format!("provider-{index}"), v1_url(&server.uri()))
             })
             .collect();
     }
@@ -265,15 +261,10 @@ async fn strict_routing_disables_global_and_nested_fallbacks() {
         }
         mount_chat_target(&fallback, "fallback").await;
         let mut config = strict_config(&primary, routing.then_some(&secondary));
-        let fallbacks = vec![llmconduit::config::FallbackUpstreamConfig {
-            native_apis: Vec::new(),
-            name: "fallback".into(),
-            upstream_base_url: format!("{}/v1/", fallback.uri()).parse().unwrap(),
-            upstream_api_key: None,
+        let fallbacks = vec![FallbackUpstreamConfig {
             upstream_model: Some("fallback-model".into()),
             exposed_model: Some("fallback-alias".into()),
-            upstream_chat_kwargs: Default::default(),
-            upstream_request_log_path: None,
+            ..fallback_upstream_config("fallback", v1_url(&fallback.uri()))
         }];
         config.fallback_upstreams = fallbacks.clone();
         if routing {
