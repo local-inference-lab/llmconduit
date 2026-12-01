@@ -1670,7 +1670,18 @@ fn stream_chat_completions_response(
     tokio::spawn(async move {
         let mut converter = ChatCompletionStreamConverter::new(model, include_usage);
         let mut stream = std::pin::pin!(stream);
-        'streaming: while let Some(event) = stream.next().await {
+        'streaming: loop {
+            // A closed channel means the client is gone. Leaving the loop drops
+            // the engine stream, which cancels the turn, even while the
+            // converter is producing nothing to send.
+            let event = tokio::select! {
+                biased;
+                _ = tx.closed() => break 'streaming,
+                event = stream.next() => event,
+            };
+            let Some(event) = event else {
+                break 'streaming;
+            };
             let chat_events = converter.convert(&event);
             for chat_event in chat_events {
                 if tx.send(chat_event).await.is_err() {
@@ -1711,7 +1722,18 @@ fn stream_anthropic_response(
         let mut converter =
             AnthropicStreamConverter::with_reasoning_suppression(model, suppress_reasoning);
         let mut stream = std::pin::pin!(stream);
-        while let Some(event) = stream.next().await {
+        loop {
+            // A closed channel means the client is gone. Returning drops the
+            // engine stream, which cancels the turn, even while the converter
+            // is producing nothing to send.
+            let event = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                event = stream.next() => event,
+            };
+            let Some(event) = event else {
+                break;
+            };
             let anthropic_events = converter.convert(&event);
             for anthropic_event in anthropic_events {
                 if tx.send(anthropic_event).await.is_err() {

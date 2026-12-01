@@ -827,8 +827,12 @@ impl Gateway {
 
     pub async fn stream_responses(
         self: Arc<Self>,
-        request: ResponsesRequest,
+        mut request: ResponsesRequest,
     ) -> AppResult<ReceiverStream<SseEvent>> {
+        // Stop sequences are validated before the stream exists, so a request
+        // with too many of them is refused with its HTTP status and emits no
+        // `response.created`.
+        request.stop = crate::models::chat::normalize_stop(request.stop.take())?;
         let resolved_model = self.resolve_request_model(&request.model).await?;
         let mut request = self.apply_system_prompt_prefix(request, &resolved_model);
 
@@ -1005,8 +1009,8 @@ impl Gateway {
         response_id: String,
         request: ResponsesRequest,
         mut current_messages: Vec<ChatMessage>,
-        tools: Vec<crate::models::chat::ChatTool>,
-        tool_registry: crate::adapters::responses_to_chat::ToolRegistry,
+        mut tools: Vec<crate::models::chat::ChatTool>,
+        mut tool_registry: crate::adapters::responses_to_chat::ToolRegistry,
         response_format: Option<Value>,
         reasoning_effort: Option<String>,
         // C3: the pre-spawn G3 estimate (`estimate_input_tokens`) for THIS turn's
@@ -1343,7 +1347,6 @@ impl Gateway {
         // single point that knows the FINAL provider model after routing/failover
         // — either maps it (`reasoning_effort_map`) or clamps it to the backend's
         // vocabulary in `finalize_request_for_backend`.
-        let normalized_stop = crate::models::chat::normalize_stop(request.stop.clone())?;
         // The profile role policy for this resolved model — the SAME config the
         // initial lowering used (`resolve_roles_config_for_resolved_model`,
         // pre-spawn). Drives the pre-send adjacency merge + repair-note shaping
@@ -1380,7 +1383,7 @@ impl Gateway {
                     top_p: request.top_p,
                     frequency_penalty: request.frequency_penalty,
                     presence_penalty: request.presence_penalty,
-                    stop: normalized_stop.clone(),
+                    stop: request.stop.clone(),
                     extra_body: upstream_extra_body.clone(),
                 },
             );
@@ -1636,6 +1639,14 @@ impl Gateway {
             if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
+            // The upstream ran out of output tokens in the middle of a tool
+            // call. The round's tool calls were dropped by `finalize`, so nothing
+            // is handed off or run, and the turn ends as incomplete through the
+            // `length` finish reason. Argument deltas already streamed for the
+            // round stay delivered, without a completing event.
+            if finalized.truncated_tool_call {
+                break;
+            }
             if let Some(message) = finalized.internal_assistant_message.clone() {
                 push_shaped(&mut current_messages, message, roles)?;
             }
@@ -1806,7 +1817,18 @@ impl Gateway {
                     };
                     let effective_limit = configured_limit.min(WEB_SEARCH_ROUNDS_HARD_CEILING);
                     if web_search_rounds >= effective_limit {
-                        return Err(AppError::upstream("web search round limit exceeded"));
+                        // The round limit is reached: withdraw the search tool
+                        // so the next upstream request asks the model to answer
+                        // from the results it already has. A later `web_search`
+                        // call then names a tool that is not offered and takes
+                        // the bounded repair path instead of running a search.
+                        tools.retain(|tool| {
+                            !matches!(
+                                tool_registry.get(&tool.function.name.to_ascii_lowercase()),
+                                Some(ToolKind::WebSearch)
+                            )
+                        });
+                        tool_registry.remove_web_search();
                     }
                 }
                 // Results are now in the message history; let the model answer

@@ -1734,15 +1734,19 @@ async fn web_search_continuation_round_relaxes_forced_tool_choice() {
     );
 }
 
-#[tokio::test]
-async fn web_search_round_ceiling_terminates_loop() {
-    // U5: a model that re-requests `web_search` every round must hit the round
-    // ceiling and error out rather than loop forever. Queue far more forced
-    // web_search rounds than the configured limit; the loop must terminate at
-    // the effective limit (default `max_web_search_rounds: 5`) and the upstream
-    // must be called a BOUNDED number of times (==5), proving finiteness.
-    let upstream = MockUpstream::default();
-    for n in 0..12 {
+fn hosted_web_search_tool() -> ToolSpec {
+    ToolSpec::WebSearch {
+        external_web_access: Some(true),
+        filters: None,
+        user_location: None,
+        search_context_size: None,
+        search_content_types: None,
+    }
+}
+
+/// Queue `rounds` upstream responses that each call `web_search` once.
+async fn push_web_search_rounds(upstream: &MockUpstream, rounds: usize) {
+    for n in 0..rounds {
         upstream
             .push_response(vec![Ok(tool_call_chunk(
                 &format!("chat-{n}"),
@@ -1752,96 +1756,127 @@ async fn web_search_round_ceiling_terminates_loop() {
             ))])
             .await;
     }
+}
+
+fn offered_tool_names(request: &ChatCompletionRequest) -> Vec<&str> {
+    request
+        .tools
+        .iter()
+        .flatten()
+        .map(|tool| tool.function.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn web_search_round_limit_withdraws_search_and_lets_the_model_answer() {
+    // The model calls `web_search` in every round up to the configured limit
+    // (`max_web_search_rounds: 5`). The request after the limit offers no
+    // search tool and no forced tool choice, and the model answers in prose.
+    let upstream = MockUpstream::default();
+    push_web_search_rounds(&upstream, 5).await;
+    upstream
+        .push_response(vec![Ok(content_chunk("chat-final", "It is sunny."))])
+        .await;
     let search = MockSearch::default();
     let gateway = test_gateway(upstream.clone(), search.clone());
 
-    // The declared web_search tool + forced tool_choice make the emitted call
-    // classify as `ToolKind::WebSearch`, so it enters the round-counting branch
-    // (without the declared tool the call is treated as a client Function and
-    // `had_web_search` stays false — a non-ceiling path).
     let mut request = base_request(vec![user_message("weather?")]);
-    request.tools = vec![ToolSpec::WebSearch {
-        external_web_access: Some(true),
-        filters: None,
-        user_location: None,
-        search_context_size: None,
-        search_content_types: None,
-    }];
+    request.tools = vec![
+        hosted_web_search_tool(),
+        ToolSpec::Function {
+            name: "echo".to_string(),
+            description: "Echo a value".to_string(),
+            strict: false,
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+    ];
     request.tool_choice = json!({"type": "function", "function": {"name": "web_search"}});
 
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    let names = event_names(&events);
+    assert!(names.contains(&"response.completed"), "{names:?}");
+    assert!(!names.contains(&"response.failed"), "{names:?}");
     assert!(
-        event_names(&events).contains(&"response.failed"),
-        "web-search round ceiling must terminate the loop"
+        e1_events_blob(&events).contains("It is sunny."),
+        "the answer after the limit must reach the client"
     );
-    // Bounded: exactly the effective limit (default config caps at 5) of
-    // upstream rounds ran — not the 12 queued — so the loop is finite.
+
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), 6, "five search rounds and one answer round");
+    assert_eq!(search.queries.lock().await.len(), 5);
+    for request in &requests[..5] {
+        assert_eq!(offered_tool_names(request), ["echo", "web_search"]);
+    }
     assert_eq!(
-        upstream.requests().await.len(),
-        5,
-        "web-search loop must stop at the configured limit (5), not run unbounded"
+        offered_tool_names(&requests[5]),
+        ["echo"],
+        "the request after the limit must not offer the search tool"
     );
-    // The search client ran once per round up to the limit.
+    assert_eq!(requests[5].tool_choice, Some(json!("auto")));
+    // The answer round still carries every search result.
     assert_eq!(
-        search.queries.lock().await.len(),
-        5,
-        "search must run a bounded number of times matching the round limit"
+        requests[5]
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        5
     );
 }
 
 #[tokio::test]
-async fn web_search_round_ceiling_caps_configured_limit() {
-    // U5: `WEB_SEARCH_ROUNDS_HARD_CEILING = 25` (`src/engine.rs`) caps the
-    // configured `max_web_search_rounds` via `.min(WEB_SEARCH_ROUNDS_HARD_CEILING)`.
-    // With the config set ABOVE 25 (100), a forced web_search loop must still
-    // terminate at exactly round 25 — proving the hard ceiling overrides the
-    // higher configured value.
+async fn web_search_round_limit_is_capped_at_the_hard_ceiling() {
+    // A configured limit above 25 is capped at 25 search rounds; the 26th
+    // request offers no tools at all and the model answers.
     let upstream = MockUpstream::default();
-    for n in 0..40 {
-        upstream
-            .push_response(vec![Ok(tool_call_chunk(
-                &format!("chat-{n}"),
-                &format!("call_ws_{n}"),
-                "web_search",
-                "{\"query\":\"weather seattle\"}",
-            ))])
-            .await;
-    }
+    push_web_search_rounds(&upstream, 25).await;
+    upstream
+        .push_response(vec![Ok(content_chunk("chat-final", "It is sunny."))])
+        .await;
     let search = MockSearch::default();
     let mut config = test_config();
     config.max_web_search_rounds = 100;
-    assert!(
-        config.brave_api_key.is_some(),
-        "web_search is only server-runnable when Brave is configured"
-    );
     let gateway = test_gateway_with_config(upstream.clone(), search.clone(), config);
 
     let mut request = base_request(vec![user_message("weather?")]);
-    request.tools = vec![ToolSpec::WebSearch {
-        external_web_access: Some(true),
-        filters: None,
-        user_location: None,
-        search_context_size: None,
-        search_content_types: None,
-    }];
+    request.tools = vec![hosted_web_search_tool()];
     request.tool_choice = json!({"type": "function", "function": {"name": "web_search"}});
 
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
-    assert!(
-        event_names(&events).contains(&"response.failed"),
-        "web-search hard ceiling must terminate the loop despite the higher config"
-    );
-    // Termination at exactly round 25 (the hard ceiling), NOT round 100.
-    assert_eq!(
-        upstream.requests().await.len(),
-        25,
-        "the .min(WEB_SEARCH_ROUNDS_HARD_CEILING) cap must stop the loop at round 25"
-    );
+    let names = event_names(&events);
+    assert!(names.contains(&"response.completed"), "{names:?}");
+    assert!(!names.contains(&"response.failed"), "{names:?}");
+
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), 26, "25 search rounds and one answer round");
+    assert_eq!(search.queries.lock().await.len(), 25);
+    assert!(requests[24].tools.is_some());
+    assert_eq!(requests[25].tools, None);
+}
+
+#[tokio::test]
+async fn web_search_call_after_the_round_limit_runs_no_search() {
+    // A model that still calls `web_search` after the tool was withdrawn is
+    // calling a tool that is not offered: no search runs, and the bounded
+    // repair path ends the turn.
+    let upstream = MockUpstream::default();
+    push_web_search_rounds(&upstream, 12).await;
+    let search = MockSearch::default();
+    let gateway = test_gateway(upstream.clone(), search.clone());
+
+    let mut request = base_request(vec![user_message("weather?")]);
+    request.tools = vec![hosted_web_search_tool()];
+
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    assert!(event_names(&events).contains(&"response.failed"));
     assert_eq!(
         search.queries.lock().await.len(),
-        25,
-        "search must run exactly up to the hard ceiling, not the configured 100"
+        5,
+        "no search may run after the round limit"
     );
+    // Five search rounds, the request without the search tool, and one repair
+    // round.
+    assert_eq!(upstream.requests().await.len(), 7);
 }
 
 #[tokio::test]
@@ -8748,4 +8783,377 @@ async fn client_tool_arguments_streamed_before_name_are_all_emitted() {
         streamed, "{\"location\":\"Seattle\"}",
         "all client-tool arg deltas must be emitted, including the pre-name buffer"
     );
+}
+
+// ===========================================================================
+// Tool-call rounds that are cut short or discarded.
+// ===========================================================================
+
+/// A chunk that carries only a finish reason.
+fn finish_chunk(id: &str, finish_reason: &str) -> ChatCompletionChunk {
+    ChatCompletionChunk {
+        id: id.to_string(),
+        choices: vec![ChatChunkChoice {
+            index: 0,
+            delta: ChatDelta {
+                content: None,
+                reasoning_content: None,
+                tool_calls: None,
+                function_call: None,
+                refusal: None,
+                extra: Default::default(),
+            },
+            finish_reason: Some(finish_reason.to_string()),
+            stop_reason: None,
+        }],
+        usage: None,
+    }
+}
+
+/// One upstream round: some text, then a call to `tool` whose arguments stop in
+/// the middle of the JSON, ended by `finish_reason`.
+fn cut_off_tool_call_round(
+    tool: &str,
+    finish_reason: &str,
+) -> Vec<Result<ChatCompletionChunk, llmconduit::error::AppError>> {
+    vec![
+        Ok(content_chunk("chat-1", "Working on it.")),
+        Ok(e1_tool_chunk(
+            "chat-1",
+            Some("call_cut"),
+            0,
+            Some(tool),
+            Some(r#"{"value":"CUT_OFF_ARGUMENT"#),
+            false,
+        )),
+        Ok(finish_chunk("chat-1", finish_reason)),
+    ]
+}
+
+fn echo_tool() -> ToolSpec {
+    ToolSpec::Function {
+        name: "echo".to_string(),
+        description: "Echo a value".to_string(),
+        strict: false,
+        parameters: json!({
+            "type": "object",
+            "properties": { "value": { "type": "string" } }
+        }),
+    }
+}
+
+async fn post_json(
+    gateway: &Arc<Gateway>,
+    uri: &str,
+    body: &serde_json::Value,
+) -> axum::response::Response {
+    llmconduit::build_app_from_gateway(Arc::clone(gateway))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(body).expect("serialize")))
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    String::from_utf8(bytes.to_vec()).expect("utf8")
+}
+
+fn anthropic_echo_request(stream: bool) -> serde_json::Value {
+    json!({
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 1024,
+        "stream": stream,
+        "messages": [{ "role": "user", "content": "go" }],
+        "tools": [{
+            "name": "echo",
+            "description": "Echo a value",
+            "input_schema": {
+                "type": "object",
+                "properties": { "value": { "type": "string" } }
+            }
+        }]
+    })
+}
+
+fn chat_echo_request(stream: bool) -> serde_json::Value {
+    json!({
+        "model": "glm-5.1",
+        "stream": stream,
+        "messages": [{ "role": "user", "content": "go" }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "description": "Echo a value",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "value": { "type": "string" } }
+                }
+            }
+        }]
+    })
+}
+
+#[tokio::test]
+async fn tool_call_cut_off_by_the_token_limit_ends_the_responses_turn_incomplete() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "length"))
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let mut request = base_request(vec![user_message("go")]);
+    request.tools = vec![echo_tool()];
+
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    let names = event_names(&events);
+    assert!(!names.contains(&"response.failed"), "{names:?}");
+    let terminal = events.last().expect("terminal event");
+    assert_eq!(terminal["_event"], "response.incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    // The text before the call is completed; the cut-off call is not.
+    let done = done_items(&events);
+    assert!(
+        done.iter()
+            .any(|item| matches!(item, ResponseItem::Message { .. }))
+    );
+    assert!(
+        !done
+            .iter()
+            .any(|item| matches!(item, ResponseItem::FunctionCall { .. })),
+        "a cut-off call must not be handed off as a completed tool call"
+    );
+    assert!(!names.contains(&"response.function_call_arguments.done"));
+    assert_eq!(upstream.requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn tool_call_cut_off_by_the_token_limit_reports_max_tokens_to_anthropic_clients() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "length"))
+        .await;
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "length"))
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+
+    let response = post_json(&gateway, "/v1/messages", &anthropic_echo_request(false)).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let message: serde_json::Value =
+        serde_json::from_str(&body_text(response).await).expect("json");
+    assert_eq!(message["stop_reason"], "max_tokens", "{message}");
+    let blocks = message["content"].as_array().expect("content blocks");
+    assert!(
+        blocks.iter().any(|block| block["text"] == "Working on it."),
+        "{message}"
+    );
+
+    let response = post_json(&gateway, "/v1/messages", &anthropic_echo_request(true)).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let text = body_text(response).await;
+    let events = parse_anthropic_sse_events(&text);
+    let stop_reasons: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["type"] == "message_delta")
+        .map(|event| &event["delta"]["stop_reason"])
+        .collect();
+    assert_eq!(stop_reasons, [&json!("max_tokens")], "{text}");
+    assert!(text.contains("event: message_stop"), "{text}");
+    assert!(!text.contains("event: error"), "{text}");
+}
+
+#[tokio::test]
+async fn tool_call_cut_off_by_the_token_limit_reports_length_to_chat_clients() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "length"))
+        .await;
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "length"))
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+
+    let response = post_json(&gateway, "/v1/chat/completions", &chat_echo_request(false)).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let completion: serde_json::Value =
+        serde_json::from_str(&body_text(response).await).expect("json");
+    let choice = &completion["choices"][0];
+    assert_eq!(choice["finish_reason"], "length", "{completion}");
+    assert_eq!(choice["message"]["content"], "Working on it.");
+    assert!(
+        choice["message"]["tool_calls"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{completion}"
+    );
+
+    let response = post_json(&gateway, "/v1/chat/completions", &chat_echo_request(true)).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let text = body_text(response).await;
+    let finish_reasons: Vec<serde_json::Value> = parse_chat_sse_events(&text)
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0].get("finish_reason").cloned())
+        .filter(|reason| !reason.is_null())
+        .collect();
+    assert_eq!(finish_reasons, [json!("length")], "{text}");
+}
+
+#[tokio::test]
+async fn web_search_call_cut_off_by_the_token_limit_runs_no_search() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(cut_off_tool_call_round("web_search", "length"))
+        .await;
+    let search = MockSearch::default();
+    let gateway = test_gateway(upstream.clone(), search.clone());
+    let mut request = base_request(vec![user_message("weather?")]);
+    request.tools = vec![hosted_web_search_tool()];
+
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    assert_eq!(
+        events.last().expect("terminal event")["_event"],
+        "response.incomplete"
+    );
+    assert!(search.queries.lock().await.is_empty());
+    assert!(
+        !done_items(&events)
+            .iter()
+            .any(|item| matches!(item, ResponseItem::WebSearchCall { .. }))
+    );
+    assert_eq!(upstream.requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_tool_arguments_without_the_token_limit_fail_the_turn() {
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(cut_off_tool_call_round("echo", "tool_calls"))
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let mut request = base_request(vec![user_message("go")]);
+    request.tools = vec![echo_tool()];
+
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    let terminal = events.last().expect("terminal event");
+    assert_eq!(terminal["_event"], "response.failed");
+    assert!(
+        terminal
+            .to_string()
+            .contains("failed to parse upstream tool arguments"),
+        "{terminal}"
+    );
+}
+
+// ===========================================================================
+// Request validation before the stream starts.
+// ===========================================================================
+
+#[tokio::test]
+async fn too_many_stop_sequences_are_rejected_before_the_stream_starts() {
+    let upstream = MockUpstream::default();
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let stops: Vec<String> = ["a", "b", "c", "d", "e"].map(str::to_string).to_vec();
+
+    let mut responses_request = base_request(vec![user_message("hi")]);
+    responses_request.stop = Some(stops.clone());
+    let responses_body = serde_json::to_value(&responses_request).expect("serialize");
+    let chat_body = json!({
+        "model": "glm-5.1",
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "stop": stops,
+    });
+
+    for (uri, body) in [
+        ("/v1/responses", &responses_body),
+        ("/v1/chat/completions", &chat_body),
+    ] {
+        let response = post_json(&gateway, uri, body).await;
+        assert_eq!(response.status().as_u16(), 400, "{uri}");
+        let text = body_text(response).await;
+        assert!(text.contains("stop supports at most 4 sequences"), "{text}");
+        assert!(!text.contains("response.created"), "{uri}: {text}");
+    }
+    assert!(
+        gateway.stream_responses(responses_request).await.is_err(),
+        "the engine must refuse the request without starting a stream"
+    );
+    assert!(upstream.requests().await.is_empty());
+}
+
+// ===========================================================================
+// Client disconnects while a converted stream is producing no events.
+// ===========================================================================
+
+#[tokio::test]
+async fn anthropic_client_disconnect_cancels_the_turn_while_reasoning_is_suppressed() {
+    // The request does not enable thinking, so the upstream's reasoning deltas
+    // produce no Anthropic events while the upstream keeps streaming.
+    let upstream = ChunkThenPendingUpstream::new(vec![reasoning_chunk("chat-1", "thinking")]);
+    let stream_polled = upstream.stream_polled.notified();
+    let stream_dropped = upstream.stream_dropped.notified();
+    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+
+    let response = post_json(
+        &gateway,
+        "/v1/messages",
+        &json!({
+            "model": "glm-5.1",
+            "max_tokens": 1024,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "think" }]
+        }),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    tokio::time::timeout(std::time::Duration::from_secs(1), stream_polled)
+        .await
+        .expect("upstream stream should be waiting for a chunk");
+
+    drop(response);
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), stream_dropped)
+        .await
+        .expect("upstream stream should be dropped after the client disconnects");
+}
+
+#[tokio::test]
+async fn chat_client_disconnect_cancels_the_turn_while_no_events_are_produced() {
+    let upstream = PendingChunkUpstream::new();
+    let stream_polled = upstream.stream_polled.notified();
+    let stream_dropped = upstream.stream_dropped.notified();
+    let gateway = test_gateway_with_upstream_client(Arc::new(upstream.clone()));
+
+    let response = post_json(
+        &gateway,
+        "/v1/chat/completions",
+        &json!({
+            "model": "glm-5.1",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "count" }]
+        }),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 200);
+    tokio::time::timeout(std::time::Duration::from_secs(1), stream_polled)
+        .await
+        .expect("upstream stream should be waiting for a chunk");
+
+    drop(response);
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), stream_dropped)
+        .await
+        .expect("upstream stream should be dropped after the client disconnects");
 }

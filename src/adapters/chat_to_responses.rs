@@ -89,6 +89,11 @@ pub struct FinalizedAssistantTurn {
     /// turn; non-empty taints the WHOLE batch (no `tool_calls` are executed or
     /// handed off) and triggers the engine's bounded repair round.
     pub rejected_tool_calls: Vec<RejectedToolCall>,
+    /// The upstream stopped at its output-token limit (`finish_reason` of
+    /// `length`) while the arguments of an offered tool were still incomplete
+    /// JSON. Every tool call of the round is then dropped: `tool_calls` and
+    /// `rejected_tool_calls` are empty and the assistant message carries none.
+    pub truncated_tool_call: bool,
     pub internal_assistant_message: Option<ChatMessage>,
     pub content_part_emitted: bool,
     pub reasoning_part_emitted: bool,
@@ -301,6 +306,8 @@ impl StreamState {
         let mut resolved_tool_calls = Vec::new();
         let mut rejected_tool_calls = Vec::new();
         let mut internal_tool_calls = Vec::new();
+        let stopped_at_token_limit = self.finish_reason.as_deref() == Some("length");
+        let mut truncated_tool_call = false;
         for accumulator in self.tool_calls.into_values() {
             // A missing function name is still a HARD error: the chunk stream is
             // malformed, not a recoverable unoffered-tool generation.
@@ -342,11 +349,20 @@ impl StreamState {
                 Value::Object(Default::default())
             } else {
                 let cleaned = extract_json_arguments(&accumulator.arguments_text);
-                serde_json::from_str(cleaned).map_err(|err| {
-                    AppError::upstream(format!(
-                        "failed to parse upstream tool arguments for {name}: {err}"
-                    ))
-                })?
+                match serde_json::from_str(cleaned) {
+                    Ok(arguments) => arguments,
+                    // The output-token limit cut the arguments short: the turn
+                    // is incomplete, not an upstream fault.
+                    Err(_) if stopped_at_token_limit => {
+                        truncated_tool_call = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(AppError::upstream(format!(
+                            "failed to parse upstream tool arguments for {name}: {err}"
+                        )));
+                    }
+                }
             };
             let public_item = match &tool_kind {
                 ToolKind::Function {
@@ -420,6 +436,11 @@ impl StreamState {
                 internal_call,
             });
         }
+        if truncated_tool_call {
+            resolved_tool_calls.clear();
+            rejected_tool_calls.clear();
+            internal_tool_calls.clear();
+        }
         let internal_assistant_message = if message_item.is_some()
             || reasoning_item.is_some()
             || !internal_tool_calls.is_empty()
@@ -465,6 +486,7 @@ impl StreamState {
             reasoning_item,
             tool_calls: resolved_tool_calls,
             rejected_tool_calls,
+            truncated_tool_call,
             internal_assistant_message,
             content_part_emitted: self.content_part_emitted,
             reasoning_part_emitted: self.reasoning_part_emitted,
@@ -967,6 +989,80 @@ mod tests {
         let result = state.finalize(&registry);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("failed to parse"));
+    }
+
+    fn finish_chunk(id: &str, finish_reason: &str) -> ChatCompletionChunk {
+        let mut chunk = content_chunk(id, "");
+        chunk.choices[0].delta.content = None;
+        chunk.choices[0].finish_reason = Some(finish_reason.to_string());
+        chunk
+    }
+
+    #[test]
+    fn finalize_drops_every_tool_call_when_the_token_limit_cuts_arguments_short() {
+        let mut state = StreamState::default();
+        state.apply_chunk(&content_chunk("c1", "Working on it."));
+        // A complete call, an unoffered call, and a call cut off mid-JSON.
+        state.apply_chunk(&tool_call_chunk(
+            "c1",
+            Some("call_1"),
+            0,
+            Some("echo"),
+            Some(r#"{"value":"done"}"#),
+        ));
+        state.apply_chunk(&tool_call_chunk(
+            "c1",
+            Some("call_2"),
+            1,
+            Some("Grep"),
+            Some(r#"{"pattern":"x"}"#),
+        ));
+        state.apply_chunk(&tool_call_chunk(
+            "c1",
+            Some("call_3"),
+            2,
+            Some("echo"),
+            Some(r#"{"value":"par"#),
+        ));
+        state.apply_chunk(&finish_chunk("c1", "length"));
+        let registry = simple_registry(vec![(
+            "echo",
+            ToolKind::Function {
+                public_name: "echo".to_string(),
+                namespace: None,
+            },
+        )]);
+        let finalized = state.finalize(&registry).unwrap();
+        assert!(finalized.truncated_tool_call);
+        assert!(finalized.tool_calls.is_empty());
+        assert!(finalized.rejected_tool_calls.is_empty());
+        assert_eq!(finalized.finish_reason.as_deref(), Some("length"));
+        assert!(finalized.message_item.is_some());
+        let assistant = finalized.internal_assistant_message.unwrap();
+        assert_eq!(assistant.tool_calls, None);
+    }
+
+    #[test]
+    fn finalize_keeps_valid_tool_calls_at_the_token_limit() {
+        let mut state = StreamState::default();
+        state.apply_chunk(&tool_call_chunk(
+            "c1",
+            Some("call_1"),
+            0,
+            Some("echo"),
+            Some(r#"{"value":"done"}"#),
+        ));
+        state.apply_chunk(&finish_chunk("c1", "length"));
+        let registry = simple_registry(vec![(
+            "echo",
+            ToolKind::Function {
+                public_name: "echo".to_string(),
+                namespace: None,
+            },
+        )]);
+        let finalized = state.finalize(&registry).unwrap();
+        assert!(!finalized.truncated_tool_call);
+        assert_eq!(finalized.tool_calls.len(), 1);
     }
 
     #[test]

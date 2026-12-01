@@ -42,6 +42,13 @@ impl ToolRegistry {
     pub fn get(&self, name: &str) -> Option<&ToolKind> {
         self.by_name.get(name)
     }
+
+    /// Withdraw the hosted web search tool, so a later call to it resolves to
+    /// no offered tool.
+    pub(crate) fn remove_web_search(&mut self) {
+        self.by_name
+            .retain(|_, kind| !matches!(kind, ToolKind::WebSearch));
+    }
 }
 
 /// Upstream chat function name for a tool declared inside a Responses
