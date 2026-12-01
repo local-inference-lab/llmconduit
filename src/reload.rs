@@ -30,12 +30,11 @@ pub struct ReloadableApp {
     _watcher: Arc<AbortOnDropHandle<()>>,
 }
 
-/// Dashboard sockets read live prices while inference keeps its original config.
-#[derive(Clone)]
-pub struct GatewaySource(Weak<RwLock<Generation>>);
+/// Weak handle to the active generation, held by the config watcher.
+struct GatewaySource(Weak<RwLock<Generation>>);
 
 impl GatewaySource {
-    pub(crate) fn gateway(&self) -> Option<Arc<Gateway>> {
+    fn gateway(&self) -> Option<Arc<Gateway>> {
         self.0.upgrade().map(|current| {
             current
                 .read()
@@ -109,16 +108,13 @@ impl ReloadableApp {
     }
 }
 
-async fn dispatch(State(app): State<ReloadableApp>, mut request: Request) -> Response {
+async fn dispatch(State(app): State<ReloadableApp>, request: Request) -> Response {
     let router = app
         .current
         .read()
         .expect("config generation lock poisoned")
         .router
         .clone();
-    request
-        .extensions_mut()
-        .insert(GatewaySource(Arc::downgrade(&app.current)));
     // Release the generation lock before polling the body or awaiting upstream IO.
     router
         .oneshot(request)

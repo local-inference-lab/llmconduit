@@ -14,13 +14,7 @@ dirs = "6"
 eventsource-stream = "0.2"
 futures = "0.3"
 hex = "0.4"
-# Dashboard session-cookie auth (D7): HMAC-SHA256 signing (`hmac` + the existing
-# `sha2`), constant-time comparison of tokens/MACs (`subtle`), and base64url
-# cookie encoding (`base64`). Secrets are read from the environment in the auth
-# layer and never stored on the persisted `Config`.
 base64 = "0.22"
-hmac = "0.12"
-subtle = "2"
 http = "1"
 # `LengthLimitError` (re-exported by axum's `to_bytes`) so `http.rs` can tell an
 # over-cap inbound body (413) from a truncated/broken stream (400). Already in
@@ -32,10 +26,6 @@ http-body-util = "0.1"
 # frames through unchanged (SSE framing/keep-alive/trailers preserved). Already
 # in the graph via axum 0.8 (http-body 1.x); a normal dep since it is used in `src/`.
 http-body = "1"
-# Embed the dashboard SPA (`$OUT_DIR/dashboard_dist/`, materialized by build.rs)
-# into the binary at compile time (D8); the `static Dir<'static>` binding in
-# `dashboard_ui.rs` is what makes `include_dir!` type-check.
-include_dir = "0.7"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -77,9 +67,8 @@ uuid = { version = "1", features = ["serde", "v4"] }
 pretty_assertions = "1"
 # `test-util` enables tokio's paused-clock test controls (`pause`/`advance`,
 # `#[tokio::test(start_paused = true)]`) used to deterministically exercise the
-# axum SSE keep-alive idle timer in tests. `net`/`io-util` drive the real-TCP WS
-# handshake test (`axum::serve` + a raw upgrade request) that exercises the
-# `/dashboard/ws` cookie+Origin auth gate end-to-end (D7b).
+# axum SSE keep-alive idle timer in tests. `net`/`io-util` drive the real-TCP
+# WebSocket tests (`axum::serve` + a raw upgrade request).
 tokio = { version = "1", features = ["test-util", "net", "io-util"] }
 wiremock = "0.6"
 # D5: criterion benches the zero-cost `MetricsLayer::disabled()` path (no work, no

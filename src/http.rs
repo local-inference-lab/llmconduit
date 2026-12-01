@@ -5,21 +5,6 @@ use crate::adapters::chat_completions::ChatCompletionStreamConverter;
 use crate::adapters::responses_to_anthropic::AnthropicStreamCollector;
 use crate::adapters::responses_to_anthropic::AnthropicStreamConverter;
 use crate::adapters::responses_to_chat;
-use crate::dashboard_api::dashboard_catalog;
-use crate::dashboard_api::dashboard_flow_detail;
-use crate::dashboard_api::dashboard_flows;
-use crate::dashboard_api::dashboard_metrics;
-use crate::dashboard_api::dashboard_snapshot;
-use crate::dashboard_api::dashboard_topology;
-use crate::dashboard_auth::DashboardAuth;
-use crate::dashboard_auth::MutationDenied;
-use crate::dashboard_auth::MutationPolicy;
-use crate::dashboard_auth::dashboard_login;
-use crate::dashboard_auth::dashboard_logout;
-use crate::dashboard_auth::require_session;
-use crate::dashboard_ui::dashboard_asset;
-use crate::dashboard_ui::dashboard_index;
-use crate::dashboard_ws::dashboard_ws;
 use crate::debug_ui::debug_app_js;
 use crate::debug_ui::debug_index;
 use crate::debug_ui::debug_ws;
@@ -34,14 +19,12 @@ use crate::models::responses::ResponsesRequest;
 use crate::proxy_headers::header_name_eq;
 use crate::proxy_headers::is_hop_by_hop_header;
 use crate::upstream::BackendChatRequest;
-use axum::Extension;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::body::to_bytes;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::Request;
 use axum::extract::State;
@@ -97,12 +80,6 @@ const UNKNOWN_MODEL_CREATED_AT: &str = "1970-01-01T00:00:00Z";
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RouterOptions {
     pub with_debug_ui: bool,
-    /// D7 startup gate: whether the protected `/debug` + `/dashboard` routes may
-    /// be registered. `false` when the bind/secret configuration refuses them
-    /// (e.g. non-loopback without a token + https origin). Independent of
-    /// `with_debug_ui` so an operator sees a clear "refused to register" startup
-    /// log rather than a silent 404. Only consulted when `with_debug_ui` is set.
-    pub register_protected_routes: bool,
 }
 
 pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
@@ -123,17 +100,13 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         .route("/health", get(get_health))
         .route("/", get(get_root));
 
-    // D7: the debug UI + dashboard routes register only when `--with-debug-ui`
-    // is set AND the startup decision permits it AND the env-built auth context
-    // exists. All three hold or none of the protected routes appear (production
-    // untouched; a misconfigured non-loopback server refuses rather than serving
-    // transcripts/credentials in the clear).
-    let router = match (
-        options.with_debug_ui && options.register_protected_routes,
-        gateway.dashboard_auth(),
-    ) {
-        (true, Some(auth)) => router.merge(protected_routes(auth)),
-        _ => router,
+    let router = if options.with_debug_ui {
+        router
+            .route("/debug", get(debug_index))
+            .route("/debug/app.js", get(debug_app_js))
+            .route("/debug/ws", get(debug_ws))
+    } else {
+        router
     };
 
     router
@@ -155,226 +128,18 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
         .with_state(gateway)
 }
 
-/// The D7-gated `/debug` + `/dashboard` sub-router (state `Arc<Gateway>`, merged
-/// into the main router so it shares the outer `.with_state`).
-///
-/// Auth topology:
-/// - `/dashboard/login` + `/dashboard/logout` — read the auth `Extension` (so
-///   the handlers can sign/clear cookies) but are NOT behind `require_session`
-///   (login is how you authenticate; logout must work for any state).
-/// - `/dashboard` — auth `Extension` only; the shell handler serves the login
-///   page vs. the SPA from `Option<AuthSession>` itself (no 401).
-/// - `/dashboard/assets/{*path}` — public sub-resources (hashed, immutable); the
-///   SPA shell behind them is already gated, and the asset bytes carry no
-///   secrets.
-/// - `/debug` + `/debug/app.js` — behind `require_session` (401 when unauthed).
-/// - `/debug/ws` — self-gated inside the handler (cookie + `Origin` + `exp`); it
-///   needs to OWN the rejection so the WS `Origin` check is authoritative.
-///
-/// The shared `Arc<DashboardAuth>` is attached as a request `Extension` scoped to
-/// this sub-router so the middleware/handlers/extractors can read it
-/// (`/debug/ws` reads it via `gateway.dashboard_auth()` instead).
-fn protected_routes(auth: Arc<DashboardAuth>) -> Router<Arc<Gateway>> {
-    // D13 `/dashboard/api/*` REST surface. `no-store` + the dashboard security
-    // headers are applied as ROUTE-LEVEL response middleware on the WHOLE api router
-    // (D13 R1 MED), so EVERY response carries them — including an axum EXTRACTOR
-    // rejection (an invalid `page`/`limit`/`at` query → a bare `400` produced before
-    // any handler runs), which previously escaped the per-handler stamping. The
-    // handlers' own `json_no_store` re-stamp is idempotent (same static header
-    // values), so double-application is harmless. `require_session` is layered
-    // OUTSIDE the response map (added last → outermost) so it 401's an unauthed
-    // caller BEFORE any handler/extractor work AND its 401 also flows back through
-    // the `no_store` map.
-    let api_routes = Router::new()
-        .route("/dashboard/api/flows", get(dashboard_flows))
-        .route("/dashboard/api/flows/{id}", get(dashboard_flow_detail))
-        .route("/dashboard/api/flows/{id}/kill", post(dashboard_flow_kill))
-        .route("/dashboard/api/metrics", get(dashboard_metrics))
-        .route("/dashboard/api/topology", get(dashboard_topology))
-        .route("/dashboard/api/catalog", get(dashboard_catalog))
-        .route("/dashboard/api/snapshot", get(dashboard_snapshot))
-        .route_layer(middleware::map_response(dashboard_api_no_store));
-
-    // The `/debug` HTML/JS endpoints share the same session gate but stamp their own
-    // headers in-handler (they serve HTML, not the JSON `no-store` set), so they are
-    // NOT under the api router's `no_store` response map.
-    let debug_routes = Router::new()
-        .route("/debug", get(debug_index))
-        .route("/debug/app.js", get(debug_app_js));
-
-    // Both groups require a valid session (401 when missing/expired/invalid): every
-    // dashboard read AND the kill mutation is 401'd for an unauthenticated caller
-    // BEFORE any handler work (the kill's CSRF/mutation gate runs only for an
-    // authenticated request).
-    let session_gated = api_routes
-        .merge(debug_routes)
-        .route_layer(middleware::from_fn(require_session));
-
-    // Routes that read the auth context but manage their own access decision,
-    // plus the self-gated WS and the public hashed assets.
-    //
-    // D7b: the dashboard data socket is a separate `/dashboard/ws` route carrying
-    // the batched `DashboardFrame` envelope (Monitor/Usage/FlowStatus/MetricTick/
-    // TopologyUpdate). Like `/debug/ws` it is SELF-gated inside the handler (cookie
-    // + `Origin` allow-list + cookie-`exp` close, via D7a's `authenticate_ws`), so
-    // it OWNS its rejection and the WS `Origin` check stays authoritative.
-    let open = Router::new()
-        .route("/dashboard", get(dashboard_index))
-        .route("/dashboard/login", post(dashboard_login))
-        .route("/dashboard/logout", post(dashboard_logout))
-        .route("/debug/ws", get(debug_ws))
-        .route("/dashboard/ws", get(dashboard_ws))
-        .route("/dashboard/assets/{*path}", get(dashboard_asset));
-
-    session_gated
-        .merge(open)
-        // Scope the auth context to ONLY the protected routes (not `/v1/*`).
-        .layer(Extension(auth))
-}
-
-/// Route-level response middleware (D13 R1 MED): stamp `no-store` + the dashboard
-/// security header set on EVERY `/dashboard/api/*` response, including an axum
-/// extractor-rejection `400` produced before any handler runs (an invalid
-/// `page`/`limit`/`at` query). Delegates to the single header authority
-/// [`crate::dashboard_auth::no_store`]; the handlers' own `json_no_store` re-stamps
-/// the same static values, so applying this on top is idempotent.
-async fn dashboard_api_no_store(response: Response) -> Response {
-    crate::dashboard_auth::no_store(response)
-}
-
-/// D6 — the outcome of a `POST /dashboard/api/flows/:id/kill` attempt, decoupled from
-/// axum so the policy + abort logic is unit-testable against a MOCK [`MutationPolicy`]
-/// (the spec's "compiles + tests against a mocked auth/CSRF gate"). The axum handler is
-/// the only place that maps this to an HTTP status.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FlowKillOutcome {
-    /// A live token was found and cancelled → `200 OK`.
-    Killed,
-    /// No live flow for that `api_call_id` (unknown OR already finished) → `404`.
-    NotFound,
-    /// The mutation policy refused (mutations disabled, or CSRF missing/invalid) → the
-    /// `MutationDenied` status (`403`). Carries the reason so the body can be precise.
-    Denied(MutationDenied),
-}
-
-/// D6 — the pure kill core: authorize the mutation, then cancel the flow. Separated
-/// from the axum handler so tests drive it with a mock `MutationPolicy` + a real
-/// `Gateway` (no HTTP stack). CSRF/mutation gating runs FIRST (a refused mutation must
-/// not even probe whether the id is live — no existence oracle for an unauthorized
-/// caller); only an authorized request consults the AbortHub. `gateway.abort` is
-/// idempotent, so a double-kill of a still-live flow simply re-cancels an
-/// already-cancelled token (`true` both times until the guard removes it), and a kill
-/// of a finished/unknown flow is `false` → 404.
-pub fn flow_kill_outcome(
-    policy: &dyn MutationPolicy,
-    headers: &HeaderMap,
-    gateway: &Gateway,
-    api_call_id: &str,
-) -> FlowKillOutcome {
-    if let Err(denied) = policy.authorize_mutation(headers) {
-        return FlowKillOutcome::Denied(denied);
-    }
-    if gateway.abort(api_call_id) {
-        FlowKillOutcome::Killed
-    } else {
-        FlowKillOutcome::NotFound
-    }
-}
-
-/// D6 — the `POST /dashboard/api/flows/:id/kill` handler. `:id` IS the flow's
-/// `api_call_id` (the AbortHub key == the route param, no rekeying — spec decision), so
-/// it cancels the live server-side stream: a `200` flips the flow's `CancellationToken`
-/// and the engine's compose-with-`tx.closed()` sites surface `AppError::cancelled()`
-/// (499) to the client while the L1 guard finalizes the record `Cancelled`; a `404`
-/// means no live flow. The mutation+CSRF gate (`LLMCONDUIT_DASHBOARD_ALLOW_MUTATIONS` +
-/// a double-submit CSRF token) is enforced via the shared `DashboardAuth`
-/// [`MutationPolicy`] BEFORE any abort. Behind `require_session` when registered (D13),
-/// so an unauthenticated caller is already 401'd before reaching here.
-///
-/// REGISTRATION is D13's job (this is the only mutation route in the phase; replay is
-/// deferred). The handler is provided here so D6 ships the kill behavior + tests
-/// independent of D13's route table (breaking the D6↔D13 cycle).
-pub async fn dashboard_flow_kill(
-    State(gateway): State<Arc<Gateway>>,
-    Extension(auth): Extension<Arc<DashboardAuth>>,
-    Path(api_call_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let response = match flow_kill_outcome(auth.as_ref(), &headers, gateway.as_ref(), &api_call_id)
-    {
-        // The 200 body MUST match the frozen `KillResponse {api_call_id, killed}`
-        // (dashboard-frontend/src/api/types.ts) — the SPA decodes both fields.
-        FlowKillOutcome::Killed => (
-            StatusCode::OK,
-            Json(serde_json::json!({"api_call_id": api_call_id, "killed": true})),
-        )
-            .into_response(),
-        FlowKillOutcome::NotFound => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "no live flow for that id"})),
-        )
-            .into_response(),
-        FlowKillOutcome::Denied(denied) => (
-            denied.status(),
-            Json(serde_json::json!({"error": denied.message()})),
-        )
-            .into_response(),
-    };
-    // Dashboard API responses are never cached (mutation result, auth-scoped).
-    crate::dashboard_auth::no_store(response)
-}
-
 /// Whether a request is an instrumented inference flow (D1, incl. R1 #1): the
 /// METHOD must be `POST` AND the path one of the three canonical inference entry
 /// points. The method check matters because `/v1/messages` also serves HEAD/OPTIONS
 /// probes — those (and any non-POST) must NOT open an orphan flow record.
 /// `/v1/completions` is a raw upstream passthrough that bypasses the engine (never
-/// instrumented); `/dashboard*`/`/debug*`/`/health`/`/`/`/v1/models` carry no flow.
+/// instrumented); `/debug*`/`/health`/`/`/`/v1/models` carry no flow.
 fn is_flow_capture_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::POST
         && matches!(
             path,
             "/v1/responses" | "/v1/messages" | "/v1/chat/completions"
         )
-}
-
-/// Whether `path` is a dashboard auth endpoint whose request body carries the
-/// session secret (the login `{"token": ...}`; logout is bodyless but symmetric).
-/// D7a R2 #1: the bare JSON key `token` is NOT in the global sensitive-key set
-/// (too many legitimate `token` fields elsewhere), so the access token would leak
-/// through the small-body `body_payload` dump. D7a R3 #1: a `body_sha256` + a
-/// `body_bytes` length on a login body form an OFFLINE verification oracle — an
-/// attacker with the logs can brute-force the token against the known digest and
-/// length. So for these endpoints we suppress ALL body-derived fields (digest,
-/// length, summary, AND payload), logging only non-body metadata.
-fn is_dashboard_auth_path(path: &str) -> bool {
-    matches!(path, "/dashboard/login" | "/dashboard/logout")
-}
-
-/// Body-derived tracing fields for the inbound-request log line. `None` for a
-/// dashboard auth endpoint (D7a R3 #1): emitting the body length or its SHA-256
-/// for a login body leaks an offline token-verification oracle, so an auth-path
-/// request logs NO body-derived field at all (not the digest, length, summary,
-/// nor — separately — the payload dump). `Some` for every other path carries the
-/// length, hex digest, and the (already-redacted) summary.
-struct BodyLogFields {
-    bytes: usize,
-    sha256: String,
-    summary: String,
-}
-
-/// Compute the body-derived log fields for `path`/`body`, returning `None` for a
-/// dashboard auth endpoint so the caller emits no body-derived field (D7a R3 #1
-/// — the digest + length are a token-verification oracle).
-fn body_log_fields(path: &str, body: &Bytes) -> Option<BodyLogFields> {
-    if is_dashboard_auth_path(path) {
-        return None;
-    }
-    Some(BodyLogFields {
-        bytes: body.len(),
-        sha256: hex::encode(Sha256::digest(body)),
-        summary: summarize_api_body(path, body),
-    })
 }
 
 /// Inbound `Content-Encoding` decompression. codex-tui 0.145+ zstd-compresses
@@ -576,51 +341,27 @@ async fn log_api_call(
         parts.headers.insert(header::CONTENT_LENGTH, len);
     }
 
-    // D7a R3 #1: for a dashboard auth endpoint (login/logout) NO body-derived
-    // field may be logged — a `body_sha256` + `body_bytes` length on the login
-    // body is an offline token-verification oracle. `body_log_fields` returns
-    // `None` there so we emit only non-body metadata; every other path logs the
-    // length, hex digest, and the redacted summary.
-    let is_auth_path = is_dashboard_auth_path(uri.path());
-    match body_log_fields(uri.path(), &body_bytes) {
-        Some(fields) => tracing::info!(
-            api_call_id = %api_call_id,
-            method = %method,
-            path = %uri.path(),
-            query = uri.query().unwrap_or(""),
-            content_type = %header_for_log(&headers, header::CONTENT_TYPE.as_str()),
-            user_agent = %header_for_log(&headers, header::USER_AGENT.as_str()),
-            anthropic_version = %header_for_log(&headers, "anthropic-version"),
-            anthropic_beta = %header_for_log(&headers, "anthropic-beta"),
-            openai_beta = %header_for_log(&headers, "openai-beta"),
-            request_id = %header_for_log(&headers, "x-request-id"),
-            authorization_present = headers.contains_key(header::AUTHORIZATION),
-            x_api_key_present = headers.contains_key("x-api-key"),
-            body_bytes = fields.bytes,
-            body_sha256 = %fields.sha256,
-            body_summary = %fields.summary,
-            "inbound API request"
-        ),
-        // Auth endpoint: log only non-body metadata (no length, digest, summary).
-        None => tracing::info!(
-            api_call_id = %api_call_id,
-            method = %method,
-            path = %uri.path(),
-            query = uri.query().unwrap_or(""),
-            content_type = %header_for_log(&headers, header::CONTENT_TYPE.as_str()),
-            user_agent = %header_for_log(&headers, header::USER_AGENT.as_str()),
-            anthropic_version = %header_for_log(&headers, "anthropic-version"),
-            anthropic_beta = %header_for_log(&headers, "anthropic-beta"),
-            openai_beta = %header_for_log(&headers, "openai-beta"),
-            request_id = %header_for_log(&headers, "x-request-id"),
-            authorization_present = headers.contains_key(header::AUTHORIZATION),
-            x_api_key_present = headers.contains_key("x-api-key"),
-            "inbound API request"
-        ),
-    }
-    // Never dump the auth-endpoint body (it carries the token, and even its
-    // length/digest are an oracle — handled above).
-    if !is_auth_path && body_bytes.len() <= API_LOG_PAYLOAD_DUMP_LIMIT_BYTES {
+    let body_sha256 = hex::encode(Sha256::digest(&body_bytes));
+    let body_summary = summarize_api_body(uri.path(), &body_bytes);
+    tracing::info!(
+        api_call_id = %api_call_id,
+        method = %method,
+        path = %uri.path(),
+        query = uri.query().unwrap_or(""),
+        content_type = %header_for_log(&headers, header::CONTENT_TYPE.as_str()),
+        user_agent = %header_for_log(&headers, header::USER_AGENT.as_str()),
+        anthropic_version = %header_for_log(&headers, "anthropic-version"),
+        anthropic_beta = %header_for_log(&headers, "anthropic-beta"),
+        openai_beta = %header_for_log(&headers, "openai-beta"),
+        request_id = %header_for_log(&headers, "x-request-id"),
+        authorization_present = headers.contains_key(header::AUTHORIZATION),
+        x_api_key_present = headers.contains_key("x-api-key"),
+        body_bytes = body_bytes.len(),
+        body_sha256 = %body_sha256,
+        body_summary = %body_summary,
+        "inbound API request"
+    );
+    if body_bytes.len() <= API_LOG_PAYLOAD_DUMP_LIMIT_BYTES {
         tracing::info!(
             api_call_id = %api_call_id,
             method = %method,
@@ -1452,8 +1193,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// The Responses-WS socket loop. See [`get_responses`] for the protocol rationale.
 async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     // `split` so the inbound `recv` and outbound `send` can be raced in the same
-    // `select!` without a double-`&mut` borrow conflict (the dashboard/debug WS
-    // loops use the same pattern).
+    // `select!` without a double-`&mut` borrow conflict.
     let (mut sink, mut ws_rx) = socket.split();
 
     // 1. Read the request frame. Respond to Ping; ignore Pong; bail on
@@ -2467,12 +2207,10 @@ fn model_id_from_value(model: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::body_log_fields;
     use super::responses_wire_event_data;
     use super::should_proxy_response_header;
     use axum::body::Bytes;
     use axum::http::HeaderName;
-    use sha2::Digest as _;
 
     /// Finding 1: the inbound redaction produces IDENTICAL redacted output on the
     /// inline (small) and `spawn_blocking` (large) paths — a secret-bearing field and
@@ -2579,38 +2317,6 @@ mod tests {
             observer.try_into_mut().is_ok(),
             "offload retained no clone of the inbound Bytes backing"
         );
-    }
-
-    /// D7a R3 #1 (REGRESSION): a `/dashboard/login` body must yield NO
-    /// body-derived log field. Emitting `body_sha256` + `body_bytes` (length) for
-    /// the login body is an offline token-verification oracle — an attacker with
-    /// the logs can brute-force the token against the digest and the known length.
-    /// So `body_log_fields` returns `None`, and the request line that follows it
-    /// carries NEITHER the token NOR its SHA-256 NOR the body length.
-    #[test]
-    fn auth_path_body_emits_no_body_derived_log_fields() {
-        let token = "s3cret-login-token";
-        let body = Bytes::from(format!(r#"{{"token":"{token}"}}"#));
-        let token_sha = hex::encode(sha2::Sha256::digest(token.as_bytes()));
-        let body_sha = hex::encode(sha2::Sha256::digest(&body));
-
-        // The login endpoint suppresses every body-derived field.
-        assert!(
-            body_log_fields("/dashboard/login", &body).is_none(),
-            "login body must produce no body-derived log fields (token oracle)"
-        );
-        // Logout is symmetric (bodyless, but the same path class).
-        assert!(body_log_fields("/dashboard/logout", &Bytes::new()).is_none());
-
-        // A normal inference path still logs the length + digest + summary, and
-        // that digest is over the body (never resembles the bare-token digest).
-        let normal =
-            body_log_fields("/v1/messages", &body).expect("non-auth path logs body-derived fields");
-        assert_eq!(normal.bytes, body.len());
-        assert_eq!(normal.sha256, body_sha);
-        // Sanity: the body digest is not the standalone token digest, so even the
-        // normal path never logs a digest of the bare token.
-        assert_ne!(normal.sha256, token_sha);
     }
 
     /// The full RFC 7230 §6.1 hop-by-hop set; must match the canonical list and

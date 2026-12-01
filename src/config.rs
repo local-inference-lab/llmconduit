@@ -6,7 +6,6 @@ use serde::ser::{SerializeMap, Serializer};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -630,158 +629,6 @@ pub struct Config {
     /// Policy applied to a residual image for a profile configured with
     /// `native_vision: false`. See [`UnsupportedImagePolicy`].
     pub unsupported_image_policy: UnsupportedImagePolicy,
-    /// Per-model price table (T13/D13), keyed by SERVED model id. Drives the
-    /// dashboard's flow `cost` roll-up + the Sankey cost coloring + the
-    /// `cost_per_min`/`cost_per_sec` rates. Loaded from the YAML `price_table:`
-    /// map and overridable wholesale by `LLMCONDUIT_PRICE_TABLE_JSON`. Empty by
-    /// default — an absent model simply has no price (cost stays `None`/0), which
-    /// is contract-valid (the frontend only requires finite rates when present).
-    pub price_table: HashMap<String, ModelPrice>,
-}
-
-/// One model's billing rates (T13/D13), per 1k tokens. Field names mirror the
-/// FROZEN frontend `ModelPrice` contract (`dashboard-frontend/src/api/types.ts`)
-/// byte-for-byte so the `/dashboard/api/topology` `price_table` validates. All
-/// three rates are finite (the frontend `isModelPrice` guard rejects NaN/Inf);
-/// `cached_per_1k` defaults to `0.0` when a config entry omits it. This is the
-/// SINGLE `ModelPrice` definition for the crate — the dashboard WS topology
-/// snapshot re-exports it so REST + WS agree on the wire shape.
-///
-/// Gap 07 — cached-price PRESENCE seam. `cached_per_1k` keeps its existing numeric
-/// type (`f64`, default `0.0`), but a `0.0` is AMBIGUOUS: "the provider charges 0
-/// for cache reads" is indistinguishable from "the config entry omitted the rate".
-/// The ADDITIVE `cached_price_configured` boolean records which it is — set `true`
-/// only when the source actually carried a `cached_per_1k` key (decided in the
-/// custom [`Deserialize`] below). Downstream cost-CONFIDENCE (`dashboard_api`)
-/// consumes THIS flag, NOT the numeric `0.0`: a flow that billed cached tokens at a
-/// CONFIGURED rate is `confident`, one that fell back to the default `0.0` is
-/// `estimated`. The flag is serialized additively (the frontend `isModelPrice`
-/// accepts it); `cached_per_1k` stays `number` so the topology/Sankey price table is
-/// NOT a second contract migration (spec 07 item 3).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct ModelPrice {
-    /// USD per 1k PROMPT (input) tokens.
-    pub input_per_1k: f64,
-    /// USD per 1k COMPLETION (output) tokens.
-    pub output_per_1k: f64,
-    /// USD per 1k CACHED (cache-read) prompt tokens. Defaults to `0.0` when the
-    /// config entry omits it (a provider with no cache discount). PRESERVES its
-    /// numeric type (gap 07) — presence is carried by `cached_price_configured`, not
-    /// by nulling this field.
-    pub cached_per_1k: f64,
-    /// Gap 07 — whether `cached_per_1k` was EXPLICITLY configured (a `cached_per_1k`
-    /// key was present in the source), distinguishing a real configured `0.0`
-    /// cache-read rate from an OMITTED one (which also defaults to `0.0`). The
-    /// cost-confidence seam reads this so a default-`0.0` cached charge is flagged
-    /// `estimated`, never silently `confident`. Additive on the wire.
-    #[serde(default)]
-    pub cached_price_configured: bool,
-}
-
-impl ModelPrice {
-    /// Construct a price with the cached rate EXPLICITLY configured (presence `true`).
-    /// The constructor for callers that genuinely set a cache-read rate (tests,
-    /// programmatic config). Use [`ModelPrice::without_cached`] when there is no
-    /// configured cache rate (presence `false`, rate defaults to `0.0`).
-    pub fn new(input_per_1k: f64, output_per_1k: f64, cached_per_1k: f64) -> Self {
-        Self {
-            input_per_1k,
-            output_per_1k,
-            cached_per_1k,
-            cached_price_configured: true,
-        }
-    }
-
-    /// Construct a price with NO configured cache-read rate (presence `false`): the
-    /// `cached_per_1k` numeric is the default `0.0` but `cached_price_configured` is
-    /// `false`, so the cost-confidence seam treats a cached charge as `estimated`.
-    pub fn without_cached(input_per_1k: f64, output_per_1k: f64) -> Self {
-        Self {
-            input_per_1k,
-            output_per_1k,
-            cached_per_1k: 0.0,
-            cached_price_configured: false,
-        }
-    }
-
-    /// Whether ALL three rates are finite (no NaN/±∞). The frozen `ModelPrice`
-    /// contract (and the frontend `isModelPrice` guard) requires finite rates;
-    /// `serde_json` serializes NaN/±∞ as `null`, which would silently corrupt the
-    /// `/dashboard/api/topology` price table on the wire. Config load uses this to
-    /// REJECT a malformed entry so the in-memory table only ever holds finite prices
-    /// (D13 R1 MED).
-    fn is_finite(&self) -> bool {
-        self.input_per_1k.is_finite()
-            && self.output_per_1k.is_finite()
-            && self.cached_per_1k.is_finite()
-    }
-}
-
-/// Custom `Deserialize` for [`ModelPrice`] that captures cached-price PRESENCE (gap
-/// 07). `cached_per_1k` is read as an `Option<f64>`: `Some` ⇒ the source carried the
-/// key, `None` ⇒ it was omitted (rate then defaults to `0.0`). This is how a real
-/// configured `0.0` cache-read rate is distinguished from an absent one — both have a
-/// `0.0` numeric, but only the configured one drives a `confident` cost.
-///
-/// PRESENCE round-trip (gap 07 review round 1, finding 3): `ModelPrice` SERIALIZES the
-/// additive `cached_price_configured` boolean (via the derived `Serialize`), so a
-/// re-parse MUST honor an EXPLICIT flag rather than re-deriving presence solely from
-/// `cached_per_1k`. Otherwise a [`ModelPrice::without_cached`] price (numeric
-/// `cached_per_1k: 0.0`, presence `false`) round-trips as CONFIGURED — its serialized
-/// `cached_per_1k: 0.0` is `Some`, so the old `is_some()` heuristic flipped presence to
-/// `true` and a default-`0.0` cached charge was silently re-tagged `confident`. So:
-/// PREFER the explicit `cached_price_configured` when present; fall back to the
-/// presence-of-`cached_per_1k` heuristic ONLY when the flag is absent (a hand-written
-/// YAML entry that gives a rate but no flag is still treated as configured). YAML and the
-/// `LLMCONDUIT_PRICE_TABLE_JSON` env override both feed through here.
-impl<'de> Deserialize<'de> for ModelPrice {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Raw {
-            input_per_1k: f64,
-            output_per_1k: f64,
-            #[serde(default)]
-            cached_per_1k: Option<f64>,
-            // An EXPLICIT presence flag (re-read on a round-trip of a serialized price).
-            // `None` ⇒ the source omitted it (hand-written config) ⇒ fall back to the
-            // cached_per_1k-presence heuristic below.
-            #[serde(default)]
-            cached_price_configured: Option<bool>,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        Ok(ModelPrice {
-            input_per_1k: raw.input_per_1k,
-            output_per_1k: raw.output_per_1k,
-            cached_per_1k: raw.cached_per_1k.unwrap_or(0.0),
-            // Prefer the explicit flag (round-trips a serialized `false` faithfully);
-            // else derive from whether a `cached_per_1k` key was present.
-            cached_price_configured: raw
-                .cached_price_configured
-                .unwrap_or_else(|| raw.cached_per_1k.is_some()),
-        })
-    }
-}
-
-/// Drop any price-table entry carrying a non-finite rate (NaN/±∞), logging the key
-/// so a misconfiguration is visible. YAML and the `LLMCONDUIT_PRICE_TABLE_JSON` env
-/// override both feed through here, so the in-memory `price_table` only ever holds
-/// finite `ModelPrice`s and the topology price serialization is always finite (D13
-/// R1 MED — `serde_json` would otherwise emit `null` for a NaN/Inf rate, violating
-/// the frozen finite-number contract the frontend `isModelPrice` guard rejects).
-fn retain_finite_prices(table: &mut HashMap<String, ModelPrice>) {
-    table.retain(|model, price| {
-        let finite = price.is_finite();
-        if !finite {
-            tracing::warn!(
-                model = %model,
-                "dropping price_table entry with non-finite rate (NaN/Inf)"
-            );
-        }
-        finite
-    });
 }
 
 #[derive(Debug, Clone)]
@@ -1259,12 +1106,6 @@ pub struct PersistedConfig {
     /// [`UnsupportedImagePolicy`].
     #[serde(default = "default_unsupported_image_policy")]
     pub unsupported_image_policy: UnsupportedImagePolicy,
-    /// Per-model price table (T13/D13), keyed by served model id. A YAML map of
-    /// `model: { input_per_1k, output_per_1k, cached_per_1k? }`. Wholesale-
-    /// overridable by `LLMCONDUIT_PRICE_TABLE_JSON` (mirrors the
-    /// `upstream_chat_kwargs` env-JSON pattern). Empty by default.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub price_table: HashMap<String, ModelPrice>,
 }
 
 fn default_bind_addr() -> String {
@@ -1381,7 +1222,6 @@ impl Default for PersistedConfig {
             image_cache_max_size: default_image_cache_max_size(),
             image_cache_ttl_secs: default_image_cache_ttl_secs(),
             unsupported_image_policy: default_unsupported_image_policy(),
-            price_table: HashMap::new(),
         }
     }
 }
@@ -1608,14 +1448,6 @@ impl Config {
             image_cache_max_size: config.image_cache_max_size.max(1),
             image_cache_ttl_secs: config.image_cache_ttl_secs,
             unsupported_image_policy: config.unsupported_image_policy,
-            price_table: {
-                // D13 R1 MED: reject any YAML price entry with a non-finite rate so
-                // the resolved table only holds finite prices (the topology price
-                // serialization is then always finite).
-                let mut table = config.price_table.clone();
-                retain_finite_prices(&mut table);
-                table
-            },
         })
     }
 
@@ -1635,20 +1467,6 @@ impl Config {
             .and_then(|profile| profile.upstream_model.clone())
             .or_else(|| self.upstream_model.clone())
             .unwrap_or_else(|| request_model.to_string())
-    }
-
-    /// The configured [`ModelPrice`] for `model` (T13/D13). Exact key match first,
-    /// then an ASCII-case-insensitive fallback (mirrors `model_profile`'s lookup),
-    /// so a price keyed `GLM-4.6` still matches a served `glm-4.6`. `None` when no
-    /// price is configured for the model — the dashboard then reports no `cost`
-    /// for that flow (contract: `cost` is `Option`), never a fabricated zero.
-    pub fn price_for(&self, model: &str) -> Option<ModelPrice> {
-        self.price_table.get(model).copied().or_else(|| {
-            self.price_table
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(model))
-                .map(|(_, price)| *price)
-        })
     }
 
     /// Whether `model` matches an ad-hoc `model_routes` entry by exact name
@@ -2581,19 +2399,6 @@ fn apply_env_overrides(config: &mut PersistedConfig) {
             _ => {}
         }
     }
-    // T13/D13: the per-model price table can be supplied wholesale as a JSON map
-    // via the environment (mirrors `LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON`). The
-    // env value REPLACES the YAML `price_table:` map when it parses; a malformed
-    // value is ignored so a typo cannot wipe a configured table silently.
-    if let Ok(value) = env::var("LLMCONDUIT_PRICE_TABLE_JSON")
-        && !value.trim().is_empty()
-        && let Ok(mut parsed) = serde_json::from_str::<HashMap<String, ModelPrice>>(&value)
-    {
-        // D13 R1 MED: drop any non-finite (NaN/Inf) env-supplied price so the table
-        // serializes finite numbers only (the frozen `ModelPrice` contract).
-        retain_finite_prices(&mut parsed);
-        config.price_table = parsed;
-    }
 }
 
 pub fn merge_json_maps(
@@ -2617,7 +2422,6 @@ mod tests {
     use super::Config;
     use super::JsonMap;
     use super::JsonValue;
-    use super::ModelPrice;
     use super::OrderedModelRoutes;
     use super::PersistedConfig;
     use super::PersistedFallbackUpstream;
@@ -2629,7 +2433,6 @@ mod tests {
     use super::default_config_path;
     use super::load_persisted_config;
     use super::merge_json_maps;
-    use super::retain_finite_prices;
     use super::write_persisted_config;
     use crate::models::chat::ChatCompletionRequest;
     use crate::upstream::BackendChatRequest;
@@ -2638,7 +2441,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::collections::BTreeMap as StdBTreeMap;
-    use std::collections::HashMap;
 
     #[test]
     fn merge_adjacent_rejects_non_content_role() {
@@ -3410,7 +3212,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         };
         write_persisted_config(&path, &config).expect("write config");
         let loaded = load_persisted_config(&path).expect("load config");
@@ -3482,7 +3283,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -3662,7 +3462,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -3738,7 +3537,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -3844,7 +3642,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -3950,7 +3747,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -4347,7 +4143,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -4409,7 +4204,6 @@ model_profiles:
             unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
-            price_table: std::collections::HashMap::new(),
         })
         .expect("config");
 
@@ -4561,275 +4355,5 @@ model_profiles:
 
         let dirs = config.debug_log_dirs();
         assert_eq!(dirs, vec![PathBuf::from("/tmp/llmconduit-shared")]);
-    }
-
-    // -- D13 price table -------------------------------------------------------
-
-    /// The YAML `price_table:` map deserializes into `Config.price_table` and
-    /// `price_for` resolves an exact key. A missing `cached_per_1k` defaults to
-    /// `0.0` (a provider with no cache discount), so a two-field entry is valid.
-    #[test]
-    fn price_table_loads_from_yaml_and_price_for_resolves() {
-        let persisted: PersistedConfig = serde_yaml::from_str(
-            "price_table:\n  glm-5.1:\n    input_per_1k: 2.0\n    output_per_1k: 6.0\n    \
-             cached_per_1k: 0.5\n  cheap-model:\n    input_per_1k: 0.1\n    output_per_1k: 0.2\n",
-        )
-        .expect("yaml parses");
-        let config = Config::from_persisted(&persisted).expect("config");
-
-        let glm = config.price_for("glm-5.1").expect("glm priced");
-        assert_eq!(glm.input_per_1k, 2.0);
-        assert_eq!(glm.output_per_1k, 6.0);
-        assert_eq!(glm.cached_per_1k, 0.5);
-        // The two-field entry defaults cached to 0.0.
-        let cheap = config.price_for("cheap-model").expect("cheap priced");
-        assert_eq!(cheap.cached_per_1k, 0.0);
-        // An unknown model has no price (cost will report null, never a fake zero).
-        assert!(config.price_for("unknown-model").is_none());
-    }
-
-    /// `price_for` falls back to an ASCII-case-insensitive match so a price keyed
-    /// `GLM-5.1` still resolves a served `glm-5.1` (mirrors `model_profile`).
-    #[test]
-    fn price_for_is_case_insensitive() {
-        let mut table = HashMap::new();
-        table.insert("GLM-5.1".to_string(), ModelPrice::without_cached(1.0, 2.0));
-        let persisted = PersistedConfig {
-            price_table: table,
-            ..Default::default()
-        };
-        let config = Config::from_persisted(&persisted).expect("config");
-        assert!(
-            config.price_for("glm-5.1").is_some(),
-            "a differently-cased served model still resolves its configured price"
-        );
-    }
-
-    /// `LLMCONDUIT_PRICE_TABLE_JSON` REPLACES the YAML price table wholesale (the
-    /// env-JSON override pattern), and a malformed value is ignored (a typo cannot
-    /// silently wipe a configured table).
-    #[test]
-    fn apply_env_overrides_price_table_json() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        unsafe {
-            std::env::set_var(
-                "LLMCONDUIT_PRICE_TABLE_JSON",
-                r#"{"env-model":{"input_per_1k":3.0,"output_per_1k":9.0,"cached_per_1k":1.0}}"#,
-            );
-        }
-        let mut config = PersistedConfig::default();
-        // Seed a YAML table the env override must REPLACE.
-        config.price_table.insert(
-            "yaml-model".to_string(),
-            ModelPrice::without_cached(1.0, 1.0),
-        );
-        apply_env_overrides(&mut config);
-        assert!(
-            config.price_table.contains_key("env-model"),
-            "the env JSON installs its model"
-        );
-        assert!(
-            !config.price_table.contains_key("yaml-model"),
-            "the env JSON REPLACES (not merges) the YAML table"
-        );
-
-        // A malformed value is ignored (the seeded table survives).
-        unsafe {
-            std::env::set_var("LLMCONDUIT_PRICE_TABLE_JSON", "{not valid json");
-        }
-        let mut config2 = PersistedConfig::default();
-        config2
-            .price_table
-            .insert("kept".to_string(), ModelPrice::without_cached(1.0, 1.0));
-        apply_env_overrides(&mut config2);
-        assert!(
-            config2.price_table.contains_key("kept"),
-            "a malformed env JSON is ignored, leaving the configured table intact"
-        );
-
-        unsafe {
-            std::env::remove_var("LLMCONDUIT_PRICE_TABLE_JSON");
-        }
-    }
-
-    /// D13 R1 MED: a price entry carrying a NON-finite rate (NaN / ±∞) is REJECTED at
-    /// config load so the in-memory table only ever holds finite prices — `serde_json`
-    /// serializes NaN/Inf as `null`, which would silently corrupt the
-    /// `/dashboard/api/topology` price table and violate the frozen finite-number
-    /// `ModelPrice` contract. Both the YAML load and the env override drop the bad
-    /// entry; a sibling finite entry survives.
-    #[test]
-    fn price_table_rejects_non_finite_rates_on_load() {
-        // YAML `.inf` parses to an infinite f64; the entry must be dropped, the finite
-        // sibling kept.
-        let persisted: PersistedConfig = serde_yaml::from_str(
-            "price_table:\n  good:\n    input_per_1k: 2.0\n    output_per_1k: 6.0\n  bad-inf:\n    \
-             input_per_1k: .inf\n    output_per_1k: 1.0\n",
-        )
-        .expect("yaml parses");
-        let config = Config::from_persisted(&persisted).expect("config");
-        assert!(
-            config.price_for("good").is_some(),
-            "a finite YAML price survives the finite filter"
-        );
-        assert!(
-            config.price_for("bad-inf").is_none(),
-            "a non-finite (∞) YAML price entry is dropped at load"
-        );
-
-        // The env-override path applies the SAME `retain_finite_prices` filter before
-        // installing the parsed table, so a NaN/±∞ in any of the three rate fields is
-        // dropped while finite siblings survive. (`serde_json` rejects bare
-        // `NaN`/overflow literals at parse time, so the filter is exercised directly on
-        // a parsed table — the exact post-parse value the env path feeds it.)
-        let mut table = HashMap::new();
-        table.insert("finite".to_string(), ModelPrice::without_cached(1.0, 2.0));
-        table.insert(
-            "nan-input".to_string(),
-            ModelPrice {
-                input_per_1k: f64::NAN,
-                output_per_1k: 2.0,
-                cached_per_1k: 0.0,
-                cached_price_configured: false,
-            },
-        );
-        table.insert(
-            "inf-cached".to_string(),
-            ModelPrice {
-                input_per_1k: 1.0,
-                output_per_1k: 2.0,
-                cached_per_1k: f64::INFINITY,
-                cached_price_configured: true,
-            },
-        );
-        retain_finite_prices(&mut table);
-        assert!(table.contains_key("finite"), "a finite price survives");
-        assert!(
-            !table.contains_key("nan-input"),
-            "a NaN rate in any field drops the entry"
-        );
-        assert!(
-            !table.contains_key("inf-cached"),
-            "an ∞ rate in any field drops the entry"
-        );
-    }
-
-    /// Gap 07 — cached-price PRESENCE seam. A `ModelPrice` deserialized from a source
-    /// that OMITS `cached_per_1k` has `cached_price_configured == false` (and the
-    /// numeric defaults to `0.0`); one that EXPLICITLY sets `cached_per_1k: 0.0` has
-    /// `cached_price_configured == true` — distinguishing a configured `0.0`
-    /// cache-read rate from an absent one even though BOTH carry the same `0.0`
-    /// numeric. This is the presence bit the cost-confidence seam reads (a default
-    /// `0.0` cached charge ⇒ `estimated`; a configured one ⇒ `confident`). Round-trips
-    /// through serialize → deserialize (AGENTS.md: no new wire field without a proof).
-    #[test]
-    fn model_price_cached_presence_distinguishes_configured_zero_from_omitted() {
-        // OMITTED cached_per_1k ⇒ presence false, numeric defaults to 0.0.
-        let omitted: ModelPrice =
-            serde_yaml::from_str("input_per_1k: 2.0\noutput_per_1k: 6.0\n").expect("yaml");
-        assert_eq!(omitted.cached_per_1k, 0.0);
-        assert!(
-            !omitted.cached_price_configured,
-            "an omitted cached rate is NOT configured"
-        );
-
-        // EXPLICIT cached_per_1k: 0.0 ⇒ presence true (a configured zero cache rate),
-        // distinct from the omitted case above despite the identical numeric.
-        let configured_zero: ModelPrice =
-            serde_yaml::from_str("input_per_1k: 2.0\noutput_per_1k: 6.0\ncached_per_1k: 0.0\n")
-                .expect("yaml");
-        assert_eq!(configured_zero.cached_per_1k, 0.0);
-        assert!(
-            configured_zero.cached_price_configured,
-            "an explicit cached_per_1k: 0.0 IS configured (distinct from omitted)"
-        );
-
-        // A configured non-zero rate is likewise present.
-        let configured: ModelPrice =
-            serde_yaml::from_str("input_per_1k: 2.0\noutput_per_1k: 6.0\ncached_per_1k: 0.5\n")
-                .expect("yaml");
-        assert_eq!(configured.cached_per_1k, 0.5);
-        assert!(configured.cached_price_configured);
-
-        // Round-trip the presence flag through JSON: serialize emits the additive
-        // `cached_price_configured` boolean; it survives a re-parse intact.
-        let json = serde_json::to_string(&configured).expect("serialize");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("re-parse");
-        assert_eq!(value["cached_per_1k"], serde_json::json!(0.5));
-        assert_eq!(value["cached_price_configured"], serde_json::json!(true));
-        let back: ModelPrice = serde_json::from_value(value).expect("deserialize");
-        assert!(back.cached_price_configured);
-        assert_eq!(back.cached_per_1k, 0.5);
-
-        // The `ModelPrice::new` constructor marks the cache rate configured; `without_cached`
-        // does not — the two programmatic seams matching the YAML semantics.
-        assert!(ModelPrice::new(1.0, 2.0, 0.0).cached_price_configured);
-        assert!(!ModelPrice::without_cached(1.0, 2.0).cached_price_configured);
-    }
-
-    /// Gap 07 review round 1, finding 3 — a NO-cache-rate price (`without_cached`,
-    /// numeric `cached_per_1k: 0.0`, presence `false`) MUST round-trip as STILL NOT
-    /// configured. The serialized form carries BOTH `cached_per_1k: 0.0` AND
-    /// `cached_price_configured: false`; the re-parse must PREFER the explicit `false`
-    /// flag over the presence-of-`cached_per_1k` heuristic (which would otherwise see
-    /// `Some(0.0)` and flip presence to `true`, silently re-tagging a default-`0.0`
-    /// cached charge as `confident`). This is the round-trip the prior presence test
-    /// only proved for the `true` case.
-    #[test]
-    fn model_price_configured_false_round_trips_as_not_configured() {
-        let unconfigured = ModelPrice::without_cached(2.0, 6.0);
-        assert!(!unconfigured.cached_price_configured);
-
-        // The serialized form carries the explicit flag alongside the numeric 0.0.
-        let json = serde_json::to_string(&unconfigured).expect("serialize");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("re-parse");
-        assert_eq!(value["cached_per_1k"], serde_json::json!(0.0));
-        assert_eq!(
-            value["cached_price_configured"],
-            serde_json::json!(false),
-            "serialize emits the explicit presence flag"
-        );
-
-        // The re-parse honors the explicit `false` — NOT re-derived to `true` from the
-        // present `cached_per_1k: 0.0`.
-        let back: ModelPrice = serde_json::from_value(value).expect("deserialize");
-        assert!(
-            !back.cached_price_configured,
-            "a serialized no-cache-rate price stays NOT configured on re-parse \
-             (explicit flag beats the cached_per_1k-presence heuristic)"
-        );
-        assert_eq!(back.cached_per_1k, 0.0);
-        assert_eq!(back, unconfigured, "full round-trip equality");
-
-        // A whole `Config` round-trip through YAML (the persisted path) preserves it too:
-        // the price serializes with its `cached_price_configured: false` and reloads NOT
-        // configured, so the cost-confidence seam keeps tagging its cached charge
-        // `estimated` rather than silently `confident`.
-        let mut table = HashMap::new();
-        table.insert("no-cache".to_string(), ModelPrice::without_cached(2.0, 6.0));
-        let persisted = PersistedConfig {
-            price_table: table,
-            ..Default::default()
-        };
-        let yaml = serde_yaml::to_string(&persisted).expect("serialize config");
-        let reloaded: PersistedConfig = serde_yaml::from_str(&yaml).expect("reload config");
-        let config = Config::from_persisted(&reloaded).expect("config");
-        let price = config.price_for("no-cache").expect("priced");
-        assert!(
-            !price.cached_price_configured,
-            "the no-cache-rate price survives a full Config YAML round-trip as NOT configured"
-        );
-
-        // An EXPLICIT `cached_price_configured: true` is honored even when
-        // `cached_per_1k` is OMITTED (the flag is authoritative when present).
-        let flag_only: ModelPrice = serde_yaml::from_str(
-            "input_per_1k: 2.0\noutput_per_1k: 6.0\ncached_price_configured: true\n",
-        )
-        .expect("yaml");
-        assert!(
-            flag_only.cached_price_configured,
-            "an explicit flag wins even with cached_per_1k omitted"
-        );
-        assert_eq!(flag_only.cached_per_1k, 0.0);
     }
 }

@@ -148,8 +148,8 @@ pub struct BucketCounts {
     /// accounting) bumps `count` but NOT this — so a window whose flows all lack usage
     /// reports `usage_samples == 0` and the strip renders `tokens_per_sec` as
     /// `unavailable` (`—`) instead of a fabricated `0`. The COST denominator is the
-    /// subset of these whose served model has a configured price; it is derived at
-    /// render time (`dashboard_api`) where the price table lives, so this layer stays
+    /// subset of these whose served model has a configured price; it is derived by
+    /// the caller via [`WindowReport::priced_sample_count`], so this layer stays
     /// price-agnostic.
     pub usage_samples: u64,
     /// Gap 07 — count of usage-bearing terminal flows in this bucket whose `cached`
@@ -158,9 +158,8 @@ pub struct BucketCounts {
     /// cache breakdown at all" (both sum to `0`), yet they differ for COST confidence:
     /// an unreported cached against a model with no configured cache rate is an
     /// `estimated` charge, not `confident`. This counter preserves that per-flow signal
-    /// so the window-level cost-confidence aggregate (`dashboard_api`) can flag a
-    /// window as `estimated` even when `cached_tokens == 0`. Price-agnostic (the cache
-    /// RATE presence is joined at render time where the price table lives).
+    /// so a window-level cost-confidence aggregate can flag a window as `estimated`
+    /// even when `cached_tokens == 0`. Price-agnostic.
     pub unreported_cached_samples: u64,
 }
 
@@ -562,9 +561,9 @@ pub struct WindowReport {
     pub histogram: Histogram,
     /// Gap 12 — the merged per-provider attempt tallies for the window, keyed by
     /// provider label. NOT serialized on the wire (`#[serde(skip)]`): the public
-    /// per-provider DTO is COMPUTED at render time via [`WindowReport::per_provider`]
-    /// (in `dashboard_api`, where it joins the topology nodes), exactly like the
-    /// window `percentiles` are computed at render rather than stored. This keeps the
+    /// per-provider DTO is COMPUTED at render time via [`WindowReport::per_provider`],
+    /// exactly like the window `percentiles` are computed at render rather than
+    /// stored. This keeps the
     /// raw internal [`ProviderSample`] (with its private histogram) off the wire and
     /// the snapshot payload unchanged.
     #[serde(skip)]
@@ -603,7 +602,7 @@ impl WindowReport {
     /// in `prices` (gap 01 finding 3) — the `cost_per_min` measurability denominator.
     /// `0` ⇒ no PRICED usage sample in the window ⇒ the strip renders `cost_per_min` as
     /// `unavailable` (`—`), distinguishing "unpriced model" from a genuine `$0.00`. The
-    /// price lookup matches [`crate::dashboard_api`]'s exact-then-case-insensitive rule.
+    /// caller supplies the price lookup as `has_price`.
     pub fn priced_sample_count<F>(&self, has_price: F) -> u64
     where
         F: Fn(&str) -> bool,
@@ -684,9 +683,8 @@ fn provider_latency_from_sample(provider: &str, sample: &ProviderSample) -> Prov
 }
 
 /// Clamp a metrics float to a finite value (`0.0` for NaN/Inf) so the per-provider DTO
-/// never carries a non-finite number that would fail `serde_json::to_vec` and 500 the
-/// `/topology` read (mirrors `dashboard_api::finite`). Local to this module so the
-/// per-provider DTO is self-contained.
+/// never carries a non-finite number that would fail `serde_json::to_vec`. Local to
+/// this module so the per-provider DTO is self-contained.
 fn finite_ms(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -1282,8 +1280,8 @@ impl MetricsLayer {
     }
 
     /// Collapse the rings into a [`MetricsView`] **AND** read `metrics_seq` in ONE
-    /// lock hold (D7b R2 finding 2). The `/dashboard/ws` initial snapshot pairs the
-    /// metrics body with its dedup cursor: reading `view()` and `metrics_seq()` as
+    /// lock hold. A reader that pairs the metrics body with its dedup cursor needs
+    /// both from one critical section: reading `view()` and `metrics_seq()` as
     /// SEPARATE lock acquisitions leaves a window where a mutation between them seeds an
     /// OLDER metrics body with a NEWER cursor — so the next live `metric_tick` (whose
     /// seq advanced only to that same mutation) is whole-frame-deduped on the client and

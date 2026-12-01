@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_debug_log_cleanup(gateway.config());
             let listener = TcpListener::bind(bind_addr).await?;
             log_listening(bind_addr);
-            log_debug_ui_status(&gateway, app_options, bind_addr);
+            log_debug_ui_status(app_options, bind_addr);
             tracing::info!("using config file {}", path.display());
             drop(gateway);
             axum::serve(listener, app.router()).await?;
@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_debug_log_cleanup(gateway.config());
             let listener = TcpListener::bind(bind_addr).await?;
             log_listening(bind_addr);
-            log_debug_ui_status(&gateway, app_options, bind_addr);
+            log_debug_ui_status(app_options, bind_addr);
             tracing::info!("using config file {}", path.display());
             drop(gateway);
             axum::serve(listener, app.router()).await?;
@@ -97,27 +97,10 @@ fn log_listening(bind_addr: impl std::fmt::Display) {
     );
 }
 
-/// Log the debug-UI / dashboard availability honestly: when `--with-debug-ui`
-/// is set, the D7 startup decision may have REFUSED to register the protected
-/// routes (non-loopback bind without a token + validated https origin). The
-/// gateway holds the auth context iff the routes registered, so we key the
-/// message off `dashboard_auth().is_some()` rather than the flag alone — and the
-/// precise refusal reason was already logged by `build_app_*` at WARN.
-fn log_debug_ui_status(
-    gateway: &llmconduit::engine::Gateway,
-    options: AppOptions,
-    bind_addr: impl std::fmt::Display,
-) {
-    if !options.with_debug_ui {
-        return;
-    }
-    if gateway.dashboard_auth().is_some() {
-        tracing::info!("debug UI + dashboard available at http://{bind_addr}/debug and /dashboard");
-    } else {
-        tracing::warn!(
-            "--with-debug-ui set but /debug and /dashboard were NOT registered \
-             (see the dashboard auth WARN above)"
-        );
+/// Log where the debug UI is served when `--with-debug-ui` is set.
+fn log_debug_ui_status(options: AppOptions, bind_addr: impl std::fmt::Display) {
+    if options.with_debug_ui {
+        tracing::info!("debug UI available at http://{bind_addr}/debug");
     }
 }
 

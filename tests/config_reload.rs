@@ -143,49 +143,6 @@ impl Server {
         std::fs::write(&temporary, contents).unwrap();
         std::fs::rename(temporary, &self.config).unwrap();
     }
-
-    async fn websocket(&self, endpoint: &str, cookie: &str) -> tokio::net::TcpStream {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let host = self.url.trim_start_matches("http://");
-        let mut socket = tokio::net::TcpStream::connect(host).await.unwrap();
-        socket.write_all(format!(
-            "GET {endpoint} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: {}\r\nCookie: {cookie}\r\n\r\n", self.url,
-        ).as_bytes()).await.unwrap();
-        let mut headers = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-        })
-        .await
-        .expect("WebSocket upgrade");
-        assert!(
-            headers.starts_with(b"HTTP/1.1 101"),
-            "{}",
-            String::from_utf8_lossy(&headers)
-        );
-        socket
-    }
-}
-
-async fn websocket_json(socket: &mut tokio::net::TcpStream) -> serde_json::Value {
-    use tokio::io::AsyncReadExt;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        assert_eq!(socket.read_u8().await.unwrap(), 0x81);
-        let length = socket.read_u8().await.unwrap();
-        assert_eq!(length & 0x80, 0);
-        let length = match length {
-            126 => u64::from(socket.read_u16().await.unwrap()),
-            127 => socket.read_u64().await.unwrap(),
-            length => u64::from(length),
-        };
-        assert!(length < 1024 * 1024);
-        let mut payload = vec![0; length as usize];
-        socket.read_exact(&mut payload).await.unwrap();
-        serde_json::from_slice(&payload).unwrap()
-    })
-    .await
-    .expect("WebSocket frame")
 }
 
 impl Drop for Server {
@@ -540,7 +497,7 @@ async fn cli_hot_reload_preserves_env_and_cli_route_precedence() {
 }
 
 #[tokio::test]
-async fn cli_hot_reload_keeps_streams_and_dashboard_sessions_and_history() {
+async fn cli_hot_reload_keeps_in_flight_streams() {
     use axum::{
         Json, Router,
         body::Body,
@@ -580,36 +537,10 @@ async fn cli_hot_reload_keeps_streams_and_dashboard_sessions_and_history() {
         &format!("upstream_base_url: {first_url}/v1\n"),
         Launch {
             args: &["--with-debug-ui"],
-            env: &[("LLMCONDUIT_DASHBOARD_TOKEN", "reload-test-token")],
             ..Launch::default()
         },
     )
     .await;
-    let login = server
-        .post("/dashboard/login", json!({"token":"reload-test-token"}))
-        .await;
-    assert!(login.status().is_success());
-    let cookie = login.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let flows = || async {
-        let response = server
-            .client
-            .get(format!("{}/dashboard/api/flows", server.url))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "dashboard cookie must survive reload"
-        );
-        response.json::<serde_json::Value>().await.unwrap()
-    };
     let response = server
         .post(
             "/v1/responses",
@@ -626,10 +557,6 @@ async fn cli_hot_reload_keeps_streams_and_dashboard_sessions_and_history() {
     })
     .await
     .expect("first upstream delta");
-    let before = flows().await;
-    assert_eq!(before["flows"].as_array().unwrap().len(), 1, "{before}");
-    let active_id = before["flows"][0]["api_call_id"].clone();
-    assert!(active_id.is_string());
     let original = std::fs::read_to_string(&server.config).unwrap();
     server.atomic_replace(&original.replace(&first_url, &second.uri()));
     server
@@ -637,8 +564,6 @@ async fn cli_hot_reload_keeps_streams_and_dashboard_sessions_and_history() {
             server.model().await == "model-b"
         })
         .await;
-    let during = flows().await;
-    assert_eq!(during["flows"][0]["api_call_id"], active_id);
     let response = server
         .post(
             "/v1/responses",
@@ -658,50 +583,4 @@ async fn cli_hot_reload_keeps_streams_and_dashboard_sessions_and_history() {
     assert!(body.contains("response.completed"), "{body}");
     assert!(body.contains("from-a-finished"), "{body}");
     assert!(!body.contains("model-b"));
-    let after = flows().await;
-    let rows = after["flows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(
-        rows.iter().all(|flow| flow["status"] == "completed"),
-        "{after}"
-    );
-}
-
-#[tokio::test]
-async fn cli_hot_reload_updates_prices_on_an_open_dashboard_websocket() {
-    let upstream = upstream("model-a").await;
-    let server = Server::start_with(&format!(
-        "upstream_base_url: {}/v1\nprice_table:\n  model-a:\n    input_per_1k: 1.0\n    output_per_1k: 1.0\n",
-        upstream.uri(),
-    ), Launch { args: &["--with-debug-ui"], ..Launch::default() }).await;
-    let response = server
-        .post(
-            "/v1/responses",
-            json!({"model":"model-a", "input":"hello", "store":false}),
-        )
-        .await;
-    assert!(response.status().is_success());
-    let mut socket = server.websocket("/dashboard/ws", "").await;
-    let initial = websocket_json(&mut socket).await;
-    assert_eq!(initial["type"], "snapshot");
-    let cost = initial["metrics"]["cost_per_min"].as_f64().unwrap();
-    assert!(cost > 0.0, "{initial}");
-    let original = std::fs::read_to_string(&server.config).unwrap();
-    server.atomic_replace(&original.replace("1.0", "2.0"));
-    tokio::time::timeout(Duration::from_secs(8), async {
-        loop {
-            let frame = websocket_json(&mut socket).await;
-            if let Some(batch) = frame["batch"].as_array()
-                && batch.iter().any(|payload| {
-                    payload["cost_per_min"]
-                        .as_f64()
-                        .is_some_and(|updated| (updated - 2.0 * cost).abs() < 1e-9)
-                })
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("live prices update without another inference request");
 }

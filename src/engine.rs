@@ -147,12 +147,6 @@ pub struct Gateway {
     /// `DashboardFlowStore::disabled()` when `--with-debug-ui` is off, so every
     /// store op is a no-op and the production hot path is unchanged.
     flow_store: crate::dashboard_flow::DashboardFlowStore,
-    /// D7 dashboard/`/debug` auth context (env-only secrets), shared as the
-    /// router's auth-layer state. `None` when the debug UI is off OR when the
-    /// startup decision refused to register the protected routes — in either
-    /// case the auth-gated routes are simply not registered. NEVER built from
-    /// the persisted `Config` (secrets are read from the environment).
-    dashboard_auth: Option<Arc<crate::dashboard_auth::DashboardAuth>>,
     upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
     /// D4 published topology health: the latest versioned
     /// `Arc<ProviderHealthSnapshot>`, swapped by the publication task (1 s tick +
@@ -714,7 +708,6 @@ impl Gateway {
             raw_output,
             flow_store,
             abort_hub,
-            dashboard_auth: None,
             upstream_model_catalog: Arc::new(Mutex::new(None)),
             provider_health: ProviderHealthPublisher::default(),
             // D5: disabled by default (zero overhead); the DI root attaches an
@@ -770,7 +763,7 @@ impl Gateway {
     /// the `--with-debug-ui` DI branch). Consuming builder so it threads through the
     /// `Gateway::new(...)` → `Arc::new` construction WITHOUT widening the constructor
     /// signature (every test that builds a bare `Gateway` keeps the default
-    /// `disabled()` layer — zero overhead). Mirrors `with_dashboard_auth`.
+    /// `disabled()` layer — zero overhead).
     pub fn with_metrics(mut self, metrics: crate::metrics::MetricsLayer) -> Self {
         self.metrics = metrics;
         self
@@ -851,25 +844,6 @@ impl Gateway {
         );
     }
 
-    /// Attach the D7 dashboard auth context (built from the environment in the
-    /// DI root). Consuming builder so it threads through the `Gateway::new(...)`
-    /// → `Arc::new` construction without widening the constructor signature
-    /// (every test that builds a bare `Gateway` keeps `dashboard_auth: None`).
-    pub fn with_dashboard_auth(
-        mut self,
-        auth: Option<Arc<crate::dashboard_auth::DashboardAuth>>,
-    ) -> Self {
-        self.dashboard_auth = auth;
-        self
-    }
-
-    /// The dashboard/`/debug` auth context, when the protected routes are
-    /// registered. `None` when the debug UI is off or the startup decision
-    /// refused registration.
-    pub fn dashboard_auth(&self) -> Option<Arc<crate::dashboard_auth::DashboardAuth>> {
-        self.dashboard_auth.clone()
-    }
-
     /// Access the dashboard FlowStore (D1). `is_enabled()` is `false` when the
     /// debug UI is off, in which case every store op is a no-op.
     pub fn flow_store(&self) -> &crate::dashboard_flow::DashboardFlowStore {
@@ -890,8 +864,7 @@ impl Gateway {
     /// `AppError::cancelled()` (HTTP 499) and the L1 guard's `Drop` finalizes the record
     /// `Cancelled` (which also removes the token from the hub). No tokens are duplicated
     /// or replayed — a mid-stream kill is a cancel, not a retry (AGENTS.md "Failover
-    /// only pre-first-chunk"). The mutation+CSRF gate is applied by the route layer
-    /// (D7/D13 via [`MutationPolicy`](crate::dashboard_auth::MutationPolicy)), NOT here.
+    /// only pre-first-chunk").
     pub fn abort(&self, api_call_id: &str) -> bool {
         self.abort_hub.abort(api_call_id)
     }
@@ -914,22 +887,6 @@ impl Gateway {
             self.image_cache = previous.image_cache.clone();
         }
         self
-    }
-
-    /// D13: the configured [`ModelPrice`](crate::config::ModelPrice) for `model`,
-    /// keyed by the SERVED model id (exact, then case-insensitive). `None` when no
-    /// price is configured — the dashboard then reports no `cost` for that flow.
-    /// A thin pass-through to [`Config::price_for`] so the dashboard REST handlers
-    /// + the flow-cost roll-up resolve prices without reaching into `config()`.
-    pub fn price_for(&self, model: &str) -> Option<crate::config::ModelPrice> {
-        self.config.price_for(model)
-    }
-
-    /// D13: the whole per-model price table (`/dashboard/api/topology` returns it,
-    /// the Sankey colors edges from it). A borrow of the `Config`-owned map; empty
-    /// when none is configured (contract-valid — an empty `price_table` validates).
-    pub fn price_table(&self) -> &std::collections::HashMap<String, crate::config::ModelPrice> {
-        &self.config.price_table
     }
 
     pub fn upstream_client(&self) -> Arc<dyn UpstreamClient> {
@@ -1343,7 +1300,7 @@ impl Gateway {
             if degraded_images > 0 {
                 // MVP observability (AC-6): a WARN log plus a monitor phase via
                 // `emit_with` (no-op under `MonitorHub::disabled()`). The
-                // response header/dashboard flag are a documented follow-up —
+                // response header is a documented follow-up —
                 // the engine returns a bare `ReceiverStream`, so surfacing this
                 // there needs a metadata wrapper, out of scope here.
                 tracing::warn!(

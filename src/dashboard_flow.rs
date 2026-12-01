@@ -77,9 +77,7 @@ const ENV_CAPTURE_UPSTREAM_RESPONSE: &str = "LLMCONDUIT_DASHBOARD_CAPTURE_UPSTRE
 
 /// A boolean env flag is true only for the explicit affirmative values `1`/`true`/
 /// `yes` (case-insensitive). Anything else — including unset — is false, so upstream
-/// response capture stays OFF unless explicitly opted in. Mirrors
-/// [`crate::dashboard_auth`]'s `env_flag` (kept local so this module owns its own gate
-/// rather than widening that one's visibility).
+/// response capture stays OFF unless explicitly opted in.
 fn capture_response_env_flag() -> bool {
     matches!(
         std::env::var(ENV_CAPTURE_UPSTREAM_RESPONSE)
@@ -98,8 +96,7 @@ pub const CLAIM_CLAIMED_L1: u8 = 1;
 pub const CLAIM_FINALIZED: u8 = 2;
 
 /// D6 **AbortHub**: the live-cancellation registry keyed by `api_call_id` (= the
-/// flow `:id`), so `POST /dashboard/api/flows/:id/kill` can cancel a stuck server-side
-/// stream WITHOUT rekeying (the `:id` IS the `api_call_id`; spec D6 decision).
+/// flow id), so [`AbortHub::abort`] can cancel a stuck server-side stream.
 ///
 /// Lifecycle is owned by the D3 L1 [`TelemetryGuard`], NOT the kill route: the guard
 /// REGISTERS its [`CancellationToken`] under `api_call_id` the instant it CASes
@@ -1687,8 +1684,8 @@ impl DashboardFlowStore {
     }
 
     /// Body-free snapshot summaries **AND** the FlowStore domain `seq`, captured in ONE
-    /// lock hold (D7b R2 finding 2). The `/dashboard/ws` initial snapshot MUST seed its
-    /// `flow_seq` dedup baseline from the SAME critical section that produced `flows`:
+    /// lock hold. A reader MUST seed its `flow_seq` dedup baseline from the SAME
+    /// critical section that produced `flows`:
     /// reading `snapshot_summaries()` and `flow_seq()` as SEPARATE lock acquisitions
     /// leaves a window where a mutation between them seeds an OLDER body with a NEWER
     /// cursor — so that mutation's own live flow frame (stamped at the older `record_seq`
