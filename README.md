@@ -64,7 +64,7 @@ Running without a command is `start` with the default configuration path.
 
 | Flag | Applies to | Meaning |
 |-|-|-|
-| `--with-debug-ui` | all | Serve the request inspector at `/debug`. See [`/debug`](#debug). |
+| `--with-debug-ui` | all | Serve the traffic inspector at `/debug`. See [`/debug`](#debug). |
 | `--config <PATH>` | all commands | Configuration file to use instead of the default path. |
 | `--raw` | `start` | Write model output text to stdout as it streams, for requests on the engine path. Log output is discarded in this mode. |
 | `--model-route <NAME=URL[,UPSTREAM_MODEL]>` | `start` | Add a model route; repeatable. `NAME` may be a glob. A route given here replaces a file route of the same name. |
@@ -707,19 +707,75 @@ tool and is returned to the client to run.
 
 ## `/debug`
 
-`llmconduit start --with-debug-ui` serves a request inspector at `http://<bind_addr>/debug`. It
-shows requests as they happen: the client's request, each request body actually sent to an
-upstream, the streamed text, reasoning and tool calls, token usage, and the final response.
-Images in requests are displayed.
+`llmconduit start --with-debug-ui` serves a traffic inspector at `http://<bind_addr>/debug`. The
+page is embedded in the binary and loads nothing from outside the gateway. It follows the system
+light or dark theme, with a toggle in the top bar.
 
 **`/debug` is unauthenticated and shows complete prompts, images and responses, unredacted.**
 Anyone who can reach the port can read them. Use it only with a bind address you trust, such as
 the loopback default.
 
+The top bar shows the state of the page's connection to the gateway, the number of requests in
+flight, the requests received in the last minute, the requests that failed in the last five
+minutes, and how many upstreams are reachable. Three views sit under it, and the URL names the
+view, the selected request and its tab (`#/live`, `#/requests/<id>/timeline`, `#/upstreams`), so a
+reload or a pasted link returns to the same place.
+
+**Live** shows each request in flight as a card: model, protocol, path, upstream, elapsed time,
+tokens per second and the end of the streaming output, with reasoning set apart from answer text
+and tool calls named. Requests that finished in the last 90 seconds stay below. With nothing in
+flight the view lists the base URL to give each kind of client.
+
+**Requests** lists every retained request, newest first: status (running, completed, incomplete,
+failed), protocol (Messages, Responses, Responses WS, Chat, Completions), path (native or engine),
+the model that served it, upstream, client, start time, duration, tokens in and out, tokens per
+second, and the start of the last user message. A failed request shows its error instead. The list
+filters by status, protocol, path, model and upstream, and its search matches ids, models, errors,
+streamed text and the full text of every retained payload. Selecting a request opens:
+
+- a summary: status and HTTP status, protocol, path, requested and served model, upstream name and
+  base URL, client, time to first token, total time, prompt, cached, completion and reasoning
+  tokens, tokens per second, finish reason, and the error text of a failed request. Buttons copy
+  the request id, copy the client's request as a `curl` command against the gateway, and download
+  everything retained for the request as one JSON file;
+- **Conversation**: the system prompt, the tools offered with their parameter schemas, the
+  messages with images shown inline, tool calls with their results attached, reasoning, and the
+  response as it streams. The transcript is read from the request as it was sent upstream, or as
+  the client sent it;
+- **Wire**: the client's request, every request sent upstream (labelled with round, attempt and
+  upstream) and the final response, as a collapsible JSON tree with search and copy. An upstream
+  request can be shown as a diff against the client's request, which makes the gateway's changes
+  (model id, system prompt prefix, sampling defaults, removed tools, `store`) visible; when the
+  two are in different protocols they are shown side by side (Split) instead;
+- **Timeline**: a waterfall from receipt to completion: each upstream request with its HTTP
+  status, time to response headers and failure reason, a failover to the next upstream, the first
+  token, server tool phases, and the end.
+
+**Upstreams** lists every configured and discovered upstream with its base URL, role (primary,
+fallback, model route), load-balance group, `native_apis`, whether it is reachable and since when,
+the age of the last probe, the last error, the requests outstanding on a load-balanced upstream,
+and the models it lists with their context windows. The same data is served as JSON at
+`GET /debug/upstreams`; it contains no API keys.
+
+| Key | Action |
+|-|-|
+| `j` / `k`, `↓` / `↑` | Move through the request list. With a request open, open the next one. |
+| `Enter` | Open the request under the cursor. |
+| `1` `2` `3` | Conversation, Wire, Timeline. |
+| `/` | Search. |
+| `Esc` | Leave the search field, close the open request, or clear the filters. |
+
+Requests on `/v1/messages`, `/v1/responses` (HTTP and WebSocket), `/v1/chat/completions` and
+`/v1/completions` are recorded on both paths, including requests the gateway refuses before
+dispatch. `/v1/messages/count_tokens` and `/v1/models` are not. Token counts are the upstream's
+own; where it reports none while a response streams, the page estimates the output from the text
+and marks the figure with `~`.
+
 History is kept in memory only and is gone after a restart. The inspector keeps up to 512
 requests, drops a request 30 minutes after its last event, and holds at most 128 MiB of request
 and response bodies (24 MiB per request), dropping the oldest bodies first. Without the
-flag the `/debug` routes return 404 and nothing is recorded.
+flag the `/debug` routes return 404 and nothing is recorded. The page stores its theme, filters
+and tab choices in the browser's `localStorage`.
 
 ## Logging
 
@@ -802,7 +858,7 @@ With host networking the bind address is the host's own, so set it explicitly as
 | `GET /v1/models` | The models of all upstreams. With an `anthropic-version` or `anthropic-beta` header the list is in Anthropic's format and accepts `limit`, `after_id` and `before_id`. |
 | `GET /health` | `{"status":"healthy"}` |
 | `GET /` | `{"status":"ok"}` |
-| `GET /debug`, `/debug/app.js`, `/debug/images/{hash}`, `/debug/ws` | The request inspector. Only with `--with-debug-ui`. |
+| `GET /debug`, `/debug/{app.js,ui.js,core.js,app.css}`, `/debug/images/{hash}`, `/debug/upstreams`, `/debug/ws` | The traffic inspector: page, assets, extracted images, upstream report and event stream. Only with `--with-debug-ui`. |
 
 Request bodies may be compressed with `Content-Encoding: zstd`, `gzip`, `deflate` or `br`. Any
 other path returns 404.

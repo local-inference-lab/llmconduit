@@ -44,10 +44,12 @@ cargo fmt                      # format
 | `src/upstream.rs` | `UpstreamClient` trait and its three clients (leaf, fallback chain, routing), request finalization, context-overflow retry, forwarding (`proxy`) |
 | `src/upstream/health.rs` | Endpoint reachability, last good model list, background probers, member backoff |
 | `src/upstream/balance.rs` | Least-outstanding-requests reservation for load-balance groups |
+| `src/upstream/describe.rs` | Description of every upstream endpoint for `GET /debug/upstreams` |
 | `src/discovery.rs` | mDNS browser for Flare servers and the overlay that turns them into upstreams |
 | `src/search.rs` | `SearchClient` trait and the Brave client |
-| `src/monitor.rs`, `src/monitor/payload.rs` | Event hub behind `/debug`: retention budgets, snapshots, image store |
-| `src/debug_ui.rs`, `src/debug.html`, `src/debug_app.js` | `/debug` page, script, image and WebSocket handlers |
+| `src/monitor.rs`, `src/monitor/payload.rs` | Event hub behind `/debug`: event model, derived request summary, retention budgets, snapshots, image store |
+| `src/debug_ui.rs` | Handlers for the `/debug` page, its assets, extracted images, the upstreams report and the event WebSocket |
+| `src/debug/` | The `/debug` page: `index.html`, `app.css`, `core.js` (DOM-free logic), `ui.js` (widgets), `app.js` (socket and views) |
 | `src/sse_guard/` | Per-frame byte cap for upstream SSE streams |
 | `src/tool_delta_gate.rs` | Buffers streamed tool-argument deltas until the tool name is classified |
 | `src/redaction.rs` | Secret-key and image-URI redaction for log output |
@@ -122,9 +124,21 @@ With `discovery.flare: true`, `src/discovery.rs` browses mDNS for `_flare._tcp.l
 
 ## `/debug` and the event hub
 
-`--with-debug-ui` registers `/debug`, `/debug/app.js`, `/debug/images/{hash}` and `/debug/ws` and creates an enabled `MonitorHub`; otherwise the hub is `MonitorHub::disabled()`. Both request paths report `MonitorEventKind` events: the engine directly, the native path through `native::observe`, and the leaf client for each on-wire upstream request. The hub serializes each event once, broadcasts it, and retains it per request under fixed budgets (see the constants at the top of `src/monitor.rs`). Payloads are shown as sent, without redaction; base64 images are stored once by SHA-256 and served by `/debug/images/{hash}`.
+`--with-debug-ui` registers `/debug`, `/debug/{asset}`, `/debug/images/{hash}`, `/debug/upstreams` and `/debug/ws` and creates an enabled `MonitorHub`; otherwise the hub is `MonitorHub::disabled()` and the routes are 404.
 
-The disabled hub must stay zero-cost: emit through `emit_with` so the event is built only when enabled, and gate any loop or allocation that exists only for the hub on `is_enabled()`. An observer failure must never change, delay or fail the relayed response.
+**Events.** Request-path code reports `MonitorEventKind` events keyed by a `resp_…` id:
+
+- `RequestStarted` carries the requested model, input statistics, a preview of the last user text, and a `DebugOrigin` (protocol, path, client `User-Agent`, stream flag) built by the HTTP layer. `RequestPayload` is the client's body as sent: on the engine path the handler hands it to `Gateway::stream_responses_from` in a `ClientCapture`, which the engine takes once the turn reports itself; a capture still in place after an error means the request was refused before any turn, and `report_refused` in `src/http.rs` records it.
+- `UpstreamRequest` is one on-wire request, emitted by the leaf client with its target (upstream name, base URL, model sent). `UpstreamOutcome` is how that request ended: status, time to response headers, failure kind and message, and whether another attempt follows. The leaf emits it for both paths; the failover layer adds one when a chat stream opens and then fails before its first chunk. `will_retry` comes from `RetryHint`, which the failover layer (a later chain member exists) and the routing layer (a load-balance sibling is left) set on each attempt; dispatch never reads the hint.
+- Text deltas, `FunctionCallArgumentsDelta` (with the tool name once known), `ToolPhase`, `Usage` (a running total), `FinalResponse`, `ResponseMeta` (HTTP status sent to the client and the finish reason), then `Completed` or `Failed`. The engine emits these directly; `native::observe` derives them from the relayed bytes of a forwarded response in each protocol.
+
+**Hub.** `src/monitor.rs` serializes each event once into a `/debug/ws` frame, broadcasts it and retains it per request under the budgets at the top of the file. It derives what no single emitter knows: round and attempt numbers (an upstream request that follows an outcome with `will_retry` is the next attempt of the same round, any other opens a round), the first-token time, and the terminal status, where `incomplete` means the output was cut at a token limit. The request summary (`DebugRequest`) is sent again to live subscribers whenever one of its fields changes; a snapshot carries it once. Snapshot and live frames have the same shapes, and `hello` carries `DEBUG_PROTOCOL_VERSION`. Payloads are shown as sent, without redaction; base64 images are stored once by SHA-256 and served by `/debug/images/{hash}`.
+
+**Upstreams report.** `UpstreamClient::describe_upstreams` (`src/upstream/describe.rs`) lists every endpoint with its role, chain and group membership, health and last good model list from in-memory state; `GET /debug/upstreams` serves it with the discovery flag from the configuration. It names no API key and performs no network IO.
+
+**Page.** `src/debug/` is embedded with `include_str!` and served under a Content-Security-Policy with no inline script or style and no outside origin: `index.html`, `app.css`, and three ES modules. `core.js` is DOM-free (store, metrics, filters, conversation extraction, JSON tree and diff models, timeline model, hash routing) and is what `tests/debug_app.test.cjs` exercises under node; `ui.js` holds the widgets; `app.js` holds the socket and the views. There is no build step and no dependency. Untrusted content enters the document only as text nodes or through attribute setters, never as HTML, and styles are set through the CSSOM, never a `style` attribute. Views repaint at most once per animation frame, and a payload body is parsed only when a view needs it.
+
+The disabled hub must stay zero-cost: emit through `emit_with` so the event is built only when enabled, and gate any clock read, loop or allocation that exists only for the hub on `is_enabled()`. An observer or hub failure must never change, delay or fail the relayed response. A field added to an event needs a Rust test, and one the page reads needs a case in `tests/debug_app.test.cjs`; `tests/debug_page.rs` covers what the hub is told over HTTP on both paths, the upstreams report and the served assets.
 
 ## Conventions
 
