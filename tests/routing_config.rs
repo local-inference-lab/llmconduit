@@ -279,7 +279,17 @@ async fn strict_routing_disables_global_and_nested_fallbacks() {
             .backend_candidate_plan("primary-model")
             .await;
         assert_eq!(candidates.candidates.len(), 1);
-        assert!(fallback.received_requests().await.unwrap().is_empty());
+        // Only requests under the API base count: other local processes may
+        // probe a freshly bound loopback port.
+        assert!(
+            fallback
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| !request.url.path().starts_with("/v1/")),
+            "the fallback must receive nothing from the gateway"
+        );
         assert_eq!(chat_post_hits(&secondary).await, 0);
     }
 }
