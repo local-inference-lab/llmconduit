@@ -9,6 +9,7 @@
 
 mod common;
 
+use common::chat_text_sse_body;
 use common::config_from_yaml;
 use llmconduit::config::Config;
 use serde_json::json;
@@ -28,20 +29,6 @@ use http::Request;
 // `/v1/chat/completions` setup, factored so each test states only what differs.
 // ---------------------------------------------------------------------------
 
-/// Minimal single-chunk chat-completions SSE body for a wiremock upstream.
-fn chat_sse_body(id: &str, content: &str) -> String {
-    let chunk = json!({
-        "id": id,
-        "choices": [{
-            "index": 0,
-            "delta": {"content": content},
-            "finish_reason": null
-        }],
-        "usage": null
-    });
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
-}
-
 /// Mount a `/v1/models` catalog on `server` exposing exactly `ids`.
 async fn mount_models_catalog(server: &MockServer, ids: &[&str]) {
     let data: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
@@ -53,7 +40,7 @@ async fn mount_models_catalog(server: &MockServer, ids: &[&str]) {
 }
 
 /// Mount an UNCONDITIONAL streaming `/v1/chat/completions` target that always
-/// answers with `chat_sse_body("chat", label)`. Used where the test asserts on
+/// answers with `chat_text_sse_body("chat", label)`. Used where the test asserts on
 /// hit COUNT (a target that must, or must not, be reached) rather than the body.
 async fn mount_chat_target(server: &MockServer, label: &str) {
     Mock::given(method("POST"))
@@ -61,7 +48,7 @@ async fn mount_chat_target(server: &MockServer, label: &str) {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_sse_body("chat", label)),
+                .set_body_string(chat_text_sse_body("chat", label)),
         )
         .mount(server)
         .await;
@@ -69,7 +56,7 @@ async fn mount_chat_target(server: &MockServer, label: &str) {
 
 /// Mount a streaming `/v1/chat/completions` target that only matches when the
 /// request body carries `{"model": model}` — proving the leaf rewrote the model
-/// to `model` before dispatch. Replies with `chat_sse_body(id, label)`.
+/// to `model` before dispatch. Replies with `chat_text_sse_body(id, label)`.
 async fn mount_chat_target_for_model(server: &MockServer, model: &str, id: &str, label: &str) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -77,7 +64,7 @@ async fn mount_chat_target_for_model(server: &MockServer, model: &str, id: &str,
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_sse_body(id, label)),
+                .set_body_string(chat_text_sse_body(id, label)),
         )
         .mount(server)
         .await;
@@ -999,7 +986,7 @@ async fn reasoning_effort_map_reaches_backend_chat_template_kwargs() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_sse_body("chat-glm", "ok")),
+                .set_body_string(chat_text_sse_body("chat-glm", "ok")),
         )
         .mount(&backend)
         .await;

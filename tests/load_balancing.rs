@@ -1,5 +1,8 @@
+mod common;
+
 use axum::body::Body;
 use axum::body::Bytes;
+use common::chat_text_sse_body;
 use futures::StreamExt;
 use http::{HeaderMap, Request};
 use llmconduit::config::{Config, PersistedConfig};
@@ -15,14 +18,6 @@ use std::time::Duration;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn sse(label: &str) -> String {
-    let chunk = json!({"id": label, "choices": [{"index": 0,
-        "delta": {"content": label}, "finish_reason": null}]});
-    let end = json!({"id": label, "choices": [{"index": 0,
-        "delta": {}, "finish_reason": "stop"}]});
-    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
-}
 
 async fn server(label: &str, models: &[(&str, i64)]) -> MockServer {
     let server = MockServer::start().await;
@@ -66,7 +61,7 @@ async fn mount_replica(server: &MockServer, label: &str, models: &[(&str, i64)])
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse(label)),
+                .set_body_string(chat_text_sse_body(label, label)),
         )
         .mount(server)
         .await;
@@ -486,7 +481,7 @@ async fn pending_headers_are_counted_and_cancellation_releases_load() {
             signal.notify_one();
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_secs(30))
-                .set_body_string(sse("a"))
+                .set_body_string(chat_text_sse_body("a", "a"))
         })
         .with_priority(1)
         .up_to_n_times(1)

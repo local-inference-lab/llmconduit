@@ -2,8 +2,11 @@
 //! speaks the client's protocol is forwarded to the same path with only the
 //! documented patches, and the upstream's response is relayed byte for byte.
 
+mod common;
+
 use axum::Router;
 use axum::body::Body;
+use common::chat_text_sse_body;
 use http::Request;
 use llmconduit::AppOptions;
 use llmconduit::config::{Config, PersistedConfig};
@@ -15,15 +18,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SSE: &str = "text/event-stream";
-
-/// The chat stream the engine path consumes when a request is not forwarded.
-fn engine_chat_sse(content: &str) -> String {
-    let chunk = json!({"id": "chat-1", "choices": [{"index": 0,
-        "delta": {"content": content}, "finish_reason": null}]});
-    let end = json!({"id": "chat-1", "choices": [{"index": 0,
-        "delta": {}, "finish_reason": "stop"}]});
-    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
-}
 
 async fn mount_models(server: &MockServer) {
     Mock::given(method("GET"))
@@ -43,7 +37,10 @@ async fn upstream() -> MockServer {
     mount_models(&server).await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(engine_chat_sse("from-engine"), SSE))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(chat_text_sse_body("chat-1", "from-engine"), SSE),
+        )
         .with_priority(10)
         .mount(&server)
         .await;
@@ -320,7 +317,7 @@ async fn only_the_listed_protocols_are_forwarded() {
     .await;
     // The upstream's bytes are relayed as they are, here the default mock's
     // event stream, where the engine would build a chat completion object.
-    assert_eq!(response.text(), engine_chat_sse("from-engine"));
+    assert_eq!(response.text(), chat_text_sse_body("chat-1", "from-engine"));
     assert!(chat_was_forwarded_natively(&server).await);
     for (route, request) in [
         ("/v1/messages", CASES[1].client.replace("STREAM", "false")),

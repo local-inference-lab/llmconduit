@@ -3,10 +3,9 @@
 
 mod common;
 
+use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
-use common::content_chunk;
-use common::finish_chunk;
 use common::test_gateway;
 
 use axum::Router;
@@ -49,10 +48,11 @@ async fn a_base64_image_in_a_request_is_referenced_by_hash_and_served() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["test-model"]).await;
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "A single pixel.")),
-            Ok(finish_chunk("chat-1", "stop")),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("A single pixel.")
+                .finish_reason("stop"),
+        )
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
     let app = llmconduit::build_app_from_gateway_with_options(

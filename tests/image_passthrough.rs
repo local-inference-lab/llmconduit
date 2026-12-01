@@ -8,12 +8,12 @@ use common::MockSearch;
 use common::MockUpstream;
 use common::TEST_IMAGE_DATA_URL;
 use common::base_request;
-use common::chat_completion_sse_body;
+use common::chat_text_sse_body;
 use common::collect_stream;
-use common::content_chunk;
 use common::test_config;
 use common::test_gateway;
-use common::tool_call_chunk;
+use common::text_response;
+use common::tool_call_response;
 use common::user_message_with_image;
 
 use axum::body::Body;
@@ -32,7 +32,7 @@ async fn anthropic_images_reach_the_upstream() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["DeepSeek-V4.1-Flash"]).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "I see the image."))])
+        .push_response(text_response("chat-1", "I see the image."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -81,7 +81,7 @@ async fn responses_images_reach_the_upstream_for_a_model_without_a_profile() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["opaque-model-id"]).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "I see a square."))])
+        .push_response(text_response("chat-1", "I see a square."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let mut request = base_request(vec![user_message_with_image("look", TEST_IMAGE_DATA_URL)]);
@@ -121,10 +121,7 @@ async fn upstream_request_log_redacts_image_data() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-1",
-                    "choices": [{ "index": 0, "delta": { "content": "ok" }, "finish_reason": "stop" }]
-                })])),
+                .set_body_string(chat_text_sse_body("chat-1", "ok")),
         )
         .mount(&server)
         .await;
@@ -197,12 +194,12 @@ async fn client_tool_named_analyze_image_flows_through_chat() {
     // client like any other client tool.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_user_1",
             "analyzeImage",
             "{\"q\":\"client-owned\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -252,12 +249,12 @@ async fn client_tool_named_analyze_image_flows_through_anthropic() {
     // become a tool_use block.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_user_1",
             "analyzeImage",
             "{\"q\":\"client-owned\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);

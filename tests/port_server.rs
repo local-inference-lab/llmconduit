@@ -25,13 +25,12 @@
 
 mod common;
 
+use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
 use common::base_request;
 use common::collect_stream;
-use common::content_chunk;
 use common::test_gateway_with_config;
-use common::usage_chunk;
 use common::user_message;
 
 use serde_json::json;
@@ -128,10 +127,7 @@ async fn recorded_upstream_request(
         .set_context_limits([(request.model.clone(), context_limit)])
         .await;
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hi")),
-            Ok(usage_chunk("chat-1", 5, 1, 6)),
-        ])
+        .push_response(MockResponse::new("chat-1").text("hi").usage(5, 1, 6))
         .await;
     let gateway = test_gateway_with_config(
         upstream.clone(),

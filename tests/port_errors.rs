@@ -9,6 +9,8 @@
 //! wired into the upstream non-2xx path so a real overflow triggers exactly one
 //! shrink-and-retry.
 
+mod common;
+
 use llmconduit::upstream::classify_context_overflow;
 
 const MIN_FLOOR: i64 = 4096;
@@ -313,6 +315,7 @@ fn custom_floor_clamps_reduced_budget() {
 }
 
 mod integration {
+    use crate::common::chat_text_sse_body;
     use serde_json::Value;
     use serde_json::json;
     use tower::ServiceExt;
@@ -358,20 +361,6 @@ mod integration {
         }
     }
 
-    fn chat_sse_body() -> String {
-        let chunk = json!({
-            "id": "chat-retry",
-            "object": "chat.completion.chunk",
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "content": "hello after retry"},
-                "finish_reason": null
-            }],
-            "usage": null
-        });
-        format!("data: {}\n\ndata: [DONE]\n\n", chunk)
-    }
-
     /// Upstream returns a context-limit 400 on the first chat POST, then 200 on
     /// the retry. The leaf client must shrink `max_completion_tokens` and retry
     /// exactly once (two POSTs total), and the turn must succeed. The reduced
@@ -407,7 +396,7 @@ mod integration {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_sse_body()),
+                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
             )
             .with_priority(2)
             .mount(&server)
@@ -514,7 +503,7 @@ mod integration {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_sse_body()),
+                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
             )
             .with_priority(2)
             .mount(&server)
@@ -625,7 +614,7 @@ mod integration {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_sse_body()),
+                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
             )
             .mount(&fallback)
             .await;
@@ -747,7 +736,7 @@ mod integration {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string(chat_sse_body()),
+                    .set_body_string(chat_text_sse_body("chat-retry", "hello after retry")),
             )
             .with_priority(2)
             .mount(&server)

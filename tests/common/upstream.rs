@@ -1,5 +1,6 @@
 //! In-process upstream and search doubles.
 
+use super::chunks::MockResponse;
 use super::chunks::content_chunk;
 use async_trait::async_trait;
 use futures::stream;
@@ -46,9 +47,9 @@ pub struct MockUpstream {
 }
 
 impl MockUpstream {
-    /// Queue the chunks of one upstream response.
-    pub async fn push_response(&self, chunks: ChunkBatch) {
-        self.responses.lock().await.push_back(chunks);
+    /// Queue one upstream response.
+    pub async fn push_response(&self, response: MockResponse) {
+        self.responses.lock().await.push_back(response.build());
     }
 
     /// Set the answer `count_tokens` gives. `None` is an upstream without a

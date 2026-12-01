@@ -26,28 +26,20 @@ mod common;
 
 use axum::body::Body;
 use axum::http::Request;
+use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
-use common::content_chunk;
-use common::finish_chunk;
-use common::nested_thinking_chunk;
 use common::parse_anthropic_sse_events;
-use common::reasoning_chunk;
 use common::test_gateway;
-use common::tool_call_chunk;
-use llmconduit::error::AppError;
-use llmconduit::models::chat::ChatCompletionChunk;
 use serde_json::Value;
 use serde_json::json;
 use tower::ServiceExt;
 
 /// Run an Anthropic streaming `/v1/messages` turn with `thinking` enabled over a
 /// single canned upstream turn, returning the parsed Anthropic SSE events.
-async fn run_anthropic_stream(
-    upstream_chunks: Vec<Result<ChatCompletionChunk, AppError>>,
-) -> Vec<Value> {
+async fn run_anthropic_stream(response: MockResponse) -> Vec<Value> {
     let upstream = MockUpstream::default();
-    upstream.push_response(upstream_chunks).await;
+    upstream.push_response(response).await;
     let gateway = test_gateway(upstream, MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -149,10 +141,11 @@ fn assert_well_formed(events: &[Value]) {
 /// reasoning channel, so it is promoted to a single `text` block (no thinking).
 #[tokio::test]
 async fn reasoning_only_at_stop_is_promoted_to_text() {
-    let events = run_anthropic_stream(vec![
-        Ok(reasoning_chunk("chat-1", "The answer is 42")),
-        Ok(finish_chunk("chat-1", "stop")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .reasoning("The answer is 42")
+            .finish_reason("stop"),
+    )
     .await;
 
     assert_eq!(
@@ -173,10 +166,11 @@ async fn reasoning_only_at_stop_is_promoted_to_text() {
 /// promoted; it stays a `thinking` block and the turn ends with `max_tokens`.
 #[tokio::test]
 async fn reasoning_only_at_length_stays_thinking() {
-    let events = run_anthropic_stream(vec![
-        Ok(reasoning_chunk("chat-1", "partial think")),
-        Ok(finish_chunk("chat-1", "length")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .reasoning("partial think")
+            .finish_reason("length"),
+    )
     .await;
 
     assert_eq!(
@@ -202,10 +196,11 @@ async fn reasoning_only_at_length_stays_thinking() {
 /// the gate uses the typed reason, not the event type.
 #[tokio::test]
 async fn reasoning_only_at_content_filter_stays_thinking() {
-    let events = run_anthropic_stream(vec![
-        Ok(reasoning_chunk("chat-1", "filtered answer")),
-        Ok(finish_chunk("chat-1", "content_filter")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .reasoning("filtered answer")
+            .finish_reason("content_filter"),
+    )
     .await;
 
     assert_eq!(
@@ -229,10 +224,11 @@ async fn reasoning_only_at_content_filter_stays_thinking() {
 /// promoted via the `response.completed` event-type fallback.
 #[tokio::test]
 async fn reasoning_only_at_tool_calls_stays_thinking() {
-    let events = run_anthropic_stream(vec![
-        Ok(reasoning_chunk("chat-1", "let me search")),
-        Ok(finish_chunk("chat-1", "tool_calls")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .reasoning("let me search")
+            .finish_reason("tool_calls"),
+    )
     .await;
 
     assert_eq!(
@@ -251,10 +247,11 @@ async fn reasoning_only_at_tool_calls_stays_thinking() {
 /// (with its `signature_delta`) and is never promoted, even at `stop`.
 #[tokio::test]
 async fn signed_reasoning_only_stays_thinking_at_stop() {
-    let events = run_anthropic_stream(vec![
-        Ok(nested_thinking_chunk("chat-1", "Hidden chain", "sig_abc")),
-        Ok(finish_chunk("chat-1", "stop")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .thinking("Hidden chain", "sig_abc")
+            .finish_reason("stop"),
+    )
     .await;
     assert_eq!(
         block_kinds(&events),
@@ -295,12 +292,13 @@ fn signature_payload(events: &[Value]) -> String {
 /// fragment.
 #[tokio::test]
 async fn multi_part_signature_is_accumulated() {
-    let events = run_anthropic_stream(vec![
-        Ok(nested_thinking_chunk("chat-1", "Hidden chain", "sig_")),
-        Ok(nested_thinking_chunk("chat-1", "", "part2_")),
-        Ok(nested_thinking_chunk("chat-1", "", "end")),
-        Ok(finish_chunk("chat-1", "stop")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .thinking("Hidden chain", "sig_")
+            .thinking("", "part2_")
+            .thinking("", "end")
+            .finish_reason("stop"),
+    )
     .await;
 
     assert_eq!(
@@ -325,11 +323,12 @@ async fn multi_part_signature_is_accumulated() {
 /// only the text block survives, with no thinking block and no promotion.
 #[tokio::test]
 async fn late_reasoning_after_text_is_dropped() {
-    let events = run_anthropic_stream(vec![
-        Ok(content_chunk("chat-1", "Hey")),
-        Ok(reasoning_chunk("chat-1", "should not appear")),
-        Ok(finish_chunk("chat-1", "stop")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .text("Hey")
+            .reasoning("should not appear")
+            .finish_reason("stop"),
+    )
     .await;
 
     assert_eq!(
@@ -355,11 +354,12 @@ async fn late_reasoning_after_text_is_dropped() {
 /// when reasoning is the *only* output.)
 #[tokio::test]
 async fn reasoning_then_text_flushes_thinking_before_text() {
-    let events = run_anthropic_stream(vec![
-        Ok(reasoning_chunk("chat-1", "Let me think")),
-        Ok(content_chunk("chat-1", "Answer")),
-        Ok(finish_chunk("chat-1", "stop")),
-    ])
+    let events = run_anthropic_stream(
+        MockResponse::new("chat-1")
+            .reasoning("Let me think")
+            .text("Answer")
+            .finish_reason("stop"),
+    )
     .await;
 
     assert_eq!(
@@ -379,8 +379,8 @@ async fn reasoning_then_text_flushes_thinking_before_text() {
 /// events. Brave runs server-side, so the gateway injects the results between
 /// the two rounds and emits a `response.web_search_results` event.
 async fn run_anthropic_web_search_stream(
-    first_round: Vec<Result<ChatCompletionChunk, AppError>>,
-    second_round: Vec<Result<ChatCompletionChunk, AppError>>,
+    first_round: MockResponse,
+    second_round: MockResponse,
 ) -> Vec<Value> {
     let upstream = MockUpstream::default();
     upstream.push_response(first_round).await;
@@ -426,22 +426,15 @@ async fn run_anthropic_web_search_stream(
 async fn post_web_search_reasoning_and_answer_are_preserved() {
     let events = run_anthropic_web_search_stream(
         // Round 1: reasoning, then the model calls web_search.
-        vec![
-            Ok(reasoning_chunk("chat-1", "Pre-search thought.")),
-            Ok(tool_call_chunk(
-                "chat-1",
-                "call_ws_1",
-                "web_search",
-                "{\"query\":\"weather\"}",
-            )),
-        ],
+        MockResponse::new("chat-1")
+            .reasoning("Pre-search thought.")
+            .tool_call("call_ws_1", "web_search", "{\"query\":\"weather\"}"),
         // Round 2 (after Brave results are injected): more reasoning, then the
         // text answer.
-        vec![
-            Ok(reasoning_chunk("chat-2", "Post-search thought.")),
-            Ok(content_chunk("chat-2", "It is sunny.")),
-            Ok(finish_chunk("chat-2", "stop")),
-        ],
+        MockResponse::new("chat-2")
+            .reasoning("Post-search thought.")
+            .text("It is sunny.")
+            .finish_reason("stop"),
     )
     .await;
 

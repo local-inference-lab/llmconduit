@@ -26,16 +26,14 @@
 
 mod common;
 
+use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
 use common::base_request;
 use common::collect_stream;
-use common::content_chunk;
 use common::done_items;
-use common::nested_thinking_chunk;
 use common::test_config;
 use common::test_gateway_with_config;
-use common::usage_chunk;
 use common::user_message;
 use futures::StreamExt;
 use llmconduit::adapters::chat_completions;
@@ -72,10 +70,7 @@ async fn run_and_capture_upstream_body(
 ) -> serde_json::Value {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hi")),
-            Ok(usage_chunk("chat-1", 5, 1, 6)),
-        ])
+        .push_response(MockResponse::new("chat-1").text("hi").usage(5, 1, 6))
         .await;
     let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
     let _ = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
@@ -202,10 +197,7 @@ async fn resolved_model_wins_over_stale_configured_upstream_model() {
     // does not match, so normalization falls back to the served model.
     upstream.set_supported_models(["deepseek-v3"]).await;
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hi")),
-            Ok(usage_chunk("chat-1", 5, 1, 6)),
-        ])
+        .push_response(MockResponse::new("chat-1").text("hi").usage(5, 1, 6))
         .await;
     let mut config = test_config();
     config.upstream_model = Some("kimi-k2".to_string());
@@ -278,11 +270,12 @@ async fn family_kwargs_deep_merge_with_configured_upstream_kwargs() {
 async fn kimi_nested_thinking_chunk_reshaped_to_flat_reasoning() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(nested_thinking_chunk("chat-1", "hidden chain", "sig_xyz")),
-            Ok(content_chunk("chat-1", "final answer")),
-            Ok(usage_chunk("chat-1", 5, 2, 7)),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .thinking("hidden chain", "sig_xyz")
+                .text("final answer")
+                .usage(5, 2, 7),
+        )
         .await;
     let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), test_config());
     let request = inactive_request_for_model("kimi-k2");
@@ -362,11 +355,12 @@ fn chat_request(model: &str, reasoning_effort: Option<&str>) -> ChatCompletionRe
 async fn run_chat_path(request: ChatCompletionRequest) -> (serde_json::Value, Vec<String>) {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(common::reasoning_chunk("chat-1", "secret thinking")),
-            Ok(content_chunk("chat-1", "visible answer")),
-            Ok(usage_chunk("chat-1", 5, 2, 7)),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .reasoning("secret thinking")
+                .text("visible answer")
+                .usage(5, 2, 7),
+        )
         .await;
     let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), test_config());
 

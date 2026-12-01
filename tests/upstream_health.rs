@@ -2,8 +2,11 @@
 //! leaves behind, the fail-fast for an unreachable standalone upstream, and
 //! the model catalog served while an upstream is down.
 
+mod common;
+
 use axum::Router;
 use axum::body::Body;
+use common::chat_text_sse_body;
 use http::Request;
 use llmconduit::config::{Config, PersistedConfig};
 use serde_json::{Value, json};
@@ -12,14 +15,6 @@ use std::time::Duration;
 use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn sse(content: &str) -> String {
-    let chunk = json!({"id": "chat-1", "choices": [{"index": 0,
-        "delta": {"content": content}, "finish_reason": null}]});
-    let end = json!({"id": "chat-1", "choices": [{"index": 0,
-        "delta": {}, "finish_reason": "stop"}]});
-    format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
-}
 
 /// Serve a model list at `/v1/models`. The response closes its connection, so
 /// a probe leaves the gateway's HTTP client no idle connection to `server`: a
@@ -48,7 +43,7 @@ async fn mount_chat_ok(server: &MockServer, content: &str) {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse(content)),
+                .set_body_string(chat_text_sse_body("chat-1", content)),
         )
         .mount(server)
         .await;
@@ -690,7 +685,7 @@ async fn header_timeout_fails_the_request_and_leaves_the_standalone_upstream_in_
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_secs(30))
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(sse("late")),
+                .set_body_string(chat_text_sse_body("chat-1", "late")),
         )
         .up_to_n_times(1)
         .mount(&server)

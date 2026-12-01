@@ -5,6 +5,7 @@ use axum::body::Body;
 use axum::http::Request;
 use common::ChunkThenPendingUpstream;
 use common::FloodThenParkUpstream;
+use common::MockResponse;
 use common::MockSearch;
 use common::MockUpstream;
 use common::NotifyOnDrop;
@@ -12,6 +13,7 @@ use common::PendingChunkUpstream;
 use common::SharedBuffer;
 use common::base_request;
 use common::chat_completion_sse_body;
+use common::chat_text_sse_body;
 use common::collect_stream;
 use common::content_chunk;
 use common::debug_terminal;
@@ -19,8 +21,6 @@ use common::debug_usage;
 use common::done_items;
 use common::event_names;
 use common::finish_chunk;
-use common::legacy_function_call_chunk;
-use common::nested_thinking_chunk;
 use common::parse_anthropic_sse_events;
 use common::parse_chat_sse_events;
 use common::parse_responses_sse_events;
@@ -30,8 +30,9 @@ use common::test_gateway;
 use common::test_gateway_with_config;
 use common::test_gateway_with_raw_output;
 use common::test_gateway_with_upstream_client;
-use common::tool_call_chunk;
-use common::usage_chunk;
+use common::text_response;
+use common::tool_call_delta_chunk;
+use common::tool_call_response;
 use common::usage_chunk_with_details;
 use common::user_message;
 use futures::StreamExt;
@@ -39,12 +40,7 @@ use llmconduit::config::Config;
 use llmconduit::config::FallbackUpstreamConfig;
 use llmconduit::config::UpstreamConfig;
 use llmconduit::engine::Gateway;
-use llmconduit::models::chat::ChatChunkChoice;
-use llmconduit::models::chat::ChatCompletionChunk;
 use llmconduit::models::chat::ChatCompletionRequest;
-use llmconduit::models::chat::ChatDelta;
-use llmconduit::models::chat::ChatFunctionCall;
-use llmconduit::models::chat::ChatToolCall;
 use llmconduit::models::responses::ContentItem;
 use llmconduit::models::responses::NamespaceToolSpec;
 use llmconduit::models::responses::ReasoningSummaryItem;
@@ -77,12 +73,12 @@ use wiremock::matchers::path;
 async fn streams_function_call_turn() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_fn_1",
             "echo",
             "{\"value\":\"hi\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -154,10 +150,11 @@ async fn streams_function_call_turn() {
 async fn raw_output_observes_gateway_sse_deltas() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(reasoning_chunk("chat-1", "thinking")),
-            Ok(content_chunk("chat-1", "answer")),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .reasoning("thinking")
+                .text("answer"),
+        )
         .await;
     let buffer = Arc::new(StdMutex::new(Vec::new()));
     let gateway = test_gateway_with_raw_output(
@@ -177,11 +174,9 @@ async fn raw_output_observes_gateway_sse_deltas() {
 async fn streams_legacy_function_call_turn() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(legacy_function_call_chunk(
-            "chat-1",
-            "echo",
-            "{\"value\":\"hi\"}",
-        ))])
+        .push_response(
+            MockResponse::new("chat-1").legacy_function_call("echo", "{\"value\":\"hi\"}"),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -248,12 +243,12 @@ fn create_file_namespace(namespace: &str) -> ToolSpec {
 async fn qualifies_namespace_tools_for_upstream_and_preserves_namespace_in_output() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_fn_1",
             "mcp__github___create_file",
             "{\"path\":\"a.txt\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -304,7 +299,7 @@ async fn qualifies_namespace_tools_for_upstream_and_preserves_namespace_in_outpu
 async fn replays_namespaced_function_call_history_under_qualified_name() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .push_response(text_response("chat-1", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -344,17 +339,11 @@ async fn replays_namespaced_function_call_history_under_qualified_name() {
 async fn uses_configured_upstream_model_override() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk_with_details(
-                "chat-1",
-                12,
-                5,
-                17,
-                Some(3),
-                Some(2),
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("hello")
+                .usage_with_details(12, 5, 17, Some(3), Some(2)),
+        )
         .await;
     let gateway = test_gateway_with_config(
         upstream.clone(),
@@ -416,7 +405,7 @@ async fn normalizes_model_name_from_upstream_catalog() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["Qwen3.5"]).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -437,7 +426,7 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
         .set_supported_models(["deepseek-r1-distill-qwen-32b"])
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway_with_config(
         upstream.clone(),
@@ -491,10 +480,10 @@ async fn normalizes_model_name_variants_against_the_upstream_catalog() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["glm-5.1"]).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "first"))])
+        .push_response(text_response("chat-1", "first"))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "second"))])
+        .push_response(text_response("chat-2", "second"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -714,7 +703,7 @@ async fn ambiguous_catalog_match_defaults_to_first_backend_model() {
     let upstream = MockUpstream::default();
     upstream.set_supported_models(["foo-1", "foo1"]).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -738,17 +727,11 @@ async fn ambiguous_catalog_match_defaults_to_first_backend_model() {
 async fn returns_final_usage_on_response_completed() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hello")),
-            Ok(usage_chunk_with_details(
-                "chat-1",
-                12,
-                5,
-                17,
-                Some(3),
-                Some(2),
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("hello")
+                .usage_with_details(12, 5, 17, Some(3), Some(2)),
+        )
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
 
@@ -796,14 +779,66 @@ async fn returns_final_usage_on_response_completed() {
     );
 }
 
+/// An upstream stream that closes after its last delta, without a finish
+/// reason, completes the turn on every surface.
+#[tokio::test]
+async fn a_stream_without_a_finish_reason_completes_the_turn() {
+    let upstream = MockUpstream::default();
+    for _ in 0..3 {
+        upstream
+            .push_response(text_response("chat-1", "hello").without_finish_reason())
+            .await;
+    }
+    let gateway = test_gateway(upstream, MockSearch::default());
+
+    let events = collect_stream(
+        gateway
+            .clone()
+            .stream_responses(base_request(vec![user_message("hi")]))
+            .await
+            .expect("stream"),
+    )
+    .await;
+    let terminal = events.last().expect("terminal event");
+    assert_eq!(terminal["_event"], "response.completed");
+    assert_eq!(terminal["response"]["status"], "completed");
+
+    let app = llmconduit::build_app_from_gateway(gateway);
+    let (status, body) = post_json_text(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "glm-5.1",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let completion: serde_json::Value = serde_json::from_str(&body).expect("chat json");
+    assert_eq!(completion["choices"][0]["message"]["content"], "hello");
+    assert_eq!(completion["choices"][0]["finish_reason"], "stop");
+
+    let (status, body) = post_json_text(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let message: serde_json::Value = serde_json::from_str(&body).expect("message json");
+    assert_eq!(message["content"][0]["text"], "hello");
+    assert_eq!(message["stop_reason"], "end_turn");
+}
+
 #[tokio::test]
 async fn responses_stream_events_include_item_identity_and_generated_output_only() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(reasoning_chunk("chat-1", "think")),
-            Ok(content_chunk("chat-1", "hello")),
-        ])
+        .push_response(MockResponse::new("chat-1").reasoning("think").text("hello"))
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
 
@@ -879,9 +914,7 @@ async fn responses_stream_events_include_item_identity_and_generated_output_only
 #[tokio::test]
 async fn normalizes_developer_messages_to_system_for_upstream() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = base_request(vec![
@@ -916,13 +949,14 @@ async fn normalizes_developer_messages_to_system_for_upstream() {
 async fn replays_reasoning_into_follow_up_request() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(reasoning_chunk("chat-1", "think step")),
-            Ok(content_chunk("chat-1", "hello")),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .reasoning("think step")
+                .text("hello"),
+        )
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "follow up done"))])
+        .push_response(text_response("chat-2", "follow up done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -972,7 +1006,7 @@ async fn replays_reasoning_into_follow_up_request() {
 async fn forwards_configured_upstream_chat_kwargs() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway_with_config(
         upstream.clone(),
@@ -1031,7 +1065,7 @@ async fn forwards_configured_upstream_chat_kwargs() {
 async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway_with_config(
         upstream.clone(),
@@ -1102,7 +1136,7 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
 async fn prepends_profile_system_prompt_prefix_for_responses_requests() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let mut config = test_config();
     config.model_profiles = std::collections::BTreeMap::from([(
@@ -1141,7 +1175,7 @@ async fn prepends_profile_system_prompt_prefix_for_responses_requests() {
 async fn request_values_override_configured_upstream_defaults_and_merge_chat_template_kwargs() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let mut config = test_config();
     config.upstream_chat_kwargs = JsonMap::from_iter([
@@ -1207,15 +1241,15 @@ async fn web_search_preserves_parallel_tool_calls_across_rounds() {
     for parallel_tool_calls in [None, Some(true), Some(false)] {
         let upstream = MockUpstream::default();
         upstream
-            .push_response(vec![Ok(tool_call_chunk(
+            .push_response(tool_call_response(
                 "chat-1",
                 "call_search",
                 "web_search",
                 "{\"query\":\"weather seattle\"}",
-            ))])
+            ))
             .await;
         upstream
-            .push_response(vec![Ok(content_chunk("chat-2", "It is rainy."))])
+            .push_response(text_response("chat-2", "It is rainy."))
             .await;
         let search = MockSearch::default();
         let gateway = test_gateway(upstream.clone(), search.clone());
@@ -1246,18 +1280,18 @@ async fn web_search_preserves_parallel_tool_calls_across_rounds() {
 async fn hides_web_search_loop_and_sends_tool_result_to_next_round() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_ws_1",
             "web_search",
             "{\"query\":\"weather seattle\"}",
-        ))])
+        ))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "It is rainy."))])
+        .push_response(text_response("chat-2", "It is rainy."))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-3", "Follow up done."))])
+        .push_response(text_response("chat-3", "Follow up done."))
         .await;
     let search = MockSearch::default();
     let gateway = test_gateway(upstream.clone(), search.clone());
@@ -1343,15 +1377,15 @@ async fn web_search_emits_structured_results_event_for_anthropic_clients() {
     // Anthropic converter turns into server_tool_use + web_search_tool_result.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_ws_1",
             "web_search",
             "{\"query\":\"weather seattle\"}",
-        ))])
+        ))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "It is rainy."))])
+        .push_response(text_response("chat-2", "It is rainy."))
         .await;
     let search = MockSearch::default();
     let gateway = test_gateway(upstream.clone(), search.clone());
@@ -1396,15 +1430,15 @@ async fn web_search_continuation_round_relaxes_forced_tool_choice() {
     // `function.arguments` and the turn fails with a JSON parse error.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_ws_1",
             "web_search",
             "{\"query\":\"weather seattle\"}",
-        ))])
+        ))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "It is sunny."))])
+        .push_response(text_response("chat-2", "It is sunny."))
         .await;
     let search = MockSearch::default();
     let gateway = test_gateway(upstream.clone(), search.clone());
@@ -1454,12 +1488,12 @@ fn hosted_web_search_tool() -> ToolSpec {
 async fn push_web_search_rounds(upstream: &MockUpstream, rounds: usize) {
     for n in 0..rounds {
         upstream
-            .push_response(vec![Ok(tool_call_chunk(
+            .push_response(tool_call_response(
                 &format!("chat-{n}"),
                 &format!("call_ws_{n}"),
                 "web_search",
                 "{\"query\":\"weather seattle\"}",
-            ))])
+            ))
             .await;
     }
 }
@@ -1481,7 +1515,7 @@ async fn web_search_round_limit_withdraws_search_and_lets_the_model_answer() {
     let upstream = MockUpstream::default();
     push_web_search_rounds(&upstream, 5).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-final", "It is sunny."))])
+        .push_response(text_response("chat-final", "It is sunny."))
         .await;
     let search = MockSearch::default();
     let gateway = test_gateway(upstream.clone(), search.clone());
@@ -1537,7 +1571,7 @@ async fn web_search_round_limit_is_capped_at_the_hard_ceiling() {
     let upstream = MockUpstream::default();
     push_web_search_rounds(&upstream, 25).await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-final", "It is sunny."))])
+        .push_response(text_response("chat-final", "It is sunny."))
         .await;
     let search = MockSearch::default();
     let mut config = test_config();
@@ -1589,7 +1623,7 @@ async fn web_search_call_after_the_round_limit_runs_no_search() {
 async fn web_search_call_in_history_lowers_to_placeholder_tool_result() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Recovered follow up."))])
+        .push_response(text_response("chat-1", "Recovered follow up."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -1957,7 +1991,7 @@ async fn responses_ws_connect(
 async fn responses_ws_upgrades_and_streams_response_events() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -2029,7 +2063,7 @@ async fn responses_ws_plain_get_returns_upgrade_required() {
 async fn responses_post_decodes_zstd_content_encoding() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -2645,9 +2679,7 @@ async fn proxies_completions_endpoint_passthrough() {
 #[tokio::test]
 async fn merges_instructions_and_developer_into_single_system_message() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let mut request = base_request(vec![
@@ -2691,9 +2723,7 @@ async fn merges_instructions_and_developer_into_single_system_message() {
 #[tokio::test]
 async fn merges_multiple_developer_messages_scattered_in_history() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let mut request = base_request(vec![
@@ -2749,9 +2779,7 @@ async fn merges_multiple_developer_messages_scattered_in_history() {
 #[tokio::test]
 async fn no_system_message_when_no_instructions_and_no_developer() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = base_request(vec![
@@ -2776,9 +2804,7 @@ async fn no_system_message_when_no_instructions_and_no_developer() {
 #[tokio::test]
 async fn developer_only_no_instructions_produces_single_system_message() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let request = base_request(vec![
@@ -2819,7 +2845,7 @@ async fn developer_only_no_instructions_produces_single_system_message() {
 async fn function_call_history_with_developer_message_produces_correct_ordering() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "result is 555"))])
+        .push_response(text_response("chat-1", "result is 555"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -2895,7 +2921,7 @@ async fn function_call_history_with_developer_message_produces_correct_ordering(
 async fn multiple_function_calls_interleaved_with_developer_messages() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .push_response(text_response("chat-1", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -2981,7 +3007,7 @@ async fn multiple_function_calls_interleaved_with_developer_messages() {
 async fn reasoning_with_developer_message_preserves_reasoning_content() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "5x^4"))])
+        .push_response(text_response("chat-1", "5x^4"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -3037,7 +3063,7 @@ async fn reasoning_with_developer_message_preserves_reasoning_content() {
 async fn custom_tool_call_with_developer_message() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "result"))])
+        .push_response(text_response("chat-1", "result"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -3104,9 +3130,7 @@ async fn custom_tool_call_with_developer_message() {
 #[tokio::test]
 async fn local_shell_call_in_history_with_developer_message() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let mut request = base_request(vec![
@@ -3169,9 +3193,7 @@ async fn local_shell_call_in_history_with_developer_message() {
 #[tokio::test]
 async fn long_multi_turn_conversation_no_system_drift() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "5"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "5")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let mut request = base_request(vec![
@@ -3201,9 +3223,7 @@ async fn long_multi_turn_conversation_no_system_drift() {
 #[tokio::test]
 async fn system_role_in_input_merged_with_instructions() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
     let mut request = base_request(vec![
@@ -3236,12 +3256,12 @@ async fn system_role_in_input_merged_with_instructions() {
 async fn tool_call_triggers_new_function_call_response_item() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_calc_1",
             "calculator",
             "{\"expression\":\"45+555\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -3294,25 +3314,13 @@ async fn tool_call_triggers_new_function_call_response_item() {
 
 #[tokio::test]
 async fn response_completed_includes_usage_from_upstream() {
-    use llmconduit::models::chat::ChunkUsage;
-
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "hello")),
-            Ok(ChatCompletionChunk {
-                id: "chat-1".to_string(),
-                choices: vec![],
-                usage: Some(ChunkUsage {
-                    prompt_tokens: 100,
-                    completion_tokens: 25,
-                    total_tokens: 125,
-                    reasoning_tokens: None,
-                    prompt_tokens_details: None,
-                    completion_tokens_details: None,
-                }),
-            }),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("hello")
+                .usage(100, 25, 125),
+        )
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
     let request = base_request(vec![user_message("hi")]);
@@ -3330,49 +3338,22 @@ async fn response_completed_includes_usage_from_upstream() {
 
 #[tokio::test]
 async fn response_completed_accumulates_usage_across_web_search_rounds() {
-    use llmconduit::models::chat::ChunkUsage;
-
     let upstream = MockUpstream::default();
     // Round 1: model calls web_search
     upstream
-        .push_response(vec![
-            Ok(tool_call_chunk(
-                "chat-1",
-                "call_ws_1",
-                "web_search",
-                r#"{"query":"rust async"}"#,
-            )),
-            Ok(ChatCompletionChunk {
-                id: "chat-1".to_string(),
-                choices: vec![],
-                usage: Some(ChunkUsage {
-                    prompt_tokens: 200,
-                    completion_tokens: 30,
-                    total_tokens: 230,
-                    reasoning_tokens: None,
-                    prompt_tokens_details: None,
-                    completion_tokens_details: None,
-                }),
-            }),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .tool_call("call_ws_1", "web_search", r#"{"query":"rust async"}"#)
+                .usage(200, 30, 230),
+        )
         .await;
     // Round 2: model produces final text after search
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-2", "found it")),
-            Ok(ChatCompletionChunk {
-                id: "chat-2".to_string(),
-                choices: vec![],
-                usage: Some(ChunkUsage {
-                    prompt_tokens: 350,
-                    completion_tokens: 20,
-                    total_tokens: 370,
-                    reasoning_tokens: None,
-                    prompt_tokens_details: None,
-                    completion_tokens_details: None,
-                }),
-            }),
-        ])
+        .push_response(
+            MockResponse::new("chat-2")
+                .text("found it")
+                .usage(350, 20, 370),
+        )
         .await;
 
     let gateway = test_gateway(upstream, MockSearch::default());
@@ -3401,7 +3382,7 @@ async fn response_completed_accumulates_usage_across_web_search_rounds() {
 async fn merges_assistant_message_and_tool_call_into_single_upstream_message() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "done"))])
+        .push_response(text_response("chat-2", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -3505,7 +3486,7 @@ async fn merges_assistant_message_and_tool_call_into_single_upstream_message() {
 async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "done"))])
+        .push_response(text_response("chat-2", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -3615,17 +3596,11 @@ async fn debug_usage_reports_chunk_totals() {
     // the debug hub equals the chunk total.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk_with_details(
-                "chat-1",
-                100,
-                40,
-                140,
-                Some(10),
-                Some(7),
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hello")
+                .usage_with_details(100, 40, 140, Some(10), Some(7)),
+        )
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
 
@@ -3647,14 +3622,15 @@ async fn debug_usage_does_not_double_count_cumulative_chunks() {
     // total, not the sum of the chunk totals.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hel")),
-            // cumulative usage grows across chunks within the SAME turn:
-            Ok(usage_chunk("chat-1", 100, 10, 110)),
-            Ok(content_chunk("chat-1", "lo")),
-            Ok(usage_chunk("chat-1", 100, 25, 125)),
-            Ok(usage_chunk("chat-1", 100, 40, 140)),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hel")
+                // cumulative usage grows across chunks within the SAME turn:
+                .usage(100, 10, 110)
+                .text("lo")
+                .usage(100, 25, 125)
+                .usage(100, 40, 140),
+        )
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
 
@@ -3678,7 +3654,7 @@ async fn debug_usage_absent_without_a_usage_chunk() {
     // A turn with no usage chunk reports no usage to the debug hub.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream, MockSearch::default());
 
@@ -3968,15 +3944,7 @@ async fn chat_completions_routes_normalized_model_to_first_matching_upstream() {
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-second",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": "second"},
-                        "finish_reason": null
-                    }],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-second", "second")),
         )
         .mount(&second)
         .await;
@@ -4075,15 +4043,7 @@ async fn chat_completions_defaults_missing_and_unavailable_models_to_first_upstr
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-first",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": "first"},
-                        "finish_reason": null
-                    }],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-first", "first")),
         )
         .mount(&first)
         .await;
@@ -4200,15 +4160,7 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-fallback",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": "fallback"},
-                        "finish_reason": null
-                    }],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-fallback", "fallback")),
         )
         .mount(&fallback)
         .await;
@@ -4324,15 +4276,7 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-fallback",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": "fallback alias"},
-                        "finish_reason": null
-                    }],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-fallback", "fallback alias")),
         )
         .mount(&fallback)
         .await;
@@ -4460,19 +4404,7 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-fallback",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "content": "fallback ok"
-                            },
-                            "finish_reason": null
-                        }
-                    ],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-fallback", "fallback ok")),
         )
         .mount(&fallback)
         .await;
@@ -4616,17 +4548,11 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
 async fn chat_completions_returns_non_streaming_json() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(usage_chunk_with_details(
-                "chat-1",
-                12,
-                5,
-                17,
-                Some(3),
-                Some(2),
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hello")
+                .usage_with_details(12, 5, 17, Some(3), Some(2)),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -4687,7 +4613,7 @@ async fn chat_completions_preserves_reasoning_history_across_continuations_and_r
     for stream in [false, true] {
         let upstream = MockUpstream::default();
         upstream
-            .push_response(vec![Ok(content_chunk("chat-history", "answer"))])
+            .push_response(text_response("chat-history", "answer"))
             .await;
         let gateway = test_gateway(upstream.clone(), MockSearch::default());
         let app = llmconduit::build_app_from_gateway(gateway);
@@ -4733,9 +4659,7 @@ async fn chat_completions_preserves_reasoning_history_across_continuations_and_r
 #[tokio::test]
 async fn chat_completions_preserves_multimodal_content_parts() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -4823,11 +4747,12 @@ async fn chat_completions_preserves_multimodal_content_parts() {
 async fn chat_completions_streams_openai_sse() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(content_chunk("chat-1", " there")),
-            Ok(usage_chunk("chat-1", 12, 5, 17)),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hello")
+                .text(" there")
+                .usage(12, 5, 17),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -4891,12 +4816,12 @@ async fn chat_completions_web_search_remains_a_client_function() {
             let upstream = MockUpstream::default();
             let arguments = r#"{"query":"weather seattle","max_results":3}"#;
             upstream
-                .push_response(vec![Ok(tool_call_chunk(
+                .push_response(tool_call_response(
                     "chat-1",
                     "call_ws_1",
                     "web_search",
                     arguments,
-                ))])
+                ))
                 .await;
             let search = MockSearch::default();
             let mut config = test_config();
@@ -4999,12 +4924,12 @@ async fn chat_completions_web_search_remains_a_client_function() {
 async fn chat_completions_client_tool_call_surfaces_tool_calls() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_echo",
             "echo",
             "{\"value\":\"hi\"}",
-        ))])
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5063,9 +4988,7 @@ async fn chat_completions_client_tool_call_surfaces_tool_calls() {
 #[tokio::test]
 async fn chat_completions_developer_messages_become_system_messages() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -5125,9 +5048,7 @@ async fn chat_completions_developer_messages_become_system_messages() {
 #[tokio::test]
 async fn chat_completions_prepends_profile_system_prompt_prefix() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let mut config = test_config();
     config.model_profiles = std::collections::BTreeMap::from([(
         "glm-5.1".to_string(),
@@ -5187,11 +5108,12 @@ async fn chat_completions_prepends_profile_system_prompt_prefix() {
 async fn anthropic_messages_streams_text_response() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "Hello")),
-            Ok(content_chunk("chat-1", " there")),
-            Ok(usage_chunk_with_details("chat-1", 12, 5, 17, Some(3), None)),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .text("Hello")
+                .text(" there")
+                .usage_with_details(12, 5, 17, Some(3), None),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5284,10 +5206,11 @@ async fn anthropic_messages_streams_text_response() {
 async fn anthropic_messages_streams_nested_thinking_response() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(nested_thinking_chunk("chat-1", "Hidden step", "sig_123")),
-            Ok(content_chunk("chat-1", "Answer")),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .thinking("Hidden step", "sig_123")
+                .text("Answer"),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5382,9 +5305,7 @@ async fn anthropic_messages_streams_nested_thinking_response() {
 #[tokio::test]
 async fn anthropic_messages_preserves_image_content_parts() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -5471,10 +5392,7 @@ async fn anthropic_messages_preserves_image_content_parts() {
 async fn anthropic_messages_forwards_output_config_as_response_format() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk(
-            "chat-1",
-            "{\"title\":\"Build SMB levels\"}",
-        ))])
+        .push_response(text_response("chat-1", "{\"title\":\"Build SMB levels\"}"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5554,20 +5472,11 @@ async fn anthropic_messages_forwards_output_config_as_response_format() {
 async fn anthropic_messages_streams_tool_use_response() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(tool_call_chunk(
-                "chat-1",
-                "call_weather",
-                "get_weather",
-                r#"{"loc"#,
-            )),
-            Ok(tool_call_chunk(
-                "chat-1",
-                "call_weather",
-                "get_weather",
-                r#"ation":"Seattle"}"#,
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                .tool_call("call_weather", "get_weather", r#"{"loc"#)
+                .more_arguments(r#"ation":"Seattle"}"#),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5676,15 +5585,15 @@ async fn anthropic_messages_streams_web_search_response() {
     // above, but through the HTTP/Anthropic-egress layer).
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(tool_call_chunk(
+        .push_response(tool_call_response(
             "chat-1",
             "call_ws_1",
             "web_search",
             "{\"query\":\"weather seattle\"}",
-        ))])
+        ))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "It is rainy."))])
+        .push_response(text_response("chat-2", "It is rainy."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5761,7 +5670,7 @@ async fn anthropic_messages_streams_web_search_response() {
 async fn anthropic_messages_converts_system_prompt() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .push_response(text_response("chat-1", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -5810,7 +5719,7 @@ async fn anthropic_messages_converts_system_prompt() {
 async fn anthropic_messages_prepends_profile_system_prompt_prefix() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .push_response(text_response("chat-1", "done"))
         .await;
     let mut config = test_config();
     config.model_profiles = std::collections::BTreeMap::from([(
@@ -6067,9 +5976,7 @@ async fn internal_error_detail_never_reaches_a_client_body() {
 async fn responses_ingress_accepts_string_content_flat_tool_choice_and_schemaless_formats() {
     let upstream = MockUpstream::default();
     for _ in 0..2 {
-        upstream
-            .push_response(vec![Ok(content_chunk("chat-1", "{}"))])
-            .await;
+        upstream.push_response(text_response("chat-1", "{}")).await;
     }
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6126,9 +6033,7 @@ async fn responses_ingress_accepts_string_content_flat_tool_choice_and_schemales
 #[tokio::test]
 async fn chat_json_object_response_format_reaches_the_upstream() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "{}"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "{}")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -6170,32 +6075,30 @@ async fn anthropic_client_tool_named_web_search_is_handed_to_the_client() {
         let upstream = MockUpstream::default();
         // The name arrives first and the arguments follow in pieces.
         upstream
-            .push_response(vec![
-                Ok(e1_tool_chunk(
-                    "chat-1",
-                    Some("call_client_search"),
-                    0,
-                    Some("web_search"),
-                    None,
-                    false,
-                )),
-                Ok(e1_tool_chunk(
-                    "chat-1",
-                    None,
-                    0,
-                    None,
-                    Some("{\"query\":"),
-                    false,
-                )),
-                Ok(e1_tool_chunk(
-                    "chat-1",
-                    None,
-                    0,
-                    None,
-                    Some("\"rust\"}"),
-                    true,
-                )),
-            ])
+            .push_response(
+                MockResponse::new("chat-1")
+                    .chunk(tool_call_delta_chunk(
+                        "chat-1",
+                        0,
+                        Some("call_client_search"),
+                        Some("web_search"),
+                        None,
+                    ))
+                    .chunk(tool_call_delta_chunk(
+                        "chat-1",
+                        0,
+                        None,
+                        None,
+                        Some("{\"query\":"),
+                    ))
+                    .chunk(tool_call_delta_chunk(
+                        "chat-1",
+                        0,
+                        None,
+                        None,
+                        Some("\"rust\"}"),
+                    )),
+            )
             .await;
         let search = MockSearch::default();
         let gateway = test_gateway(upstream.clone(), search.clone());
@@ -6272,7 +6175,7 @@ async fn anthropic_client_tool_named_web_search_is_handed_to_the_client() {
 async fn anthropic_messages_returns_non_streaming_json() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6312,7 +6215,7 @@ async fn anthropic_messages_returns_non_streaming_json() {
 async fn responses_returns_non_streaming_json_while_streaming_upstream() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6388,7 +6291,7 @@ async fn responses_returns_non_streaming_json_while_streaming_upstream() {
 async fn responses_streaming_response_created_omits_internal_estimate_hint() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello"))])
+        .push_response(text_response("chat-1", "Hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6456,9 +6359,7 @@ async fn responses_streaming_response_created_omits_internal_estimate_hint() {
 #[tokio::test]
 async fn responses_preserves_multimodal_input_parts() {
     let upstream = MockUpstream::default();
-    upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
-        .await;
+    upstream.push_response(text_response("chat-1", "ok")).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
@@ -6543,7 +6444,7 @@ async fn responses_preserves_multimodal_input_parts() {
 async fn anthropic_messages_converts_tool_result_history() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-2", "It's 72°F in Seattle."))])
+        .push_response(text_response("chat-2", "It's 72°F in Seattle."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6660,10 +6561,7 @@ async fn anthropic_messages_converts_tool_result_history() {
 async fn anthropic_messages_replays_server_tool_history_blocks() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk(
-            "chat-2",
-            "Because a front moved in.",
-        ))])
+        .push_response(text_response("chat-2", "Because a front moved in."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6757,7 +6655,7 @@ async fn anthropic_messages_replays_server_tool_history_blocks() {
 async fn anthropic_messages_relaxes_forced_web_search_when_brave_is_disabled() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "No search available."))])
+        .push_response(text_response("chat-1", "No search available."))
         .await;
     let mut config = test_config();
     config.brave_api_key = None;
@@ -6804,7 +6702,7 @@ async fn anthropic_messages_relaxes_forced_web_search_when_brave_is_disabled() {
 async fn anthropic_messages_preserves_claude_code_skill_listing_as_user_input() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello."))])
+        .push_response(text_response("chat-1", "Hello."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -6868,7 +6766,7 @@ async fn anthropic_messages_preserves_claude_code_skill_listing_as_user_input() 
 async fn anthropic_messages_preserves_late_system_skill_listing_position() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "Hello."))])
+        .push_response(text_response("chat-1", "Hello."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -7087,7 +6985,7 @@ async fn root_endpoint_returns_ok() {
 async fn sse_responses_include_connection_keep_alive() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "hello"))])
+        .push_response(text_response("chat-1", "hello"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -7144,44 +7042,6 @@ async fn sse_responses_include_connection_keep_alive() {
 // E1 — bounded soft-reject repair for hallucinated upstream tool calls.
 // ===========================================================================
 
-/// One streamed tool-call delta chunk with independent control over `id` / `name`
-/// / `arguments` / `index` / finish — lets E1 tests reproduce a tool whose name
-/// arrives BEFORE, WITH, or AFTER its argument fragments.
-fn e1_tool_chunk(
-    id: &str,
-    call_id: Option<&str>,
-    index: usize,
-    name: Option<&str>,
-    arguments: Option<&str>,
-    finish: bool,
-) -> ChatCompletionChunk {
-    ChatCompletionChunk {
-        id: id.to_string(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatDelta {
-                content: None,
-                reasoning_content: None,
-                tool_calls: Some(vec![ChatToolCall {
-                    id: call_id.map(str::to_string),
-                    index: Some(index),
-                    kind: "function".to_string(),
-                    function: ChatFunctionCall {
-                        name: name.map(str::to_string),
-                        arguments: arguments.map(|s| serde_json::Value::String(s.to_string())),
-                    },
-                }]),
-                function_call: None,
-                refusal: None,
-                extra: Default::default(),
-            },
-            finish_reason: finish.then(|| "tool_calls".to_string()),
-            stop_reason: None,
-        }],
-        usage: None,
-    }
-}
-
 /// Concatenate every collected Responses SSE event into one JSON blob so a test
 /// can assert that a hallucinated tool name / its arguments NEVER appear in the
 /// client-facing stream.
@@ -7222,17 +7082,16 @@ async fn e1_unknown_tool_self_corrects_via_repair_round_responses() {
     // or its argument deltas, and the `Repaired` outcome is counted.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(e1_tool_chunk(
+        .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
             "chat-0",
-            Some("call_bad"),
             0,
+            Some("call_bad"),
             Some("Grep"),
             Some(r#"{"pattern":"needle"}"#),
-            true,
-        ))])
+        )))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "The answer is 42."))])
+        .push_response(text_response("chat-1", "The answer is 42."))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -7311,18 +7170,17 @@ async fn e1_repair_note_honors_role_mapping_and_keeps_single_leading_system() {
     let upstream = MockUpstream::default();
     // Round 1: the model hallucinates an unoffered tool (`Grep`) -> soft-reject.
     upstream
-        .push_response(vec![Ok(e1_tool_chunk(
+        .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
             "chat-0",
-            Some("call_bad"),
             0,
+            Some("call_bad"),
             Some("Grep"),
             Some(r#"{"pattern":"needle"}"#),
-            true,
-        ))])
+        )))
         .await;
     // Round 2 (the repair round): the model self-corrects with text.
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "The answer is 42."))])
+        .push_response(text_response("chat-1", "The answer is 42."))
         .await;
     let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
 
@@ -7407,17 +7265,16 @@ async fn e1_malformed_unknown_tool_args_do_not_error_the_stream() {
     // the turn recovers.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(e1_tool_chunk(
+        .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
             "chat-0",
-            Some("call_bad"),
             0,
+            Some("call_bad"),
             Some("Grep"),
             Some("}{ not json at all"),
-            true,
-        ))])
+        )))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "done"))])
+        .push_response(text_response("chat-1", "done"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -7440,17 +7297,16 @@ async fn e1_unknown_tool_deltas_hidden_chat_completions() {
     // never appears in the chat response; the recovered text is returned.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(e1_tool_chunk(
+        .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
             "chat-0",
-            Some("call_bad"),
             0,
+            Some("call_bad"),
             Some("Grep"),
             Some(r#"{"pattern":"x"}"#),
-            true,
-        ))])
+        )))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "recovered answer"))])
+        .push_response(text_response("chat-1", "recovered answer"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -7490,17 +7346,16 @@ async fn e1_unknown_tool_deltas_hidden_anthropic_stream() {
     // text.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Ok(e1_tool_chunk(
+        .push_response(MockResponse::new("chat-0").chunk(tool_call_delta_chunk(
             "chat-0",
-            Some("call_bad"),
             0,
+            Some("call_bad"),
             Some("Grep"),
             Some(r#"{"pattern":"x"}"#),
-            true,
-        ))])
+        )))
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "recovered text"))])
+        .push_response(text_response("chat-1", "recovered text"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -7547,38 +7402,36 @@ async fn e1_mixed_batch_is_tainted_no_handoff_and_injects_repair_context() {
     // added to the repair-round upstream request.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            // Grep (unknown), name-first → dropped by the gate.
-            Ok(e1_tool_chunk(
-                "chat-0",
-                Some("call_bad"),
-                0,
-                Some("Grep"),
-                Some(r#"{"pattern":"x"}"#),
-                false,
-            )),
-            // echo (valid) args BEFORE its name → buffered by the gate.
-            Ok(e1_tool_chunk(
-                "chat-0",
-                Some("call_ok"),
-                1,
-                None,
-                Some(r#"{"value":"hi"}"#),
-                false,
-            )),
-            // echo name arrives name-only (no delta) at the end.
-            Ok(e1_tool_chunk(
-                "chat-0",
-                Some("call_ok"),
-                1,
-                Some("echo"),
-                None,
-                true,
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-0")
+                // Grep (unknown), name-first → dropped by the gate.
+                .chunk(tool_call_delta_chunk(
+                    "chat-0",
+                    0,
+                    Some("call_bad"),
+                    Some("Grep"),
+                    Some(r#"{"pattern":"x"}"#),
+                ))
+                // echo (valid) args BEFORE its name → buffered by the gate.
+                .chunk(tool_call_delta_chunk(
+                    "chat-0",
+                    1,
+                    Some("call_ok"),
+                    None,
+                    Some(r#"{"value":"hi"}"#),
+                ))
+                // echo name arrives name-only (no delta) at the end.
+                .chunk(tool_call_delta_chunk(
+                    "chat-0",
+                    1,
+                    Some("call_ok"),
+                    Some("echo"),
+                    None,
+                )),
+        )
         .await;
     upstream
-        .push_response(vec![Ok(content_chunk("chat-1", "recovered"))])
+        .push_response(text_response("chat-1", "recovered"))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -7653,14 +7506,15 @@ async fn e1_repair_ceiling_emits_structured_terminal_responses_with_observabilit
     let upstream = MockUpstream::default();
     for n in 0..6 {
         upstream
-            .push_response(vec![Ok(e1_tool_chunk(
-                &format!("chat-{n}"),
-                Some(&format!("call_bad_{n}")),
-                0,
-                Some("Grep"),
-                Some(r#"{"pattern":"x"}"#),
-                true,
-            ))])
+            .push_response(
+                MockResponse::new(&format!("chat-{n}")).chunk(tool_call_delta_chunk(
+                    &format!("chat-{n}"),
+                    0,
+                    Some(&format!("call_bad_{n}")),
+                    Some("Grep"),
+                    Some(r#"{"pattern":"x"}"#),
+                )),
+            )
             .await;
     }
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -7726,30 +7580,22 @@ async fn e1_repair_ceiling_preserves_already_streamed_text() {
     // (never retracted) even though the turn ends in a terminal failure.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-0", "thinking out loud ")),
-            Ok(e1_tool_chunk(
-                "chat-0",
-                Some("call_bad_0"),
-                0,
-                Some("Grep"),
-                Some("{}"),
-                true,
-            )),
-        ])
+        .push_response(
+            MockResponse::new("chat-0")
+                .text("thinking out loud ")
+                .chunk(tool_call_delta_chunk(
+                    "chat-0",
+                    0,
+                    Some("call_bad_0"),
+                    Some("Grep"),
+                    Some("{}"),
+                )),
+        )
         .await;
     upstream
-        .push_response(vec![
-            Ok(content_chunk("chat-1", "still trying ")),
-            Ok(e1_tool_chunk(
-                "chat-1",
-                Some("call_bad_1"),
-                0,
-                Some("Grep"),
-                Some("{}"),
-                true,
-            )),
-        ])
+        .push_response(MockResponse::new("chat-1").text("still trying ").chunk(
+            tool_call_delta_chunk("chat-1", 0, Some("call_bad_1"), Some("Grep"), Some("{}")),
+        ))
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -7776,14 +7622,15 @@ async fn e1_repair_ceiling_structured_terminal_chat_stream() {
     let upstream = MockUpstream::default();
     for n in 0..4 {
         upstream
-            .push_response(vec![Ok(e1_tool_chunk(
-                &format!("chat-{n}"),
-                Some(&format!("call_bad_{n}")),
-                0,
-                Some("Grep"),
-                Some("{}"),
-                true,
-            ))])
+            .push_response(
+                MockResponse::new(&format!("chat-{n}")).chunk(tool_call_delta_chunk(
+                    &format!("chat-{n}"),
+                    0,
+                    Some(&format!("call_bad_{n}")),
+                    Some("Grep"),
+                    Some("{}"),
+                )),
+            )
             .await;
     }
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -7846,14 +7693,15 @@ async fn e1_repair_ceiling_structured_terminal_anthropic_stream() {
     let upstream = MockUpstream::default();
     for n in 0..4 {
         upstream
-            .push_response(vec![Ok(e1_tool_chunk(
-                &format!("chat-{n}"),
-                Some(&format!("call_bad_{n}")),
-                0,
-                Some("Grep"),
-                Some("{}"),
-                true,
-            ))])
+            .push_response(
+                MockResponse::new(&format!("chat-{n}")).chunk(tool_call_delta_chunk(
+                    &format!("chat-{n}"),
+                    0,
+                    Some(&format!("call_bad_{n}")),
+                    Some("Grep"),
+                    Some("{}"),
+                )),
+            )
             .await;
     }
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
@@ -7931,15 +7779,7 @@ async fn e2a_request_intrinsic_400_leaves_no_state_structured_anthropic_error() 
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
-                .set_body_string(chat_completion_sse_body(&[json!({
-                    "id": "chat-1",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": "hello again"},
-                        "finish_reason": "stop"
-                    }],
-                    "usage": null
-                })])),
+                .set_body_string(chat_text_sse_body("chat-1", "hello again")),
         )
         .mount(&server)
         .await;
@@ -8050,10 +7890,12 @@ async fn e2a_request_intrinsic_400_leaves_no_state_structured_anthropic_error() 
 async fn e2a_request_intrinsic_4xx_structured_terminal_chat_stream() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Err(llmconduit::error::AppError::upstream(
-            "upstream chat failed with 400: {\"error\":{\"message\":\"model is not \
+        .push_response(
+            MockResponse::new("chat-1").error(llmconduit::error::AppError::upstream(
+                "upstream chat failed with 400: {\"error\":{\"message\":\"model is not \
              multimodal\"}}",
-        ))])
+            )),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
@@ -8108,10 +7950,12 @@ async fn e2a_request_intrinsic_4xx_structured_terminal_chat_stream() {
 async fn e2a_request_intrinsic_4xx_structured_terminal_responses_stream() {
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![Err(llmconduit::error::AppError::upstream(
-            "upstream chat failed with 400: {\"error\":{\"message\":\"model is not \
+        .push_response(
+            MockResponse::new("chat-1").error(llmconduit::error::AppError::upstream(
+                "upstream chat failed with 400: {\"error\":{\"message\":\"model is not \
              multimodal\"}}",
-        ))])
+            )),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
 
@@ -8179,7 +8023,8 @@ impl UpstreamClient for RepairRoundPendingUpstream {
             // Round 0: a single hallucinated tool call, then the stream ENDS so
             // the engine finalizes, soft-rejects, and begins a repair round.
             let stream = async_stream::stream! {
-                yield Ok(e1_tool_chunk("chat-0", Some("call_bad"), 0, Some("Grep"), Some("{}"), true));
+                yield Ok(tool_call_delta_chunk("chat-0", 0, Some("call_bad"), Some("Grep"), Some("{}")));
+                yield Ok(finish_chunk("chat-0", "tool_calls"));
             };
             Ok(Box::pin(stream))
         } else {
@@ -8261,39 +8106,19 @@ async fn oversized_nameless_tool_call_arguments_fail_the_turn() {
     // (response.failed) instead of growing memory.
     let upstream = MockUpstream::default();
     // ~1.5 MiB of args across many nameless chunks for one tool-call index.
-    let mut chunks = Vec::new();
-    for i in 0..192 {
-        chunks.push(Ok(ChatCompletionChunk {
-            id: "chat-1".to_string(),
-            choices: vec![ChatChunkChoice {
-                index: 0,
-                delta: ChatDelta {
-                    content: None,
-                    reasoning_content: None,
-                    tool_calls: Some(vec![ChatToolCall {
-                        id: None,
-                        index: Some(0),
-                        kind: "function".to_string(),
-                        function: ChatFunctionCall {
-                            name: None, // name NEVER arrives
-                            arguments: Some(serde_json::Value::String("x".repeat(8 * 1024))),
-                        },
-                    }]),
-                    function_call: None,
-                    refusal: None,
-                    extra: Default::default(),
-                },
-                finish_reason: if i == 191 {
-                    Some("tool_calls".to_string())
-                } else {
-                    None
-                },
-                stop_reason: None,
-            }],
-            usage: None,
-        }));
+    let mut response = MockResponse::new("chat-1");
+    let fragment = "x".repeat(8 * 1024);
+    for _ in 0..192 {
+        // The name never arrives.
+        response = response.chunk(tool_call_delta_chunk(
+            "chat-1",
+            0,
+            None,
+            None,
+            Some(&fragment),
+        ));
     }
-    upstream.push_response(chunks).await;
+    upstream.push_response(response).await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let request = base_request(vec![user_message("look")]);
     let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
@@ -8310,91 +8135,34 @@ async fn client_tool_arguments_streamed_before_name_are_all_emitted() {
     // flushed.
     let upstream = MockUpstream::default();
     upstream
-        .push_response(vec![
-            // Chunk 1: client tool args only, no name, no id.
-            Ok(ChatCompletionChunk {
-                id: "chat-1".to_string(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        content: None,
-                        reasoning_content: None,
-                        tool_calls: Some(vec![ChatToolCall {
-                            id: None,
-                            index: Some(0),
-                            kind: "function".to_string(),
-                            function: ChatFunctionCall {
-                                name: None,
-                                arguments: Some(serde_json::Value::String(
-                                    "{\"location\":".to_string(),
-                                )),
-                            },
-                        }]),
-                        function_call: None,
-                        refusal: None,
-                        extra: Default::default(),
-                    },
-                    finish_reason: None,
-                    stop_reason: None,
-                }],
-                usage: None,
-            }),
-            // Chunk 2: NAME-ONLY (+ id) — no arguments, so no delta is produced
-            // by the resolution path; the post-stream flush must emit chunk 1.
-            Ok(ChatCompletionChunk {
-                id: "chat-1".to_string(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        content: None,
-                        reasoning_content: None,
-                        tool_calls: Some(vec![ChatToolCall {
-                            id: Some("call_fn_1".to_string()),
-                            index: Some(0),
-                            kind: "function".to_string(),
-                            function: ChatFunctionCall {
-                                name: Some("get_weather".to_string()),
-                                arguments: None,
-                            },
-                        }]),
-                        function_call: None,
-                        refusal: None,
-                        extra: Default::default(),
-                    },
-                    finish_reason: None,
-                    stop_reason: None,
-                }],
-                usage: None,
-            }),
-            // Chunk 3: remaining client args (resolved → emitted live).
-            Ok(ChatCompletionChunk {
-                id: "chat-1".to_string(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        content: None,
-                        reasoning_content: None,
-                        tool_calls: Some(vec![ChatToolCall {
-                            id: Some("call_fn_1".to_string()),
-                            index: Some(0),
-                            kind: "function".to_string(),
-                            function: ChatFunctionCall {
-                                name: Some("get_weather".to_string()),
-                                arguments: Some(serde_json::Value::String(
-                                    "\"Seattle\"}".to_string(),
-                                )),
-                            },
-                        }]),
-                        function_call: None,
-                        refusal: None,
-                        extra: Default::default(),
-                    },
-                    finish_reason: Some("tool_calls".to_string()),
-                    stop_reason: None,
-                }],
-                usage: None,
-            }),
-        ])
+        .push_response(
+            MockResponse::new("chat-1")
+                // Chunk 1: client tool args only, no name, no id.
+                .chunk(tool_call_delta_chunk(
+                    "chat-1",
+                    0,
+                    None,
+                    None,
+                    Some("{\"location\":"),
+                ))
+                // Chunk 2: NAME-ONLY (+ id) — no arguments, so no delta is produced
+                // by the resolution path; the post-stream flush must emit chunk 1.
+                .chunk(tool_call_delta_chunk(
+                    "chat-1",
+                    0,
+                    Some("call_fn_1"),
+                    Some("get_weather"),
+                    None,
+                ))
+                // Chunk 3: remaining client args (resolved → emitted live).
+                .chunk(tool_call_delta_chunk(
+                    "chat-1",
+                    0,
+                    Some("call_fn_1"),
+                    Some("get_weather"),
+                    Some("\"Seattle\"}"),
+                )),
+        )
         .await;
     let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let mut request = base_request(vec![user_message("weather?")]);
@@ -8424,22 +8192,17 @@ async fn client_tool_arguments_streamed_before_name_are_all_emitted() {
 
 /// One upstream round: some text, then a call to `tool` whose arguments stop in
 /// the middle of the JSON, ended by `finish_reason`.
-fn cut_off_tool_call_round(
-    tool: &str,
-    finish_reason: &str,
-) -> Vec<Result<ChatCompletionChunk, llmconduit::error::AppError>> {
-    vec![
-        Ok(content_chunk("chat-1", "Working on it.")),
-        Ok(e1_tool_chunk(
+fn cut_off_tool_call_round(tool: &str, finish_reason: &str) -> MockResponse {
+    MockResponse::new("chat-1")
+        .text("Working on it.")
+        .chunk(tool_call_delta_chunk(
             "chat-1",
-            Some("call_cut"),
             0,
+            Some("call_cut"),
             Some(tool),
             Some(r#"{"value":"CUT_OFF_ARGUMENT"#),
-            false,
-        )),
-        Ok(finish_chunk("chat-1", finish_reason)),
-    ]
+        ))
+        .finish_reason(finish_reason)
 }
 
 fn echo_tool() -> ToolSpec {

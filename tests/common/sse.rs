@@ -5,6 +5,7 @@ use futures::StreamExt;
 use llmconduit::engine::SseEvent;
 use llmconduit::models::responses::ResponseItem;
 use serde_json::Value;
+use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
 /// Drain an engine event stream into its payloads. Each payload gains an
@@ -79,4 +80,19 @@ pub fn chat_completion_sse_body(chunks: &[Value]) -> String {
     }
     body.push_str("data: [DONE]\n\n");
     body
+}
+
+/// The Chat Completions SSE body of a text response: one content delta, a
+/// chunk carrying `finish_reason: "stop"`, then `data: [DONE]`.
+pub fn chat_text_sse_body(id: &str, text: &str) -> String {
+    chat_completion_sse_body(&[
+        json!({
+            "id": id,
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+        }),
+        json!({
+            "id": id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }),
+    ])
 }
