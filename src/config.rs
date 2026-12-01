@@ -643,6 +643,7 @@ impl DiscoveryConfig {
 
 /// Persisted form of [`DiscoveryConfig`]: the `discovery` table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedDiscovery {
     /// Browse mDNS for Flare servers (`_flare._tcp.local.`).
     #[serde(default)]
@@ -724,6 +725,9 @@ pub struct ModelRoute {
     /// Optional upstream model id to send to that upstream. When `None`, the
     /// request model flows through unchanged.
     pub upstream_model: Option<String>,
+    /// Bearer key sent to the route's upstream. A route has only its own key:
+    /// without one its requests carry no key, whatever `upstream_api_key` is.
+    pub api_key: Option<String>,
     /// Client protocols the route's upstream speaks natively.
     pub native_apis: Vec<NativeApi>,
 }
@@ -734,6 +738,7 @@ impl PartialEq for ModelRoute {
             && self.glob.as_ref().map(Regex::as_str) == other.glob.as_ref().map(Regex::as_str)
             && self.upstream_base_url == other.upstream_base_url
             && self.upstream_model == other.upstream_model
+            && self.api_key == other.api_key
             && self.native_apis == other.native_apis
     }
 }
@@ -756,59 +761,83 @@ pub fn route_matches(routes: &[ModelRoute], model: &str) -> bool {
 
 /// Persisted form of a model route. Accepts either a bare URL string
 /// (`name = "http://host:8000"`) or a table with `upstream_base_url`/`url`,
-/// `upstream_model`/`model` and `native_apis`, mirroring claude-relay's
-/// str-or-table coercion.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(from = "RawPersistedModelRoute")]
+/// `upstream_model`/`model`, `api_key` and `native_apis`, mirroring
+/// claude-relay's str-or-table coercion.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct PersistedModelRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    /// Bearer key for the route's upstream. A route does not inherit
+    /// `upstream_api_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_apis: Vec<String>,
 }
 
-/// Untagged input shape for `PersistedModelRoute`: either a bare string URL or a
-/// table with URL/model aliases.
+/// Table form of a model route, with the `url` and `model` aliases.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum RawPersistedModelRoute {
-    Url(String),
-    Table {
-        #[serde(default)]
-        upstream_base_url: Option<String>,
-        #[serde(default)]
-        url: Option<String>,
-        #[serde(default)]
-        upstream_model: Option<String>,
-        #[serde(default)]
-        model: Option<String>,
-        #[serde(default)]
-        native_apis: Vec<String>,
-    },
+#[serde(deny_unknown_fields)]
+struct ModelRouteTable {
+    #[serde(default)]
+    upstream_base_url: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    upstream_model: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    native_apis: Vec<String>,
 }
 
-impl From<RawPersistedModelRoute> for PersistedModelRoute {
-    fn from(raw: RawPersistedModelRoute) -> Self {
-        match raw {
-            RawPersistedModelRoute::Url(url) => Self {
-                upstream_base_url: Some(url),
-                upstream_model: None,
-                native_apis: Vec::new(),
-            },
-            RawPersistedModelRoute::Table {
-                upstream_base_url,
-                url,
-                upstream_model,
-                model,
-                native_apis,
-            } => Self {
-                upstream_base_url: upstream_base_url.or(url),
-                upstream_model: upstream_model.or(model),
-                native_apis,
-            },
+impl<'de> Deserialize<'de> for PersistedModelRoute {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RouteVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RouteVisitor {
+            type Value = PersistedModelRoute;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a URL string or a model-route table")
+            }
+
+            fn visit_str<E>(self, url: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(PersistedModelRoute {
+                    upstream_base_url: Some(url.to_string()),
+                    ..PersistedModelRoute::default()
+                })
+            }
+
+            // The table is read through its own strict type rather than an
+            // untagged enum, whose mismatch error would not name an unknown key.
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let table = ModelRouteTable::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(PersistedModelRoute {
+                    upstream_base_url: table.upstream_base_url.or(table.url),
+                    upstream_model: table.upstream_model.or(table.model),
+                    api_key: table.api_key,
+                    native_apis: table.native_apis,
+                })
+            }
         }
+
+        deserializer.deserialize_any(RouteVisitor)
     }
 }
 
@@ -910,6 +939,46 @@ impl<'de> Deserialize<'de> for OrderedModelRoutes {
     }
 }
 
+/// Typed profile fields that a shorthand key is compared against.
+const PROFILE_FIELDS_CHECKED_FOR_MISSPELLING: [&str; 7] = [
+    "upstream_model",
+    "system_prompt_prefix",
+    "template_family",
+    "roles",
+    "reasoning_effort",
+    "extends",
+    "capabilities",
+];
+
+/// The typed profile field that `key` misspells: one at Levenshtein distance 1
+/// or 2. A profile key that names no typed field is a provider chat kwarg, so
+/// only such a near-miss distinguishes a misspelled field from a kwarg.
+fn misspelled_profile_field(key: &str) -> Option<&'static str> {
+    PROFILE_FIELDS_CHECKED_FOR_MISSPELLING
+        .into_iter()
+        .find(|field| (1..=2).contains(&edit_distance(key, field)))
+}
+
+/// Levenshtein distance between `a` and `b`, counted in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (index, a_char) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, b_char) in b.iter().enumerate() {
+            let substitution = diagonal + usize::from(a_char != *b_char);
+            diagonal = row[column + 1];
+            row[column + 1] = substitution.min(row[column] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// A model profile or profile template. Besides the typed fields below, a
+/// profile accepts any other key as shorthand for an entry of
+/// `upstream_chat_kwargs`, except a key that misspells a typed field (see
+/// [`misspelled_profile_field`]), which is a parse error.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct PersistedModelProfile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -947,7 +1016,80 @@ pub struct PersistedModelProfile {
     pub reasoning_effort: Option<ReasoningConfig>,
 }
 
+/// A shorthand profile key that misspells the typed profile field `field`.
+struct MisspelledProfileKey {
+    key: String,
+    field: &'static str,
+}
+
+impl MisspelledProfileKey {
+    /// The parse error for this key. `owner` names the profile that holds it.
+    fn error<E: serde::de::Error>(&self, owner: &str) -> E {
+        E::custom(format!(
+            "{owner}: unknown key `{}`: did you mean `{}`? A provider chat kwarg of this name goes under `upstream_chat_kwargs`",
+            self.key, self.field
+        ))
+    }
+}
+
+/// A profile as parsed, with its first misspelled key not yet rejected. The
+/// tables of profiles read their entries through this type so that the
+/// rejection names the profile.
+struct ParsedModelProfile {
+    profile: PersistedModelProfile,
+    misspelled: Option<MisspelledProfileKey>,
+}
+
 impl<'de> Deserialize<'de> for PersistedModelProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let parsed = ParsedModelProfile::deserialize(deserializer)?;
+        match parsed.misspelled {
+            Some(key) => Err(key.error("model profile")),
+            None => Ok(parsed.profile),
+        }
+    }
+}
+
+/// Deserialize a table of profiles by name, rejecting a key that misspells a
+/// typed profile field with an error that names its profile.
+fn deserialize_model_profiles<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, PersistedModelProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ProfilesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ProfilesVisitor {
+        type Value = BTreeMap<String, PersistedModelProfile>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a map of profile name to model profile")
+        }
+
+        fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut profiles = BTreeMap::new();
+            while let Some(name) = access.next_key::<String>()? {
+                let parsed = access.next_value::<ParsedModelProfile>()?;
+                if let Some(key) = parsed.misspelled {
+                    return Err(key.error(&format!("profile `{name}`")));
+                }
+                profiles.insert(name, parsed.profile);
+            }
+            Ok(profiles)
+        }
+    }
+
+    deserializer.deserialize_map(ProfilesVisitor)
+}
+
+impl<'de> Deserialize<'de> for ParsedModelProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -979,6 +1121,12 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
         }
 
         let raw = RawPersistedModelProfile::deserialize(deserializer)?;
+        let misspelled = raw.shorthand_upstream_chat_kwargs.keys().find_map(|key| {
+            misspelled_profile_field(key).map(|field| MisspelledProfileKey {
+                key: key.clone(),
+                field,
+            })
+        });
         let mut upstream_chat_kwargs = raw.shorthand_upstream_chat_kwargs;
         // `template_family`/effort knobs are recognized profile
         // fields, not chat-template shorthand kwargs, so drop any copy the
@@ -990,7 +1138,7 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
         upstream_chat_kwargs.remove("roles");
         upstream_chat_kwargs.remove("capabilities");
         merge_json_maps(&mut upstream_chat_kwargs, &raw.upstream_chat_kwargs);
-        Ok(Self {
+        let profile = PersistedModelProfile {
             extends: raw.extends,
             upstream_model: raw.upstream_model,
             system_prompt_prefix: raw.system_prompt_prefix,
@@ -1001,6 +1149,10 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
             reasoning_effort_default: raw.reasoning_effort_default,
             capabilities: raw.capabilities,
             reasoning_effort: raw.reasoning_effort,
+        };
+        Ok(Self {
+            profile,
+            misspelled,
         })
     }
 }
@@ -1044,6 +1196,7 @@ pub struct FallbackUpstreamConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedFallbackUpstream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1063,6 +1216,7 @@ pub struct PersistedFallbackUpstream {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedUpstream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -1086,7 +1240,12 @@ pub struct PersistedUpstream {
     pub fallback_upstreams: Vec<PersistedFallbackUpstream>,
 }
 
+/// The configuration file. A key that names no field of this type, of an
+/// upstream, of a fallback upstream, of a model-route table or of the
+/// `discovery` table is a parse error; a model profile is the one table that
+/// accepts other keys (see [`PersistedModelProfile`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
@@ -1114,9 +1273,17 @@ pub struct PersistedConfig {
     pub strict_routing: bool,
     #[serde(default = "default_upstream_probe_interval_secs")]
     pub upstream_probe_interval_secs: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_model_profiles"
+    )]
     pub model_profile_templates: BTreeMap<String, PersistedModelProfile>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_model_profiles"
+    )]
     pub model_profiles: BTreeMap<String, PersistedModelProfile>,
     /// Ad-hoc model routes (G7): request-model name (possibly a glob) →
     /// synthetic upstream, in DECLARATION order (see `OrderedModelRoutes`). CLI
@@ -1276,7 +1443,7 @@ impl Config {
         mut persisted: PersistedConfig,
         route_specs: &[String],
     ) -> Result<Self, String> {
-        apply_env_overrides(&mut persisted);
+        apply_env_overrides(&mut persisted)?;
         for spec in route_specs {
             let (name, route) = parse_model_route_spec(spec)?;
             // Replace a same-named file route in place (preserve its position),
@@ -1491,6 +1658,15 @@ impl Config {
                         .iter()
                         .any(|fallback| fallback.native_apis.contains(&api))
             })
+    }
+
+    /// Whether the top-level upstream (`upstream_base_url`) and the global
+    /// `fallback_upstreams` serve requests. They do when `upstreams` is empty:
+    /// `model_routes` take the models they match and leave the rest to the
+    /// top-level upstream. Any `upstreams` entry, configured or discovered,
+    /// takes the top-level upstream and the global fallbacks out of service.
+    pub fn serves_top_level_upstream(&self) -> bool {
+        self.upstreams.is_empty()
     }
 
     /// Plain single-provider mode: no `upstreams` (routing), no `model_routes`
@@ -1829,6 +2005,7 @@ fn resolve_model_routes(routes: &OrderedModelRoutes) -> Result<Vec<ModelRoute>, 
             glob,
             upstream_base_url,
             upstream_model: trim_nonempty(route.upstream_model.as_deref()),
+            api_key: trim_nonempty(route.api_key.as_deref()),
             native_apis: parse_native_apis(
                 &route.native_apis,
                 &format!("model_routes[{name}].native_apis"),
@@ -1864,6 +2041,7 @@ pub fn parse_model_route_spec(spec: &str) -> Result<(String, PersistedModelRoute
         PersistedModelRoute {
             upstream_base_url: Some(url.to_string()),
             upstream_model: (!upstream_model.is_empty()).then(|| upstream_model.to_string()),
+            api_key: None,
             native_apis: Vec::new(),
         },
     ))
@@ -2210,17 +2388,23 @@ pub(crate) fn parse_persisted_config(
     }
 }
 
-pub fn write_persisted_config(path: &Path, config: &PersistedConfig) -> Result<(), String> {
-    // `configure` only writes YAML. `.toml` configs are read-only: writing YAML
-    // bytes into a `.toml` file would produce a config that `load_persisted_config`
-    // then tries (and fails) to parse as TOML. Reject cleanly BEFORE touching the
-    // filesystem so no unreadable file is ever created (G7).
+/// Check that `write_persisted_config` can write `path`. `configure` only
+/// writes YAML, so a `.toml` path is refused: YAML bytes in a `.toml` file would
+/// produce a config that `load_persisted_config` then fails to parse as TOML.
+pub fn ensure_config_path_is_writable(path: &Path) -> Result<(), String> {
     if path_is_toml(path) {
         return Err(format!(
             "cannot write config to {}: `configure` writes YAML; `.toml` config files are read-only \u{2014} use a `.yaml`/`.yml` path",
             path.display()
         ));
     }
+    Ok(())
+}
+
+pub fn write_persisted_config(path: &Path, config: &PersistedConfig) -> Result<(), String> {
+    // Reject an unwritable path BEFORE touching the filesystem so no unreadable
+    // file is ever created (G7).
+    ensure_config_path_is_writable(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("config path has no parent: {}", path.display()))?;
@@ -2248,116 +2432,147 @@ pub fn write_persisted_config(path: &Path, config: &PersistedConfig) -> Result<(
     Ok(())
 }
 
-fn apply_env_overrides(config: &mut PersistedConfig) {
-    if let Ok(value) = env::var("LLMCONDUIT_BIND_ADDR")
-        && !value.trim().is_empty()
-    {
+/// Apply the environment overrides of the running process to `config`.
+fn apply_env_overrides(config: &mut PersistedConfig) -> Result<(), String> {
+    apply_overrides(config, &|name| env::var(name).ok())
+}
+
+/// The value `lookup` holds for the numeric or boolean variable `name`, parsed
+/// as `T` and passed through `accept`. An unset or blank variable is `None`;
+/// any other value that does not parse or is not accepted is an error naming
+/// the variable.
+fn parsed_override<T: std::str::FromStr>(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    expected: &str,
+    accept: impl Fn(&T) -> bool,
+) -> Result<Option<T>, String> {
+    let Some(value) = lookup(name).filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .trim()
+        .parse::<T>()
+        .ok()
+        .filter(accept)
+        .map(Some)
+        .ok_or_else(|| format!("invalid {name}: expected {expected}, got {value:?}"))
+}
+
+/// Apply the overrides `lookup` returns for the environment variable names to
+/// `config`. A variable that is unset or blank leaves its setting unchanged.
+fn apply_overrides(
+    config: &mut PersistedConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let text = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    const COUNT: &str = "a non-negative integer";
+    const POSITIVE: &str = "an integer of at least 1";
+
+    if let Some(value) = text("LLMCONDUIT_BIND_ADDR") {
         config.bind_addr = value;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_BASE_URL")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_UPSTREAM_BASE_URL") {
         config.upstream_base_url = value;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_API_KEY")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_UPSTREAM_API_KEY") {
         config.upstream_api_key = Some(value);
     } else if config.upstream_api_key.is_none()
-        && let Ok(value) = env::var("OPENAI_API_KEY")
-        && !value.trim().is_empty()
+        && let Some(value) = text("OPENAI_API_KEY")
     {
         config.upstream_api_key = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_MODEL")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_UPSTREAM_MODEL") {
         config.upstream_model = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_TEMPLATE_FAMILY")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_TEMPLATE_FAMILY") {
         config.template_family = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_SYSTEM_PROMPT_PREFIX")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_SYSTEM_PROMPT_PREFIX") {
         config.system_prompt_prefix = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_REQUEST_LOG_PATH")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_UPSTREAM_REQUEST_LOG_PATH") {
         config.upstream_request_log_path = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON")
-        && !value.trim().is_empty()
-        && let Ok(parsed) = serde_json::from_str::<JsonMap<String, JsonValue>>(&value)
-    {
-        config.upstream_chat_kwargs = parsed;
+    if let Some(value) = text("LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON") {
+        // The parser's message can quote the value, which is not echoed here.
+        config.upstream_chat_kwargs = serde_json::from_str(&value).map_err(|_| {
+            "invalid LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON: expected a JSON object".to_string()
+        })?;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS")
-        && let Ok(parsed) = value.parse()
-    {
+    if let Some(parsed) = parsed_override(
+        lookup,
+        "LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS",
+        COUNT,
+        |_| true,
+    )? {
         config.upstream_probe_interval_secs = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_BRAVE_BASE_URL")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("LLMCONDUIT_BRAVE_BASE_URL") {
         config.brave_base_url = value;
     }
-    if let Ok(value) = env::var("BRAVE_SEARCH_API_KEY")
-        && !value.trim().is_empty()
-    {
+    if let Some(value) = text("BRAVE_SEARCH_API_KEY") {
         config.brave_api_key = Some(value);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_BRAVE_MAX_RESULTS")
-        && let Ok(parsed) = value.parse()
+    if let Some(parsed) = parsed_override(lookup, "LLMCONDUIT_BRAVE_MAX_RESULTS", COUNT, |_| true)?
     {
         config.brave_max_results = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_REQUEST_TIMEOUT_SECS")
-        && let Ok(parsed) = value.parse()
+    if let Some(parsed) =
+        parsed_override(lookup, "LLMCONDUIT_REQUEST_TIMEOUT_SECS", COUNT, |_| true)?
     {
         config.request_timeout_secs = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_CONNECT_TIMEOUT_SECS")
-        && let Ok(parsed) = value.parse()
+    if let Some(parsed) =
+        parsed_override(lookup, "LLMCONDUIT_CONNECT_TIMEOUT_SECS", COUNT, |_| true)?
     {
         config.connect_timeout_secs = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_MAX_WEB_SEARCH_ROUNDS")
-        && let Ok(parsed) = value.parse()
+    if let Some(parsed) =
+        parsed_override(lookup, "LLMCONDUIT_MAX_WEB_SEARCH_ROUNDS", COUNT, |_| true)?
     {
         config.max_web_search_rounds = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_FLATTEN_CONTENT")
-        && let Ok(parsed) = value.parse()
-    {
+    if let Some(parsed) = parsed_override(
+        lookup,
+        "LLMCONDUIT_FLATTEN_CONTENT",
+        "true or false",
+        |_| true,
+    )? {
         config.flatten_content = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS")
-        && let Ok(parsed) = value.trim().parse()
+    if let Some(parsed) =
+        parsed_override(lookup, "LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS", COUNT, |_| {
+            true
+        })?
     {
         config.debug_log_max_age_hours = Some(parsed);
     }
-    if let Ok(value) = env::var("LLMCONDUIT_MIN_COMPLETION_TOKENS")
-        && let Ok(parsed) = value.trim().parse::<i64>()
-        && parsed >= 1
-    {
+    if let Some(parsed) = parsed_override(
+        lookup,
+        "LLMCONDUIT_MIN_COMPLETION_TOKENS",
+        POSITIVE,
+        |value: &i64| *value >= 1,
+    )? {
         config.min_completion_tokens = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_MAX_SSE_FRAME_BYTES")
-        && let Ok(parsed) = value.trim().parse::<usize>()
-        && parsed >= 1
-    {
+    if let Some(parsed) = parsed_override(
+        lookup,
+        "LLMCONDUIT_MAX_SSE_FRAME_BYTES",
+        POSITIVE,
+        |value: &usize| *value >= 1,
+    )? {
         config.max_sse_frame_bytes = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_MAX_REQUEST_BODY_BYTES")
-        && let Ok(parsed) = value.trim().parse::<usize>()
-        && parsed >= 1
-    {
+    if let Some(parsed) = parsed_override(
+        lookup,
+        "LLMCONDUIT_MAX_REQUEST_BODY_BYTES",
+        POSITIVE,
+        |value: &usize| *value >= 1,
+    )? {
         config.max_request_body_bytes = parsed;
     }
+    Ok(())
 }
 
 pub fn merge_json_maps(
@@ -2577,6 +2792,91 @@ model_profiles:
             wire["chat_template_kwargs"]["thinking_mode"],
             json!("disabled")
         );
+    }
+
+    #[test]
+    fn wildcard_profile_applies_only_when_no_named_profile_matches() {
+        let persisted: PersistedConfig = serde_yaml::from_str(
+            r#"
+template_family: deepseek
+upstream_chat_kwargs:
+  top_k: 1
+model_profiles:
+  "*":
+    template_family: kimi
+    reasoning_effort_default: max
+    reasoning_effort_map:
+      max: { chat_template_kwargs: { reasoning_effort: max } }
+    upstream_chat_kwargs:
+      top_k: 9
+      min_p: 0.1
+  named-model:
+    system_prompt_prefix: Named.
+  partial-model:
+    upstream_chat_kwargs:
+      min_p: 0.5
+"#,
+        )
+        .expect("yaml");
+        let config = Config::from_persisted(&persisted).expect("config");
+        let policies = BackendFinalizationPolicies::from_config(&config);
+
+        // No named profile matches: every attribute comes from the wildcard.
+        assert_eq!(
+            policies.resolve_family_override("unlisted").as_deref(),
+            Some("kimi")
+        );
+        assert_eq!(
+            JsonValue::Object(policies.resolve_chat_kwargs("unlisted")),
+            json!({"top_k": 9, "min_p": 0.1})
+        );
+        assert!(policies.effort_policy("unlisted").is_some());
+
+        // A matched profile that sets none of them gets the global values, by
+        // exact id and by canonical key alike.
+        for model in ["named-model", "Named_Model"] {
+            assert_eq!(
+                policies.resolve_family_override(model).as_deref(),
+                Some("deepseek"),
+                "{model}"
+            );
+            assert_eq!(
+                JsonValue::Object(policies.resolve_chat_kwargs(model)),
+                json!({"top_k": 1}),
+                "{model}"
+            );
+            assert!(policies.effort_policy(model).is_none(), "{model}");
+        }
+
+        // A matched profile that sets one attribute keeps the global value for
+        // the others.
+        assert_eq!(
+            JsonValue::Object(policies.resolve_chat_kwargs("partial-model")),
+            json!({"top_k": 1, "min_p": 0.5})
+        );
+        assert_eq!(
+            policies.resolve_family_override("partial-model").as_deref(),
+            Some("deepseek")
+        );
+        assert!(policies.effort_policy("partial-model").is_none());
+
+        // The same resolution through the leaf finalization of a chat request.
+        let named = leaf_chat_kwargs(&config, "named-model");
+        assert_eq!(named.get("top_k"), Some(&json!(1)));
+        assert_eq!(named.get("min_p"), None);
+        assert_eq!(
+            named["chat_template_kwargs"].get("reasoning_effort"),
+            None,
+            "the wildcard effort default must not reach a named profile"
+        );
+        assert_eq!(named["chat_template_kwargs"].get("thinking"), None);
+        let unlisted = leaf_chat_kwargs(&config, "unlisted");
+        assert_eq!(unlisted.get("top_k"), Some(&json!(9)));
+        assert_eq!(
+            unlisted["chat_template_kwargs"]["reasoning_effort"],
+            json!("max")
+        );
+        assert_eq!(unlisted["chat_template_kwargs"]["thinking"], json!(true));
     }
 
     #[test]
@@ -2827,7 +3127,7 @@ model_profiles:
             std::env::set_var("LLMCONDUIT_UPSTREAM_API_KEY", "test-key-12345");
         }
         let mut config = PersistedConfig::default();
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides");
         assert_eq!(config.upstream_api_key, Some("test-key-12345".to_string()));
         unsafe {
             std::env::remove_var("LLMCONDUIT_UPSTREAM_API_KEY");
@@ -2847,7 +3147,7 @@ model_profiles:
             upstream_api_key: None,
             ..Default::default()
         };
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides");
         assert_eq!(
             config.upstream_api_key,
             Some("fallback-key-67890".to_string())
@@ -2865,7 +3165,7 @@ model_profiles:
             std::env::set_var("LLMCONDUIT_SYSTEM_PROMPT_PREFIX", "Global prefix.");
         }
         let mut config = PersistedConfig::default();
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides");
         assert_eq!(
             config.system_prompt_prefix,
             Some("Global prefix.".to_string())
@@ -2882,7 +3182,7 @@ model_profiles:
             std::env::set_var("LLMCONDUIT_TEMPLATE_FAMILY", "deepseek");
         }
         let mut config = PersistedConfig::default();
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides");
         // Env sets the raw persisted value; normalization happens in
         // `from_persisted`.
         assert_eq!(config.template_family, Some("deepseek".to_string()));
@@ -2900,7 +3200,7 @@ model_profiles:
             std::env::set_var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS", "7");
         }
         let mut config = PersistedConfig::default();
-        apply_env_overrides(&mut config);
+        apply_env_overrides(&mut config).expect("env overrides");
         assert_eq!(config.upstream_probe_interval_secs, 7);
         unsafe {
             std::env::remove_var("LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS");
@@ -4061,5 +4361,378 @@ model_profiles:
                     .unwrap();
             assert_eq!(Config::from_persisted(&persisted).unwrap_err(), expected);
         }
+    }
+
+    /// The text of the error for the config file `name` holding `contents`.
+    fn parse_error(name: &str, contents: &str) -> String {
+        super::parse_persisted_config(std::path::Path::new(name), contents)
+            .expect_err("config must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn an_unknown_key_is_a_parse_error_naming_the_key_and_its_location() {
+        for (yaml, key, location) in [
+            (
+                "bind_addr: 127.0.0.1:4000\nstrict_routing: true\nupstream_failure_cooldown_secs: 30\n",
+                "upstream_failure_cooldown_secs",
+                " at line 3 column 1",
+            ),
+            (
+                "upstreams:\n  - name: a\n    upstream_base_url: http://a/v1\n    cooldown: 3\n",
+                "cooldown",
+                "upstreams[0]: ",
+            ),
+            (
+                "upstreams:\n  - upstream_base_url: http://a/v1\n    fallback_upstreams:\n      - upstream_base_url: http://b/v1\n        weight: 3\n",
+                "weight",
+                "upstreams[0].fallback_upstreams[0]: ",
+            ),
+            (
+                "fallback_upstreams:\n  - upstream_base_url: http://b/v1\n    weight: 3\n",
+                "weight",
+                "fallback_upstreams[0]: ",
+            ),
+            (
+                "model_routes:\n  \"claude-*\":\n    url: http://b/v1\n    base_url: http://c/v1\n",
+                "base_url",
+                "model_routes.claude-*: ",
+            ),
+            (
+                "discovery:\n  flare: true\n  interval: 3\n",
+                "interval",
+                "discovery: ",
+            ),
+        ] {
+            let error = parse_error("config.yaml", yaml);
+            assert!(
+                error.contains(&format!("unknown field `{key}`")),
+                "{yaml}: {error}"
+            );
+            assert!(error.contains(location), "{yaml}: {error}");
+        }
+
+        for (toml, key, line) in [
+            (
+                "bind_addr = \"127.0.0.1:4000\"\nupstream_failure_cooldown_secs = 30\n",
+                "upstream_failure_cooldown_secs",
+                2,
+            ),
+            (
+                "[[upstreams]]\nname = \"a\"\nupstream_base_url = \"http://a/v1\"\ncooldown = 3\n",
+                "cooldown",
+                4,
+            ),
+            (
+                "[[upstreams]]\nupstream_base_url = \"http://a/v1\"\n[[upstreams.fallback_upstreams]]\nupstream_base_url = \"http://b/v1\"\nweight = 3\n",
+                "weight",
+                5,
+            ),
+            (
+                "[[fallback_upstreams]]\nupstream_base_url = \"http://b/v1\"\nweight = 3\n",
+                "weight",
+                3,
+            ),
+            (
+                "[model_routes.\"claude-*\"]\nurl = \"http://b/v1\"\nbase_url = \"http://c/v1\"\n",
+                "base_url",
+                3,
+            ),
+            ("[discovery]\nflare = true\ninterval = 3\n", "interval", 3),
+        ] {
+            let error = parse_error("config.toml", toml);
+            assert!(
+                error.contains(&format!("unknown field `{key}`")),
+                "{toml}: {error}"
+            );
+            assert!(
+                error.contains(&format!("TOML parse error at line {line}, column 1\n")),
+                "{toml}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_removed_key_fails_the_load_of_an_otherwise_valid_file() {
+        let leading = "strict_routing: true\nbind_addr: 127.0.0.1:4000\n";
+        let rest = "upstreams:\n  - name: local\n    upstream_base_url: http://127.0.0.1:8000/v1\nupstream_chat_kwargs:\n  stream_reasoning: true\nmodel_profiles:\n  GLM-5.2:\n    chat_template_kwargs:\n      clear_thinking: false\nbrave_base_url: https://api.search.brave.com/res/v1\nbrave_api_key: brave-key\nbrave_max_results: 5\nrequest_timeout_secs: 600\n";
+        let dir = std::env::temp_dir().join(format!(
+            "llmconduit-config-keys-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).expect("temp dir");
+        let path = dir.join("config.yaml");
+
+        std::fs::write(&path, format!("{leading}{rest}")).expect("write config");
+        let loaded = load_persisted_config(&path).expect("current keys load");
+        assert_eq!(loaded.upstreams.len(), 1);
+        assert_eq!(loaded.request_timeout_secs, 600);
+        Config::from_persisted(&loaded).expect("config");
+
+        std::fs::write(
+            &path,
+            format!("{leading}upstream_failure_cooldown_secs: 30\n{rest}"),
+        )
+        .expect("write config");
+        let error = load_persisted_config(&path).expect_err("removed key must be rejected");
+        assert!(
+            error.starts_with(&format!(
+                "failed to parse {}: unknown field `upstream_failure_cooldown_secs`, expected one of `bind_addr`",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(error.ends_with(" at line 3 column 1"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_route_table_accepts_its_keys_and_aliases_in_yaml_and_toml() {
+        use super::parse_persisted_config;
+        use std::path::Path;
+
+        let yaml = "model_routes:\n  bare: http://a/v1\n  aliased:\n    url: http://b/v1\n    model: served\n    api_key: ' route-key '\n    native_apis: [chat]\n  full:\n    upstream_base_url: http://c/v1\n    upstream_model: other\n";
+        let toml = "[model_routes]\nbare = \"http://a/v1\"\n[model_routes.aliased]\nurl = \"http://b/v1\"\nmodel = \"served\"\napi_key = \" route-key \"\nnative_apis = [\"chat\"]\n[model_routes.full]\nupstream_base_url = \"http://c/v1\"\nupstream_model = \"other\"\n";
+        for (name, contents) in [("config.yaml", yaml), ("config.toml", toml)] {
+            let persisted = parse_persisted_config(Path::new(name), contents).expect(name);
+            let routes = Config::from_persisted(&persisted).expect(name).model_routes;
+            let summary: Vec<_> = routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.name.as_str(),
+                        route.upstream_base_url.as_str(),
+                        route.upstream_model.as_deref(),
+                        route.api_key.as_deref(),
+                        route.native_apis.len(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    ("bare", "http://a/v1", None, None, 0),
+                    (
+                        "aliased",
+                        "http://b/v1",
+                        Some("served"),
+                        Some("route-key"),
+                        1
+                    ),
+                    ("full", "http://c/v1", Some("other"), None, 0),
+                ],
+                "{name}"
+            );
+        }
+        assert!(
+            parse_error("config.yaml", "model_routes:\n  bad: 5\n")
+                .contains("expected a URL string or a model-route table")
+        );
+    }
+
+    #[test]
+    fn a_profile_key_that_misspells_a_typed_field_is_rejected_naming_the_field() {
+        for (key, field) in [
+            ("upstream_modle", "upstream_model"),
+            ("system_prompt_prefx", "system_prompt_prefix"),
+            ("template_famly", "template_family"),
+            ("template-family", "template_family"),
+            ("role", "roles"),
+            ("Roles", "roles"),
+            ("reasoning_efort", "reasoning_effort"),
+            ("extend", "extends"),
+            ("capabilites", "capabilities"),
+        ] {
+            for table in ["model_profiles", "model_profile_templates"] {
+                let yaml = format!("{table}:\n  first:\n    top_k: 1\n  GLM-5.2:\n    {key}: x\n");
+                let error = parse_error("config.yaml", &yaml);
+                assert!(
+                    error.starts_with(&format!(
+                        "{table}: profile `GLM-5.2`: unknown key `{key}`: did you mean `{field}`?"
+                    )),
+                    "{error}"
+                );
+                let toml =
+                    format!("[{table}.first]\ntop_k = 1\n[{table}.\"GLM-5.2\"]\n{key} = \"x\"\n");
+                let error = parse_error("config.toml", &toml);
+                assert!(
+                    error.contains(&format!(
+                        "profile `GLM-5.2`: unknown key `{key}`: did you mean `{field}`?"
+                    )),
+                    "{error}"
+                );
+            }
+        }
+
+        let error = serde_json::from_value::<PersistedModelProfile>(json!({"extend": ["base"]}))
+            .expect_err("misspelled field")
+            .to_string();
+        assert!(
+            error.starts_with("model profile: unknown key `extend`: did you mean `extends`?"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn profile_keys_far_from_every_typed_field_remain_chat_kwargs() {
+        let kwargs = json!({
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "top_k": 20,
+            "min_p": 0.1,
+            "n": 1,
+            "seed": 7,
+            "stop": ["</s>"],
+            "user": "u",
+            "store": false,
+            "model": "m",
+            "tools": [],
+            "max_tokens": 64,
+            "reasoning": {"effort": "high"},
+            "reasoning_format": "auto",
+            "separate_reasoning": true,
+            "stream_reasoning": true,
+            "parallel_tool_calls": true,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "provider": {"order": ["z-ai"]},
+            "extra_body": {}
+        });
+        let profile: PersistedModelProfile =
+            serde_json::from_value(kwargs.clone()).expect("shorthand kwargs");
+        assert_eq!(JsonValue::Object(profile.upstream_chat_kwargs), kwargs);
+
+        // The explicit wrapper holds any name, including a near-miss.
+        let wrapped: PersistedModelProfile = serde_json::from_value(json!({
+            "roles": {"user": {}},
+            "upstream_chat_kwargs": {"role": "kept", "extend": 1}
+        }))
+        .expect("wrapped kwargs");
+        assert!(wrapped.roles.is_some());
+        assert_eq!(
+            JsonValue::Object(wrapped.upstream_chat_kwargs),
+            json!({"role": "kept", "extend": 1})
+        );
+    }
+
+    #[test]
+    fn the_glm52_reference_profile_loads() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/glm52.yaml");
+        let persisted = load_persisted_config(&path).expect("profiles/glm52.yaml parses");
+        let config = Config::from_persisted(&persisted).expect("profiles/glm52.yaml resolves");
+        let profile = &config.model_profiles["GLM-5.2"];
+        assert!(profile.roles.is_some());
+        assert!(profile.capabilities.is_some());
+        assert!(profile.reasoning_effort.is_some());
+        assert_eq!(
+            JsonValue::Object(profile.upstream_chat_kwargs.clone()),
+            json!({
+                "chat_template_kwargs": {"enable_thinking": true, "clear_thinking": false},
+                "parallel_tool_calls": true
+            })
+        );
+    }
+
+    /// `PersistedConfig::default()` with the overrides of the given environment.
+    fn overridden(environment: &[(&str, &str)]) -> Result<PersistedConfig, String> {
+        let mut config = PersistedConfig::default();
+        super::apply_overrides(&mut config, &|name| {
+            environment
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| value.to_string())
+        })?;
+        Ok(config)
+    }
+
+    #[test]
+    fn a_malformed_override_is_an_error_naming_the_variable() {
+        for (name, value, expected) in [
+            (
+                "LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS",
+                "soon",
+                "a non-negative integer",
+            ),
+            (
+                "LLMCONDUIT_BRAVE_MAX_RESULTS",
+                "-1",
+                "a non-negative integer",
+            ),
+            (
+                "LLMCONDUIT_REQUEST_TIMEOUT_SECS",
+                "60s",
+                "a non-negative integer",
+            ),
+            (
+                "LLMCONDUIT_CONNECT_TIMEOUT_SECS",
+                "1.5",
+                "a non-negative integer",
+            ),
+            (
+                "LLMCONDUIT_MAX_WEB_SEARCH_ROUNDS",
+                "many",
+                "a non-negative integer",
+            ),
+            ("LLMCONDUIT_FLATTEN_CONTENT", "yes", "true or false"),
+            (
+                "LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS",
+                "1d",
+                "a non-negative integer",
+            ),
+            (
+                "LLMCONDUIT_MIN_COMPLETION_TOKENS",
+                "0",
+                "an integer of at least 1",
+            ),
+            (
+                "LLMCONDUIT_MAX_SSE_FRAME_BYTES",
+                "8MiB",
+                "an integer of at least 1",
+            ),
+            (
+                "LLMCONDUIT_MAX_REQUEST_BODY_BYTES",
+                "0",
+                "an integer of at least 1",
+            ),
+        ] {
+            assert_eq!(
+                overridden(&[(name, value)]).expect_err(name),
+                format!("invalid {name}: expected {expected}, got {value:?}")
+            );
+        }
+        assert_eq!(
+            overridden(&[(
+                "LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON",
+                "\"kwargs-sentinel\""
+            )])
+            .expect_err("kwargs must be an object"),
+            "invalid LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON: expected a JSON object"
+        );
+    }
+
+    #[test]
+    fn well_formed_overrides_apply_and_blank_ones_leave_the_setting() {
+        let config = overridden(&[
+            ("LLMCONDUIT_BRAVE_MAX_RESULTS", " 9 "),
+            ("LLMCONDUIT_FLATTEN_CONTENT", "false"),
+            ("LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS", "48"),
+            ("LLMCONDUIT_MIN_COMPLETION_TOKENS", "256"),
+            ("LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON", "{\"top_k\": 3}"),
+            ("LLMCONDUIT_REQUEST_TIMEOUT_SECS", ""),
+            ("LLMCONDUIT_MAX_SSE_FRAME_BYTES", "  "),
+            ("LLMCONDUIT_UPSTREAM_MODEL", " "),
+        ])
+        .expect("overrides");
+        let default = PersistedConfig::default();
+        assert_eq!(
+            config,
+            PersistedConfig {
+                brave_max_results: 9,
+                flatten_content: false,
+                debug_log_max_age_hours: Some(48),
+                min_completion_tokens: 256,
+                upstream_chat_kwargs: JsonMap::from_iter([("top_k".to_string(), json!(3))]),
+                ..default
+            }
+        );
     }
 }

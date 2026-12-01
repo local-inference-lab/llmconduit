@@ -184,6 +184,90 @@ async fn upstream(model: &str) -> MockServer {
     server
 }
 
+/// Run `llmconduit start` on a config file holding `contents` with the extra
+/// environment `env`, for a configuration that fails to load: the process must
+/// exit unsuccessfully, and its output is returned.
+fn failed_start(contents: &str, env: &[(&str, &str)]) -> String {
+    let dir = std::env::temp_dir().join(format!("llmconduit-start-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.yaml");
+    std::fs::write(&config, contents).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmconduit"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("LLMCONDUIT_")
+            || name == "OPENAI_API_KEY"
+            || name == "BRAVE_SEARCH_API_KEY"
+        {
+            command.env_remove(name);
+        }
+    }
+    let log_path = dir.join("start.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut child = command
+        .args(["start", "--config"])
+        .arg(&config)
+        .envs(env.iter().copied())
+        .stdout(log.try_clone().unwrap())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .unwrap();
+    // A configuration that loads would serve until killed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = std::fs::read_to_string(&log_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "start must exit with a failure, got {status:?}: {output}"
+    );
+    output
+}
+
+#[test]
+fn start_fails_naming_an_unknown_config_key_or_a_malformed_override() {
+    let unknown_key = failed_start(
+        "bind_addr: 127.0.0.1:0\nstrict_routing: true\nupstream_failure_cooldown_secs: 30\n",
+        &[],
+    );
+    assert!(
+        unknown_key.contains("unknown field `upstream_failure_cooldown_secs`")
+            && unknown_key.contains("at line 3 column 1"),
+        "{unknown_key}"
+    );
+
+    let misspelled = failed_start(
+        "bind_addr: 127.0.0.1:0\nmodel_profiles:\n  model-a:\n    extend: [base]\n",
+        &[],
+    );
+    assert!(
+        misspelled.contains("profile `model-a`: unknown key `extend`: did you mean `extends`?"),
+        "{misspelled}"
+    );
+
+    let malformed_override = failed_start(
+        "bind_addr: 127.0.0.1:0\n",
+        &[("LLMCONDUIT_BRAVE_MAX_RESULTS", "several")],
+    );
+    assert!(
+        malformed_override.contains(
+            "invalid LLMCONDUIT_BRAVE_MAX_RESULTS: expected a non-negative integer, got \\\"several\\\""
+        ) || malformed_override.contains(
+            "invalid LLMCONDUIT_BRAVE_MAX_RESULTS: expected a non-negative integer, got \"several\""
+        ),
+        "{malformed_override}"
+    );
+}
+
 #[tokio::test]
 async fn cli_hot_reload_replaces_upstream_without_restart() {
     let first = upstream("model-a").await;
@@ -217,6 +301,8 @@ async fn cli_hot_reload_rejects_bad_files_and_recovers_after_atomic_replace() {
         "",
         &changed_bind,
         &format!("{original}debug_log_max_age_hours: 1\n"),
+        &format!("{original}upstream_failure_cooldown_secs: 30\n"),
+        &format!("{original}model_profiles:\n  model-a:\n    template_famly: kimi\n"),
     ] {
         let rejected = server.log().matches("config reload rejected").count();
         std::fs::write(&server.config, bad).unwrap();
@@ -448,7 +534,7 @@ async fn cli_hot_reload_preserves_env_and_cli_route_precedence() {
     )
     .await;
     let route_server = Server::start_with(&format!(
-        "upstream_base_url: {}/v1\nsystem_prompt_prefix: file-prefix\nmodel_routes:\n  routed:\n    base_url: {}/v1\n    upstream_model: file-model\n",
+        "upstream_base_url: {}/v1\nsystem_prompt_prefix: file-prefix\nmodel_routes:\n  routed:\n    upstream_base_url: {}/v1\n    upstream_model: file-model\n",
         file_upstream.uri(), file_upstream.uri(),
     ), Launch {
         args: &["--model-route", &route_spec],

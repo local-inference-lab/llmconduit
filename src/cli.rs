@@ -1,5 +1,6 @@
 use crate::config::PersistedConfig;
 use crate::config::default_config_path;
+use crate::config::ensure_config_path_is_writable;
 use crate::config::load_persisted_config;
 use crate::config::write_persisted_config;
 use clap::Parser;
@@ -66,7 +67,20 @@ pub fn resolve_config_path(path: Option<PathBuf>) -> Result<PathBuf, String> {
     path.map(Ok).unwrap_or_else(default_config_path)
 }
 
+/// The secret to store after a prompt that does not show the stored one: a
+/// blank entry keeps `existing`, any other entry replaces it.
+fn secret_after_prompt(existing: Option<String>, entered: String) -> Option<String> {
+    if entered.trim().is_empty() {
+        existing
+    } else {
+        Some(entered)
+    }
+}
+
 pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
+    // Checked before any prompt, so no answers are collected for a file that
+    // cannot be written.
+    ensure_config_path_is_writable(&path)?;
     let existing = load_persisted_config(&path)?;
     let theme = ColorfulTheme::default();
 
@@ -143,11 +157,20 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         .default(existing.brave_base_url.clone())
         .interact_text()
         .map_err(|err| format!("failed to read Brave URL: {err}"))?;
+    let existing_brave_api_key = existing
+        .brave_api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty());
     let brave_api_key = Password::with_theme(&theme)
-        .with_prompt("Brave Search API key (leave blank to disable provider-side web_search)")
+        .with_prompt(if existing_brave_api_key.is_some() {
+            "Brave Search API key (leave blank to keep the existing key)"
+        } else {
+            "Brave Search API key (leave blank to disable provider-side web_search)"
+        })
         .allow_empty_password(true)
         .interact()
         .map_err(|err| format!("failed to read Brave API key: {err}"))?;
+    let brave_api_key = secret_after_prompt(existing_brave_api_key, brave_api_key);
     let brave_max_results = Input::with_theme(&theme)
         .with_prompt("Brave max results")
         .default(existing.brave_max_results)
@@ -185,7 +208,7 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         model_routes: existing.model_routes.clone(),
         template_family: existing.template_family.clone(),
         brave_base_url,
-        brave_api_key: (!brave_api_key.trim().is_empty()).then_some(brave_api_key),
+        brave_api_key,
         brave_max_results,
         request_timeout_secs,
         connect_timeout_secs: existing.connect_timeout_secs,
@@ -209,4 +232,52 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
 
     write_persisted_config(&path, &config)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_configure_flow;
+    use super::secret_after_prompt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_blank_entry_keeps_the_stored_secret() {
+        let stored = || Some("stored-key".to_string());
+        assert_eq!(secret_after_prompt(stored(), String::new()), stored());
+        assert_eq!(secret_after_prompt(stored(), "  \t".to_string()), stored());
+        assert_eq!(
+            secret_after_prompt(stored(), "new-key".to_string()).as_deref(),
+            Some("new-key")
+        );
+        assert_eq!(secret_after_prompt(None, String::new()), None);
+        assert_eq!(
+            secret_after_prompt(None, "new-key".to_string()).as_deref(),
+            Some("new-key")
+        );
+    }
+
+    #[test]
+    fn configure_refuses_a_toml_path_before_reading_or_prompting() {
+        // The file holds invalid TOML and the test has no terminal, so reading
+        // the file or issuing the first prompt would each fail with a different
+        // error.
+        let dir = std::env::temp_dir().join(format!(
+            "llmconduit-configure-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).expect("temp dir");
+        let path: PathBuf = dir.join("config.TOML");
+        std::fs::write(&path, "not = [valid").expect("write config");
+
+        let error = run_configure_flow(path.clone()).expect_err("toml path must be refused");
+        assert!(
+            error.contains("`.toml` config files are read-only"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("config kept"),
+            "not = [valid"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

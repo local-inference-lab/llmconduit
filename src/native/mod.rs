@@ -17,7 +17,6 @@ use crate::upstream::BackendFinalizationPolicies;
 use crate::upstream::MAX_TOKEN_ALIAS_KEYS;
 use crate::upstream::ProxySurface;
 use crate::upstream::merge_json_value_preserve_destination;
-use crate::upstream::policy_for_model;
 use serde_json::Map as JsonMap;
 use serde_json::Value;
 
@@ -184,7 +183,7 @@ fn resolved_effort_level(
     client_effort: Option<&str>,
     fill_default: bool,
 ) -> Option<String> {
-    let policy = policy_for_model(&policies.effort, model)?;
+    let policy = policies.effort_policy(model)?;
     let client_level = client_effort
         .map(str::trim)
         .filter(|level| !level.is_empty())

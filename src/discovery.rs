@@ -558,9 +558,8 @@ pub(crate) struct Outcome {
     pub(crate) upstreams: Vec<DiscoveredUpstream>,
     /// The servers left out, by id.
     pub(crate) skipped: BTreeMap<String, Skipped>,
-    /// The file configuration has neither `upstreams` nor `model_routes`, so
-    /// the discovered upstreams switched it to routing mode, in which the
-    /// top-level upstream and its `fallback_upstreams` do not serve.
+    /// The file configuration has no `upstreams`, so the discovered upstreams
+    /// took its top-level upstream and `fallback_upstreams` out of service.
     pub(crate) replaces_top_level: bool,
 }
 
@@ -750,11 +749,21 @@ impl ConfiguredEndpoint {
     }
 }
 
-/// Base URLs of the configured upstreams that serve requests in routing mode
-/// (`routing`) or in single-upstream mode, mirroring how
-/// `build_app_generation` wires each mode.
-fn urls_in_service(config: &Config, routing: bool) -> Vec<&Url> {
-    if routing {
+/// Base URLs of the configured upstreams that serve requests besides the model
+/// route targets, mirroring how `build_app_generation` wires them: the
+/// top-level upstream and its fallbacks when it is in service, otherwise the
+/// `upstreams` entries and theirs.
+fn urls_in_service(config: &Config) -> Vec<&Url> {
+    if config.serves_top_level_upstream() {
+        std::iter::once(&config.upstream_base_url)
+            .chain(
+                config
+                    .fallback_upstreams
+                    .iter()
+                    .map(|fallback| &fallback.upstream_base_url),
+            )
+            .collect()
+    } else {
         config
             .upstreams
             .iter()
@@ -766,21 +775,6 @@ fn urls_in_service(config: &Config, routing: bool) -> Vec<&Url> {
                         .map(|fallback| &fallback.upstream_base_url),
                 )
             })
-            .chain(
-                config
-                    .model_routes
-                    .iter()
-                    .map(|route| &route.upstream_base_url),
-            )
-            .collect()
-    } else {
-        std::iter::once(&config.upstream_base_url)
-            .chain(
-                config
-                    .fallback_upstreams
-                    .iter()
-                    .map(|fallback| &fallback.upstream_base_url),
-            )
             .collect()
     }
 }
@@ -819,13 +813,13 @@ fn configured_names(config: &Config) -> HashSet<String> {
 /// discovered upstreams as to configured ones.
 ///
 /// A discovered server at the host and port of a configured upstream that is
-/// in service is left out. In a configuration that is already in routing mode
-/// those are the `upstreams` entries, their fallbacks and the route targets.
-/// In a single-upstream configuration they are the top-level upstream and its
-/// fallbacks: when every discovered server is one of them the configuration
-/// stays in single-upstream mode, and otherwise every discovered server
-/// becomes an upstream, because routing mode takes the top-level upstream out
-/// of service.
+/// in service is left out. A route target is always in service. In a
+/// configuration with `upstreams`, so are those entries and their fallbacks. In
+/// a configuration without `upstreams`, the top-level upstream and its
+/// fallbacks are in service only until an upstream is appended: when every
+/// discovered server is at one of them or at a route target, nothing is
+/// appended, and otherwise every discovered server that is not at a route
+/// target becomes an upstream.
 pub(crate) fn overlay(
     mut config: Config,
     servers: &[DiscoveredServer],
@@ -864,29 +858,37 @@ pub(crate) fn overlay(
         return Overlay { config, outcome };
     }
 
-    let routing = !config.upstreams.is_empty() || !config.model_routes.is_empty();
-    let configured: Vec<ConfiguredEndpoint> = urls_in_service(&config, routing)
-        .into_iter()
-        .filter_map(|base_url| ConfiguredEndpoint::new(base_url, &local, host))
-        .collect();
-    let is_configured =
-        |candidate: &Candidate<'_>| configured.iter().any(|endpoint| endpoint.is(candidate));
-    if routing {
-        candidates.retain(|candidate| {
-            let configured = is_configured(candidate);
-            if configured {
-                skip(&mut outcome, candidate.server, SkipReason::Configured);
-            }
-            !configured
-        });
-    } else if candidates.iter().all(&is_configured) {
-        for candidate in &candidates {
+    let endpoints = |urls: Vec<&Url>| -> Vec<ConfiguredEndpoint> {
+        urls.into_iter()
+            .filter_map(|base_url| ConfiguredEndpoint::new(base_url, &local, host))
+            .collect()
+    };
+    let providers = endpoints(urls_in_service(&config));
+    let routes = endpoints(
+        config
+            .model_routes
+            .iter()
+            .map(|route| &route.upstream_base_url)
+            .collect(),
+    );
+    let is_at = |endpoints: &[ConfiguredEndpoint], candidate: &Candidate<'_>| {
+        endpoints.iter().any(|endpoint| endpoint.is(candidate))
+    };
+    // Appending an upstream takes the top-level upstream and its fallbacks out
+    // of service, so a server at one of them then becomes an upstream as well.
+    outcome.replaces_top_level = config.serves_top_level_upstream()
+        && !candidates
+            .iter()
+            .all(|candidate| is_at(&providers, candidate) || is_at(&routes, candidate));
+    let replaces_top_level = outcome.replaces_top_level;
+    candidates.retain(|candidate| {
+        let configured =
+            is_at(&routes, candidate) || (!replaces_top_level && is_at(&providers, candidate));
+        if configured {
             skip(&mut outcome, candidate.server, SkipReason::Configured);
         }
-        candidates.clear();
-    } else {
-        outcome.replaces_top_level = true;
-    }
+        !configured
+    });
 
     let mut names = configured_names(&config);
     for Candidate {
@@ -1675,6 +1677,66 @@ mod tests {
         let disabled = overlay(disabled, &servers, &FakeHost::new());
         assert!(disabled.config.upstreams.is_empty());
         assert_eq!(disabled.outcome, Outcome::default());
+    }
+
+    #[test]
+    fn model_routes_keep_the_top_level_upstream_until_a_server_is_added() {
+        let file = || {
+            config(json!({
+                "discovery": {"flare": true},
+                "upstream_base_url": "http://192.168.1.20:8000/v1",
+                "fallback_upstreams": [
+                    {"name": "fallback", "upstream_base_url": "http://192.168.1.21:8000/v1"},
+                ],
+                "model_routes": {"routed": "http://192.168.1.22:8000/v1"},
+            }))
+        };
+        let at_top_level = server("maxwell:8000", ID_A, &["192.168.1.20"], 8000);
+        let at_fallback = server("faraday:8000", ID_B, &["192.168.1.21"], 8000);
+        let at_route = server("lorentz:8000", ID_C, &["192.168.1.22"], 8000);
+        let elsewhere = server("planck:8000", "d4e5f60718293a4b", &["192.168.1.40"], 8000);
+
+        // The top-level upstream, its fallback and the route target all serve,
+        // so a server at any of them is already configured.
+        let unchanged = overlay(
+            file(),
+            &[at_top_level.clone(), at_fallback.clone(), at_route.clone()],
+            &FakeHost::new(),
+        );
+        assert!(unchanged.config.upstreams.is_empty());
+        assert!(unchanged.config.serves_top_level_upstream());
+        assert!(!unchanged.outcome.replaces_top_level);
+        assert_eq!(
+            skip_reasons(&unchanged.outcome),
+            [
+                (ID_A, &SkipReason::Configured),
+                (ID_B, &SkipReason::Configured),
+                (ID_C, &SkipReason::Configured),
+            ]
+        );
+
+        // A server elsewhere becomes an upstream, which takes the top-level
+        // upstream and its fallback out of service: the servers at those two
+        // become upstreams as well. The route target stays in service.
+        let replaced = overlay(
+            file(),
+            &[at_top_level, at_fallback, at_route, elsewhere],
+            &FakeHost::new(),
+        );
+        assert_eq!(
+            upstream_urls(&replaced.config),
+            [
+                ("maxwell:8000", "http://192.168.1.20:8000/v1"),
+                ("faraday:8000", "http://192.168.1.21:8000/v1"),
+                ("planck:8000", "http://192.168.1.40:8000/v1"),
+            ]
+        );
+        assert!(!replaced.config.serves_top_level_upstream());
+        assert!(replaced.outcome.replaces_top_level);
+        assert_eq!(
+            skip_reasons(&replaced.outcome),
+            [(ID_C, &SkipReason::Configured)]
+        );
     }
 
     async fn catalog_ids(gateway: &crate::engine::Gateway) -> Vec<String> {

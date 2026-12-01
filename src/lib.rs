@@ -120,7 +120,8 @@ pub(crate) fn build_app_generation(
     };
     // Routing mode is engaged by explicit `upstreams` OR ad-hoc `model_routes`
     // (G7); routes alone are enough to switch the gateway into the routing
-    // client so route-name/glob matching applies.
+    // client so route-name/glob matching applies. Without `upstreams` the
+    // top-level upstream is the routing client's one catalog provider.
     let routing_mode = !config.upstreams.is_empty() || !config.model_routes.is_empty();
     // Per-backend-model finalization policies (effort map, `template_family`
     // override, `upstream_chat_kwargs`), shared (cheap clone) across all leaf
@@ -155,8 +156,30 @@ pub(crate) fn build_app_generation(
             .with_monitor(monitor.clone())
             .with_endpoint_health(endpoint_health, probe_timeout)
         };
+    let make_fallback_provider = |fallback: &crate::config::FallbackUpstreamConfig| {
+        FailoverUpstreamProvider::new(
+            fallback.name.clone(),
+            make_upstream_client(
+                fallback.upstream_base_url.clone(),
+                fallback.upstream_api_key.clone(),
+                fallback.upstream_request_log_path.clone(),
+            )
+            .with_native_apis(fallback.native_apis.clone()),
+            fallback.upstream_model.clone(),
+            fallback.exposed_model.clone(),
+            fallback.upstream_chat_kwargs.clone(),
+        )
+    };
+    let make_top_level_client = || {
+        make_upstream_client(
+            config.upstream_base_url.clone(),
+            config.upstream_api_key.clone(),
+            config.upstream_request_log_path.clone(),
+        )
+        .with_native_apis(config.native_apis.clone())
+    };
     let upstream: Arc<dyn crate::upstream::UpstreamClient> = if routing_mode {
-        let providers = config
+        let mut providers: Vec<RoutingUpstreamProvider> = config
             .upstreams
             .iter()
             .map(|provider| {
@@ -170,20 +193,7 @@ pub(crate) fn build_app_generation(
                     .fallback_upstreams
                     .iter()
                     .filter(|_| !config.strict_routing)
-                    .map(|fallback| {
-                        FailoverUpstreamProvider::new(
-                            fallback.name.clone(),
-                            make_upstream_client(
-                                fallback.upstream_base_url.clone(),
-                                fallback.upstream_api_key.clone(),
-                                fallback.upstream_request_log_path.clone(),
-                            )
-                            .with_native_apis(fallback.native_apis.clone()),
-                            fallback.upstream_model.clone(),
-                            fallback.exposed_model.clone(),
-                            fallback.upstream_chat_kwargs.clone(),
-                        )
-                    })
+                    .map(&make_fallback_provider)
                     .collect();
                 RoutingUpstreamProvider::new(
                     provider.name.clone(),
@@ -204,15 +214,33 @@ pub(crate) fn build_app_generation(
                 )
             })
             .collect();
+        if config.serves_top_level_upstream() {
+            // Model routes alone engaged routing mode. The top-level upstream
+            // serves every model no route matches, with the global fallbacks
+            // behind it, under the provider name it has outside routing mode.
+            providers.push(RoutingUpstreamProvider::new(
+                "primary",
+                make_top_level_client(),
+                None,
+                serde_json::Map::new(),
+                config
+                    .fallback_upstreams
+                    .iter()
+                    .filter(|_| !config.strict_routing)
+                    .map(&make_fallback_provider)
+                    .collect(),
+            ));
+        }
         // Build a synthetic provider + spec per ad-hoc route (G7). Each route is
         // a single-upstream client keyed by request-model name/glob; the glob
-        // matcher was compiled at config time.
+        // matcher was compiled at config time. A route's upstream is sent the
+        // route's own key and never the top-level `upstream_api_key`.
         let mut route_providers = Vec::with_capacity(config.model_routes.len());
         let mut route_specs = Vec::with_capacity(config.model_routes.len());
         for (index, route) in config.model_routes.iter().enumerate() {
             let client = make_upstream_client(
                 route.upstream_base_url.clone(),
-                config.upstream_api_key.clone(),
+                route.api_key.clone(),
                 config.upstream_request_log_path.clone(),
             )
             .with_native_apis(route.native_apis.clone());
@@ -232,12 +260,7 @@ pub(crate) fn build_app_generation(
                 .with_strict_routing(config.strict_routing),
         )
     } else {
-        let primary_upstream = make_upstream_client(
-            config.upstream_base_url.clone(),
-            config.upstream_api_key.clone(),
-            config.upstream_request_log_path.clone(),
-        )
-        .with_native_apis(config.native_apis.clone());
+        let primary_upstream = make_top_level_client();
         if config.strict_routing || config.fallback_upstreams.is_empty() {
             // The bare leaf is the engine's upstream directly, with no routing or
             // failover layer to name the serving provider, so mark this leaf to
@@ -251,20 +274,12 @@ pub(crate) fn build_app_generation(
                 None,
                 serde_json::Map::new(),
             )];
-            providers.extend(config.fallback_upstreams.iter().map(|provider| {
-                FailoverUpstreamProvider::new(
-                    provider.name.clone(),
-                    make_upstream_client(
-                        provider.upstream_base_url.clone(),
-                        provider.upstream_api_key.clone(),
-                        provider.upstream_request_log_path.clone(),
-                    )
-                    .with_native_apis(provider.native_apis.clone()),
-                    provider.upstream_model.clone(),
-                    provider.exposed_model.clone(),
-                    provider.upstream_chat_kwargs.clone(),
-                )
-            }));
+            providers.extend(
+                config
+                    .fallback_upstreams
+                    .iter()
+                    .map(&make_fallback_provider),
+            );
             Arc::new(FailoverUpstreamClient::new(providers))
         }
     };

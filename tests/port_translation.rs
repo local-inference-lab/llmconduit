@@ -141,6 +141,7 @@ fn policies_with_global_kwargs(
     kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> BackendFinalizationPolicies {
     BackendFinalizationPolicies {
+        profile_names: Arc::new(std::collections::BTreeSet::new()),
         effort: Arc::new(std::collections::BTreeMap::new()),
         template_family: Arc::new(std::collections::BTreeMap::new()),
         global_template_family: None,

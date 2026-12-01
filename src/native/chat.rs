@@ -6,7 +6,6 @@ use crate::upstream::content_parts_are_text_only;
 use crate::upstream::detect_model_family;
 use crate::upstream::flatten_content_parts;
 use crate::upstream::merge_json_value_prefer_source;
-use crate::upstream::policy_for_model;
 use crate::upstream::reasoning_effort_fragment;
 use crate::upstream::write_family_kwargs;
 use serde_json::Map as JsonMap;
@@ -90,14 +89,15 @@ fn apply_effort(
         .get("reasoning_effort")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let fragment = reasoning_effort_fragment(&policies.effort, model, client_effort.as_deref());
+    let fragment = reasoning_effort_fragment(policies, model, client_effort.as_deref());
     if fragment.is_some() {
         body.shift_remove("reasoning_effort");
         return fragment;
     }
     if client_effort.is_none()
-        && let Some(default) =
-            policy_for_model(&policies.effort, model).and_then(|policy| policy.default.clone())
+        && let Some(default) = policies
+            .effort_policy(model)
+            .and_then(|policy| policy.default.clone())
     {
         body.insert("reasoning_effort".to_string(), Value::String(default));
     }
@@ -354,6 +354,41 @@ mod tests {
                     .is_none(),
                 "{model}"
             );
+        }
+    }
+
+    #[test]
+    fn the_wildcard_profile_applies_only_to_a_model_without_a_named_profile() {
+        let config = json!({
+            "upstream_chat_kwargs": {"top_k": 1},
+            "model_profiles": {
+                "*": {
+                    "template_family": "kimi",
+                    "reasoning_effort_default": "low",
+                    "reasoning_effort_map": {"max": {"chat_template_kwargs": {"budget": 9}}},
+                    "upstream_chat_kwargs": {"top_k": 9, "min_p": 0.1}
+                },
+                "named": {"system_prompt_prefix": "Named."}
+            }
+        });
+        let request = request(json!({"model": "alias", "messages": [user()]}));
+
+        let unnamed = chat(&request, "other", config.clone(), false);
+        assert_eq!(unnamed["reasoning_effort"], "low");
+        assert_eq!(unnamed["top_k"], 9);
+        assert_eq!(unnamed["min_p"], 0.1);
+        assert_eq!(
+            unnamed["chat_template_kwargs"],
+            json!({"thinking": true, "preserve_thinking": true})
+        );
+
+        // The named profile sets none of these, so the global values apply.
+        for model in ["named", "NAMED"] {
+            let named = chat(&request, model, config.clone(), false);
+            assert_eq!(named["top_k"], 1);
+            for wildcard_only in ["reasoning_effort", "min_p", "chat_template_kwargs"] {
+                assert!(named.get(wildcard_only).is_none(), "{model}: {named}");
+            }
         }
     }
 

@@ -606,6 +606,133 @@ model_routes:
     );
 }
 
+/// The `Authorization` header of each chat POST `server` received, in order.
+async fn chat_post_authorizations(server: &MockServer) -> Vec<Option<String>> {
+    server
+        .received_requests()
+        .await
+        .expect("recorded requests")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/v1/chat/completions"
+        })
+        .map(|request| {
+            request
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().expect("header text").to_string())
+        })
+        .collect()
+}
+
+/// With `model_routes` and no `upstreams`, the top-level upstream keeps serving:
+/// its catalog is the model list, a model it lists and a model nothing matches
+/// both reach it with the top-level key, and only a model a route matches goes
+/// to the route's upstream. A route sends its own `api_key`, or none.
+#[tokio::test]
+async fn model_routes_leave_the_top_level_upstream_in_service() {
+    let top_level = MockServer::start().await;
+    let bare_route = MockServer::start().await;
+    let keyed_route = MockServer::start().await;
+    mount_models_catalog(&top_level, &["base-model"]).await;
+    mount_chat_target_for_model(&top_level, "base-model", "chat-top", "from-top-level").await;
+    mount_chat_target(&bare_route, "from-bare-route").await;
+    mount_chat_target(&keyed_route, "from-keyed-route").await;
+
+    let config = config_from_yaml(&format!(
+        r#"
+upstream_base_url: "{}/v1/"
+upstream_api_key: "top-level-key"
+model_routes:
+  "bare-*": "{}/v1/"
+  "keyed-model":
+    upstream_base_url: "{}/v1/"
+    api_key: "route-key"
+"#,
+        top_level.uri(),
+        bare_route.uri(),
+        keyed_route.uri()
+    ));
+    let app = llmconduit::build_app(config).await;
+
+    for (model, served_by) in [
+        ("base-model", "from-top-level"),
+        ("unlisted-model", "from-top-level"),
+        ("bare-one", "from-bare-route"),
+        ("keyed-model", "from-keyed-route"),
+    ] {
+        let body = post_chat(app.clone(), model).await;
+        assert_eq!(chat_content(&body), Some(served_by), "{model}");
+    }
+
+    let bearer = |key: &str| Some(format!("Bearer {key}"));
+    assert_eq!(
+        chat_post_authorizations(&top_level).await,
+        [bearer("top-level-key"), bearer("top-level-key")]
+    );
+    assert_eq!(chat_post_authorizations(&bare_route).await, [None]);
+    assert_eq!(
+        chat_post_authorizations(&keyed_route).await,
+        [bearer("route-key")]
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status().as_u16(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("read body");
+    let models: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+    let ids: Vec<_> = models["data"]
+        .as_array()
+        .expect("model list")
+        .iter()
+        .map(|model| model["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["base-model"]);
+}
+
+/// With `model_routes` and no `upstreams`, the global `fallback_upstreams` stay
+/// behind the top-level upstream: its failure before the first chunk is served
+/// by the fallback.
+#[tokio::test]
+async fn model_routes_keep_the_global_fallbacks_behind_the_top_level_upstream() {
+    let top_level = MockServer::start().await;
+    let fallback = MockServer::start().await;
+    mount_models_catalog(&top_level, &["base-model"]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": "unavailable"})))
+        .mount(&top_level)
+        .await;
+    mount_chat_target_for_model(&fallback, "fallback-model", "chat-fb", "from-fallback").await;
+
+    let config = config_from_yaml(&format!(
+        r#"
+upstream_base_url: "{}/v1/"
+fallback_upstreams:
+  - name: "backup"
+    upstream_base_url: "{}/v1/"
+    upstream_model: "fallback-model"
+model_routes:
+  "routed-*": "http://unused.invalid/v1"
+"#,
+        top_level.uri(),
+        fallback.uri()
+    ));
+
+    let body = post_chat(llmconduit::build_app(config).await, "base-model").await;
+    assert_eq!(chat_content(&body), Some("from-fallback"));
+    assert_eq!(chat_post_hits(&top_level).await, 1);
+}
+
 /// A `--model-route` CLI spec injects a route that successfully dispatches a
 /// matching request through the full gateway (parse + route end-to-end).
 #[tokio::test]

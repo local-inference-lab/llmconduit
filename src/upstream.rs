@@ -2862,6 +2862,10 @@ fn timeout_proxy_body(
 /// fields. The leaf is the single point that knows the FINAL `request.model`.
 #[derive(Clone, Default, Debug)]
 pub struct BackendFinalizationPolicies {
+    /// Names of the configured model profiles other than the `"*"` wildcard.
+    /// Each policy map below is keyed by the subset of these names (and `"*"`)
+    /// whose profile sets that attribute.
+    pub profile_names: Arc<std::collections::BTreeSet<String>>,
     /// Per-model reasoning-effort policy (`reasoning_effort_map` + default).
     pub effort: Arc<std::collections::BTreeMap<String, crate::config::ReasoningEffortPolicy>>,
     /// Per-model `template_family` override (normalized `kimi`/`deepseek`).
@@ -2884,6 +2888,14 @@ impl BackendFinalizationPolicies {
     /// production leaf receives (T1).
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self {
+            profile_names: Arc::new(
+                config
+                    .model_profiles
+                    .keys()
+                    .filter(|name| name.as_str() != "*")
+                    .cloned()
+                    .collect(),
+            ),
             effort: Arc::new(config.reasoning_effort_policies()),
             template_family: Arc::new(config.template_family_policies()),
             global_template_family: config.global_template_family(),
@@ -2892,50 +2904,65 @@ impl BackendFinalizationPolicies {
         }
     }
 
+    /// The reasoning-effort policy of the profile that applies to the FINAL
+    /// provider `model` (see [`policy_for_model`]).
+    pub(crate) fn effort_policy(
+        &self,
+        model: &str,
+    ) -> Option<&crate::config::ReasoningEffortPolicy> {
+        policy_for_model(&self.profile_names, &self.effort, model)
+    }
+
     /// Resolve the `template_family` override for the FINAL provider `model`:
-    /// the per-model policy wins (exact then canonical-key match, mirroring
-    /// `Config::model_profile` / `reasoning_effort_fragment`), else the global
-    /// fallback. `None` means sniff the model id instead.
+    /// the value of the profile that applies to it (see [`policy_for_model`]),
+    /// else the global fallback. `None` means sniff the model id instead.
     pub(crate) fn resolve_family_override(&self, model: &str) -> Option<String> {
-        policy_for_model(&self.template_family, model)
+        policy_for_model(&self.profile_names, &self.template_family, model)
             .cloned()
             .or_else(|| self.global_template_family.clone())
     }
 
     /// The extends-merged `upstream_chat_kwargs` for the FINAL provider `model`:
-    /// the per-model policy (exact then canonical-key match) layered over the
-    /// global base (per-model wins on conflict). Empty when neither applies.
+    /// the kwargs of the profile that applies to it (see [`policy_for_model`])
+    /// layered over the global base (the profile wins on conflict). Empty when
+    /// neither applies.
     pub(crate) fn resolve_chat_kwargs(&self, model: &str) -> JsonMap<String, Value> {
         let mut merged = (*self.global_upstream_chat_kwargs).clone();
-        if let Some(per_model) = policy_for_model(&self.upstream_chat_kwargs, model) {
+        if let Some(per_model) =
+            policy_for_model(&self.profile_names, &self.upstream_chat_kwargs, model)
+        {
             merge_json_maps(&mut merged, per_model);
         }
         merged
     }
 }
-/// Look up a per-model policy in `map` for the FINAL provider `model` with the
-/// SAME semantics as `Config::model_profile` and `RoutingModelCatalog` model
-/// matching: exact (case-sensitive) id first, then a canonical-key match
-/// (case/punctuation-insensitive) ONLY when unambiguous (exactly one profile
-/// shares that canonical key — two would make the pick order-dependent). `None`
-/// when no policy applies. Keeps the leaf's per-model policy lookup consistent
-/// with how profiles are matched everywhere else (T1).
+
+/// The attribute `map` holds for the profile that applies to the FINAL provider
+/// `model`. The profile is chosen among ALL named profiles (`profile_names`),
+/// not only those that set the attribute: the one whose name is `model` exactly
+/// (case-sensitive), else the one sharing its canonical key
+/// (case/punctuation-insensitive) when exactly one does — two would make the
+/// pick order-dependent — else the `"*"` profile. A named profile that applies
+/// but does not set the attribute yields `None`, so the caller uses the global
+/// value and not the wildcard's.
 pub(crate) fn policy_for_model<'a, V>(
+    profile_names: &std::collections::BTreeSet<String>,
     map: &'a std::collections::BTreeMap<String, V>,
     model: &str,
 ) -> Option<&'a V> {
-    if let Some(policy) = map.get(model) {
-        return Some(policy);
-    }
-    let key = canonical_model_key(model);
-    let mut matches = map
-        .iter()
-        .filter(|(name, _)| canonical_model_key(name) == key)
-        .map(|(_, policy)| policy);
-    match (matches.next(), matches.next()) {
-        (Some(policy), None) => Some(policy),
-        _ => map.get("*"),
-    }
+    let named = if profile_names.contains(model) {
+        Some(model)
+    } else {
+        let key = canonical_model_key(model);
+        let mut matches = profile_names
+            .iter()
+            .filter(|name| canonical_model_key(name) == key);
+        match (matches.next(), matches.next()) {
+            (Some(name), None) => Some(name.as_str()),
+            _ => None,
+        }
+    };
+    map.get(named.unwrap_or("*"))
 }
 
 /// Names the upstream provider that served a response. The engine allocates one
@@ -3108,9 +3135,9 @@ pub fn finalize_request_for_backend(
     //    its OWN kwargs, not the alias's.
     merge_chat_kwargs_gap_fill(request, &policies.resolve_chat_kwargs(&request.model));
     // 2. Reasoning effort: map (→ fragment, top-level cleared) or clamp.
-    let effort_policy = policy_for_model(&policies.effort, &request.model);
+    let effort_policy = policies.effort_policy(&request.model);
     let fragment = reasoning_effort_fragment(
-        &policies.effort,
+        policies,
         &request.model,
         request.reasoning_effort.as_deref(),
     );
@@ -3170,7 +3197,8 @@ fn apply_profile_thinking_kwarg(
     let Some(enabled) = backend.thinking_override else {
         return;
     };
-    let reasoning_config = policy_for_model(&policies.effort, &backend.request.model)
+    let reasoning_config = policies
+        .effort_policy(&backend.request.model)
         .and_then(|policy| policy.upstream_reasoning.as_ref());
     let family_override = policies.resolve_family_override(&backend.request.model);
     let family = detect_model_family(&backend.request.model, family_override.as_deref());
@@ -3261,14 +3289,14 @@ fn clamp_reasoning_effort(effort: Option<&str>) -> Option<String> {
 
 /// Resolve the reasoning-effort fragment for the FINAL provider `model` and the
 /// raw client effort level, or `None` when the model has no policy or the level
-/// (after defaulting) is not mapped. Lookup is exact, then canonical-key
-/// (case/punctuation-insensitive), mirroring catalog/profile model matching.
+/// (after defaulting) is not mapped. The policy is the one
+/// [`BackendFinalizationPolicies::effort_policy`] selects for the model.
 pub(crate) fn reasoning_effort_fragment(
-    policies: &std::collections::BTreeMap<String, crate::config::ReasoningEffortPolicy>,
+    policies: &BackendFinalizationPolicies,
     model: &str,
     raw_effort: Option<&str>,
 ) -> Option<Value> {
-    let policy = policy_for_model(policies, model)?;
+    let policy = policies.effort_policy(model)?;
     let level = raw_effort
         .map(str::trim)
         .filter(|level| !level.is_empty())
@@ -4339,17 +4367,26 @@ mod tests {
         BackendFinalizationPolicies::default()
     }
 
-    /// GLM effort-map finalization policies (no family override, no kwargs).
-    fn glm_backend_policies() -> BackendFinalizationPolicies {
+    /// Finalization policies whose only profiles are those of `effort`.
+    fn effort_backend_policies(
+        effort: std::collections::BTreeMap<String, crate::config::ReasoningEffortPolicy>,
+    ) -> BackendFinalizationPolicies {
         BackendFinalizationPolicies {
-            effort: Arc::new(glm_effort_policies()),
+            profile_names: Arc::new(effort.keys().cloned().collect()),
+            effort: Arc::new(effort),
             ..Default::default()
         }
+    }
+
+    /// GLM effort-map finalization policies (no family override, no kwargs).
+    fn glm_backend_policies() -> BackendFinalizationPolicies {
+        effort_backend_policies(glm_effort_policies())
     }
 
     /// Finalization policies carrying a per-model `template_family` override.
     fn family_policies(per_model: &[(&str, &str)]) -> BackendFinalizationPolicies {
         BackendFinalizationPolicies {
+            profile_names: Arc::new(per_model.iter().map(|(m, _)| m.to_string()).collect()),
             template_family: Arc::new(
                 per_model
                     .iter()
@@ -4371,7 +4408,7 @@ mod tests {
     #[test]
     fn reasoning_effort_fragment_resolves_level_default_and_canonical() {
         use super::reasoning_effort_fragment;
-        let p = glm_effort_policies();
+        let p = glm_backend_policies();
         let ctk_effort = |frag: Value| frag["chat_template_kwargs"]["reasoning_effort"].clone();
         // Exact id + explicit level.
         assert_eq!(
@@ -4404,6 +4441,7 @@ mod tests {
         let mut ambiguous = glm_effort_policies();
         let dup = ambiguous["GLM-5.2-NVFP4-MTP"].clone();
         ambiguous.insert("glm5.2nvfp4mtp".to_string(), dup);
+        let ambiguous = effort_backend_policies(ambiguous);
         assert!(reasoning_effort_fragment(&ambiguous, "GLM!5.2!NVFP4!MTP", Some("high")).is_none());
     }
 
