@@ -195,6 +195,7 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         min_completion_tokens: existing.min_completion_tokens,
         max_sse_frame_bytes: existing.max_sse_frame_bytes,
         max_request_body_bytes: existing.max_request_body_bytes,
+        discovery: existing.discovery.clone(),
     };
 
     let should_write = Confirm::with_theme(&theme)

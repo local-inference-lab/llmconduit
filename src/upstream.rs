@@ -49,6 +49,8 @@ pub(crate) use health::HealthRegistry;
 use health::MemberHealth;
 pub use health::ModelList;
 pub(crate) use health::PROBE_RESPONSE_ALLOWANCE;
+#[cfg(test)]
+pub(crate) use health::ProbeOutcome;
 pub(crate) use health::ProberTasks;
 pub(crate) use health::probe_unprobed;
 pub(crate) use health::spawn_probers;
@@ -399,6 +401,10 @@ pub struct FailoverUpstreamClient {
     load_balanced: bool,
 }
 
+/// What one provider's primary endpoint contributes to the routing catalog:
+/// its model-list revision and its last good model list.
+type ProviderModels = (u64, Option<Arc<ModelList>>);
+
 #[derive(Debug, Clone)]
 pub struct RoutingUpstreamProvider {
     name: String,
@@ -407,6 +413,10 @@ pub struct RoutingUpstreamProvider {
     primary_upstream_model: Option<String>,
     fallback_exposed_models: Vec<RoutingFallbackExposedModel>,
     client: FailoverUpstreamClient,
+    /// How long the primary endpoint may stay unreachable before this provider
+    /// is left out of the model catalog. `None` keeps the last good model list
+    /// in the catalog for as long as the endpoint is unreachable.
+    unreachable_catalog_limit: Option<Duration>,
 }
 
 impl RoutingUpstreamProvider {
@@ -447,6 +457,7 @@ impl RoutingUpstreamProvider {
             fallback_exposed_models,
             client: FailoverUpstreamClient::new(providers),
             load_balance_group: None,
+            unreachable_catalog_limit: None,
         }
     }
 
@@ -454,6 +465,26 @@ impl RoutingUpstreamProvider {
         self.client.load_balanced = group.is_some();
         self.load_balance_group = group;
         self
+    }
+
+    /// Leave this provider out of the model catalog, and so out of routing,
+    /// once its primary endpoint has been unreachable for `limit`. The provider
+    /// returns with the first HTTP response from the endpoint.
+    pub fn with_unreachable_catalog_limit(mut self, limit: Option<Duration>) -> Self {
+        self.unreachable_catalog_limit = limit;
+        self
+    }
+
+    /// The model-list revision and last good model list this provider
+    /// contributes to the catalog, or `None` while the provider is left out.
+    fn catalog_models(&self) -> Option<ProviderModels> {
+        let health = &self.primary_client.health;
+        let left_out = self.unreachable_catalog_limit.is_some_and(|limit| {
+            health
+                .unreachable_for()
+                .is_some_and(|unreachable| unreachable >= limit)
+        });
+        (!left_out).then(|| health.models_with_revision())
     }
 }
 
@@ -536,8 +567,9 @@ pub struct RoutingUpstreamClient {
 #[derive(Debug, Clone)]
 struct CachedRoutingModelCatalog {
     /// Model-list revision of each provider's primary endpoint the catalog was
-    /// assembled from, parallel to `RoutingUpstreamClient::providers`.
-    revisions: Vec<u64>,
+    /// assembled from, parallel to `RoutingUpstreamClient::providers`. `None`
+    /// for a provider that was left out.
+    revisions: Vec<Option<u64>>,
     catalog: Arc<RoutingModelCatalog>,
 }
 
@@ -1933,14 +1965,18 @@ impl RoutingUpstreamClient {
     /// The routing catalog, assembled from the last good model list of each
     /// provider's primary endpoint. Reads only in-memory state and reuses the
     /// assembled catalog until one of those lists changes. An endpoint that is
-    /// unreachable keeps contributing its last good list.
+    /// unreachable keeps contributing its last good list, except that a provider
+    /// with an unreachable-catalog limit is left out once the limit has passed.
     fn catalog(&self) -> AppResult<Arc<RoutingModelCatalog>> {
-        let lists: Vec<(u64, Option<Arc<ModelList>>)> = self
+        let lists: Vec<Option<ProviderModels>> = self
             .providers
             .iter()
-            .map(|provider| provider.primary_client.health.models_with_revision())
+            .map(RoutingUpstreamProvider::catalog_models)
             .collect();
-        let revisions: Vec<u64> = lists.iter().map(|(revision, _)| *revision).collect();
+        let revisions: Vec<Option<u64>> = lists
+            .iter()
+            .map(|list| list.as_ref().map(|(revision, _)| *revision))
+            .collect();
         let catalog = {
             let mut cache = self
                 .catalog
@@ -1984,7 +2020,9 @@ impl RoutingUpstreamClient {
         }
     }
 
-    fn assemble_catalog(&self, lists: &[(u64, Option<Arc<ModelList>>)]) -> RoutingModelCatalog {
+    /// Assemble the catalog from one entry of `lists` per provider. A provider
+    /// whose entry is `None` contributes no models.
+    fn assemble_catalog(&self, lists: &[Option<ProviderModels>]) -> RoutingModelCatalog {
         let mut provider_catalogs = Vec::with_capacity(self.providers.len());
         let mut union_entries = Vec::new();
         let mut union_ids = Vec::new();
@@ -1992,9 +2030,11 @@ impl RoutingUpstreamClient {
         let mut ids_by_key: HashMap<String, Vec<RoutingModelCandidate>> = HashMap::new();
         let mut seen_union_ids = HashSet::new();
 
-        for (provider_index, (provider, (_, models))) in
-            self.providers.iter().zip(lists).enumerate()
-        {
+        for (provider_index, (provider, list)) in self.providers.iter().zip(lists).enumerate() {
+            let Some((_, models)) = list else {
+                provider_catalogs.push(RoutingProviderModelCatalog::default());
+                continue;
+            };
             let entries = primary_provider_model_entries(provider, models.as_deref());
 
             let mut provider_candidates = Vec::new();

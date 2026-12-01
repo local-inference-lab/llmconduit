@@ -19,6 +19,13 @@ http = "1"
 # over-cap inbound body (413) from a truncated/broken stream (400). Already in
 # the graph via axum; a normal (not dev) dep because it is used in `src/`.
 http-body-util = "0.1"
+# Local interface subnets, used to pick the address of a discovered server that
+# the gateway can reach. Already in the graph via `mdns-sd`.
+if-addrs = "0.15"
+# mDNS/DNS-SD browser that finds Flare servers advertising `_flare._tcp.local.`.
+# `async` makes the browse receiver awaitable on the runtime, so no thread is
+# needed to forward its events; the crate's `log` output stays off.
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,3 +1,4 @@
+use crate::discovery::IpNetwork;
 use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
@@ -6,6 +7,7 @@ use serde::ser::{SerializeMap, Serializer};
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -592,6 +594,72 @@ pub struct Config {
     /// 10 MiB (raise for very large prompts). Distinct from `max_sse_frame_bytes`,
     /// which bounds the UPSTREAM response read path, not the inbound request.
     pub max_request_body_bytes: usize,
+    /// Zero-configuration discovery of upstream servers.
+    pub discovery: DiscoveryConfig,
+}
+
+/// Settings of zero-configuration upstream discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryConfig {
+    /// Browse mDNS for Flare servers and serve each one found as an upstream.
+    pub flare: bool,
+    /// Bearer key sent to discovered servers that advertise that they require
+    /// one. Without it such servers are not used.
+    pub api_key: Option<String>,
+    /// When present, only servers whose chosen address lies inside one of
+    /// these networks are used.
+    pub allow: Option<Vec<IpNetwork>>,
+    /// Names of the `upstreams` entries that describe discovered servers. A
+    /// configuration parsed from a file names none; the discovery overlay
+    /// appends one entry per server to `upstreams` and records its name here.
+    pub discovered: BTreeSet<String>,
+}
+
+impl DiscoveryConfig {
+    fn from_persisted(persisted: &PersistedDiscovery) -> Result<Self, String> {
+        let allow = persisted
+            .allow
+            .as_ref()
+            .map(|networks| {
+                networks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, network)| {
+                        network
+                            .parse()
+                            .map_err(|error| format!("invalid discovery.allow[{index}]: {error}"))
+                    })
+                    .collect::<Result<Vec<IpNetwork>, String>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            flare: persisted.flare,
+            api_key: trim_nonempty(persisted.api_key.as_deref()),
+            allow,
+            discovered: BTreeSet::new(),
+        })
+    }
+}
+
+/// Persisted form of [`DiscoveryConfig`]: the `discovery` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PersistedDiscovery {
+    /// Browse mDNS for Flare servers (`_flare._tcp.local.`).
+    #[serde(default)]
+    pub flare: bool,
+    /// Bearer key for discovered servers that require one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// CIDR networks a discovered server's address must lie in, such as
+    /// `192.168.1.0/24`. A bare address names that single host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+}
+
+impl PersistedDiscovery {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A client protocol an upstream serves itself. A request arriving on a listed
@@ -1088,6 +1156,9 @@ pub struct PersistedConfig {
     /// Bodies larger than this are rejected with HTTP 413. Defaults to 10 MiB.
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
+    /// Zero-configuration discovery of upstream servers. Off by default.
+    #[serde(default, skip_serializing_if = "PersistedDiscovery::is_default")]
+    pub discovery: PersistedDiscovery,
 }
 
 fn default_bind_addr() -> String {
@@ -1176,6 +1247,7 @@ impl Default for PersistedConfig {
             min_completion_tokens: default_min_completion_tokens(),
             max_sse_frame_bytes: default_max_sse_frame_bytes(),
             max_request_body_bytes: default_max_request_body_bytes(),
+            discovery: PersistedDiscovery::default(),
         }
     }
 }
@@ -1366,6 +1438,7 @@ impl Config {
             // Floor at 1 KiB so a misconfigured tiny/zero cap cannot reject every
             // request; the default (10 MiB) is far larger.
             max_request_body_bytes: config.max_request_body_bytes.max(1024),
+            discovery: DiscoveryConfig::from_persisted(&config.discovery)?,
         })
     }
 
@@ -2842,6 +2915,7 @@ model_profiles:
         ));
         let config = PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: Some("upstream-secret".to_string()),
@@ -2911,6 +2985,7 @@ model_profiles:
     fn resolves_profile_specific_upstream_chat_kwargs() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3088,6 +3163,7 @@ model_profiles:
     fn resolves_model_profiles_case_insensitively() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3159,6 +3235,7 @@ model_profiles:
     fn resolves_upstream_model_profile_after_global_model_remap() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "https://openrouter.ai/api/v1".to_string(),
             upstream_api_key: None,
@@ -3236,6 +3313,7 @@ model_profiles:
         // request-alias profile's kwargs do NOT bleed into the backend request.
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "https://openrouter.ai/api/v1".to_string(),
             upstream_api_key: None,
@@ -3337,6 +3415,7 @@ model_profiles:
     fn resolves_exact_model_profile_before_case_insensitive_fallback() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3747,6 +3826,7 @@ model_profiles:
     fn passes_prefixed_model_name_unmodified_when_no_profile() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3790,6 +3870,7 @@ model_profiles:
     fn resolves_exact_prefix_model_profile_when_present() {
         let config = Config::from_persisted(&PersistedConfig {
             native_apis: Vec::new(),
+            discovery: Default::default(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3914,5 +3995,71 @@ model_profiles:
             !dirs.contains(&PathBuf::from("/tmp/llmconduit-inactive-global")),
             "routing mode must exclude the inactive global fallback log dir"
         );
+    }
+
+    #[test]
+    fn discovery_is_off_by_default_and_parses_from_yaml_and_toml() {
+        use super::DiscoveryConfig;
+        use super::parse_persisted_config;
+        use std::path::Path;
+
+        let default = PersistedConfig::default();
+        assert_eq!(
+            Config::from_persisted(&default).unwrap().discovery,
+            DiscoveryConfig::default()
+        );
+        assert!(!DiscoveryConfig::default().flare);
+        assert!(
+            !serde_yaml::to_string(&default)
+                .unwrap()
+                .contains("discovery")
+        );
+
+        let yaml = "discovery:\n  flare: true\n  api_key: ' discovery-key '\n  allow:\n    - 192.168.1.0/24\n    - fd00::/8\n";
+        let persisted = parse_persisted_config(Path::new("config.yaml"), yaml).unwrap();
+        let discovery = Config::from_persisted(&persisted).unwrap().discovery;
+        assert_eq!(
+            discovery,
+            DiscoveryConfig {
+                flare: true,
+                api_key: Some("discovery-key".to_string()),
+                allow: Some(vec![
+                    "192.168.1.0/24".parse().unwrap(),
+                    "fd00::/8".parse().unwrap(),
+                ]),
+                discovered: Default::default(),
+            }
+        );
+        let written = serde_yaml::to_string(&persisted).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<PersistedConfig>(&written).unwrap(),
+            persisted
+        );
+
+        let toml = "[discovery]\nflare = true\nallow = []\n";
+        let persisted = parse_persisted_config(Path::new("config.toml"), toml).unwrap();
+        let discovery = Config::from_persisted(&persisted).unwrap().discovery;
+        assert!(discovery.flare);
+        assert_eq!(discovery.api_key, None);
+        assert_eq!(discovery.allow, Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_invalid_discovery_network_is_a_config_error() {
+        for (allow, expected) in [
+            (
+                json!(["192.168.1.0/24", "192.168.1.0/40"]),
+                "invalid discovery.allow[1]: \"192.168.1.0/40\" has an invalid prefix length; expected 0 to 32",
+            ),
+            (
+                json!(["lan"]),
+                "invalid discovery.allow[0]: \"lan\" is not an IP network in CIDR notation",
+            ),
+        ] {
+            let persisted: PersistedConfig =
+                serde_json::from_value(json!({"discovery": {"flare": true, "allow": allow}}))
+                    .unwrap();
+            assert_eq!(Config::from_persisted(&persisted).unwrap_err(), expected);
+        }
     }
 }

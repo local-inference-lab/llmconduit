@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod cli;
 pub mod config;
 pub mod debug_ui;
+pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod http;
@@ -192,6 +193,15 @@ pub(crate) fn build_app_generation(
                     fallback_providers,
                 )
                 .with_load_balance_group(provider.load_balance_group.clone())
+                // A discovered server's advertisement can outlive the server,
+                // so its upstream leaves the catalog while it stays unreachable.
+                .with_unreachable_catalog_limit(
+                    config
+                        .discovery
+                        .discovered
+                        .contains(&provider.name)
+                        .then_some(crate::discovery::UNREACHABLE_CATALOG_LIMIT),
+                )
             })
             .collect();
         // Build a synthetic provider + spec per ad-hoc route (G7). Each route is

@@ -59,6 +59,9 @@ pub struct EndpointSnapshot {
 #[derive(Debug)]
 struct EndpointState {
     reachable: bool,
+    /// When the endpoint last went from reachable to unreachable. `None` while
+    /// it is reachable.
+    unreachable_since: Option<Instant>,
     models: Option<Arc<ModelList>>,
     /// Incremented whenever `models` changes, so catalogs assembled from it can
     /// be cached.
@@ -104,6 +107,7 @@ impl EndpointHealth {
             label: label.to_string(),
             state: Mutex::new(EndpointState {
                 reachable: true,
+                unreachable_since: None,
                 models: None,
                 revision: 0,
                 catalog_failing: false,
@@ -132,6 +136,12 @@ impl EndpointHealth {
 
     pub(crate) fn is_reachable(&self) -> bool {
         self.state().reachable
+    }
+
+    /// How long the endpoint has been unreachable without interruption. `None`
+    /// while it is reachable.
+    pub(crate) fn unreachable_for(&self) -> Option<Duration> {
+        self.state().unreachable_since.map(|since| since.elapsed())
     }
 
     pub(crate) fn has_been_probed(&self) -> bool {
@@ -204,6 +214,7 @@ impl EndpointHealth {
     fn set_reachable(&self, state: &mut EndpointState) {
         if !state.reachable {
             state.reachable = true;
+            state.unreachable_since = None;
             tracing::info!(endpoint = %self.label, "upstream endpoint reachable");
         }
     }
@@ -212,6 +223,7 @@ impl EndpointHealth {
         if state.reachable {
             state.reachable = false;
             state.tokenize_unsupported = false;
+            state.unreachable_since = Some(Instant::now());
             tracing::warn!(
                 endpoint = %self.label,
                 error = %error,
@@ -530,6 +542,23 @@ mod tests {
         assert!(snapshot.reachable);
         assert_eq!(snapshot.last_error.as_deref(), Some("404"));
         assert_eq!(snapshot.models, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_duration_runs_from_the_first_failure_until_a_response() {
+        let health = endpoint();
+        assert_eq!(health.unreachable_for(), None);
+        health.mark_unreachable("connection refused");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // A further failure does not restart the duration.
+        health.record_probe(ProbeOutcome::Unreachable("timed out".to_string()));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(health.unreachable_for(), Some(Duration::from_secs(15)));
+
+        health.record_probe(ProbeOutcome::NoCatalog("404".to_string()));
+        assert_eq!(health.unreachable_for(), None);
+        health.mark_unreachable("connection refused");
+        assert_eq!(health.unreachable_for(), Some(Duration::ZERO));
     }
 
     #[tokio::test(start_paused = true)]
