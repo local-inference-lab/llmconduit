@@ -104,7 +104,11 @@ fn malformed_model_route_specs_return_clean_errors() {
 /// startup `Err`, never a panic — the wiring path used by `main`.
 #[test]
 fn malformed_cli_route_fails_config_resolution_cleanly() {
-    let result = Config::from_env_file_and_routes(None, &["bogus-no-equals".to_string()]);
+    let path = std::env::temp_dir().join(format!(
+        "llmconduit-absent-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = Config::from_env_file_and_routes(Some(&path), &["bogus-no-equals".to_string()]);
     assert!(
         result.is_err(),
         "malformed --model-route must be a clean Err"

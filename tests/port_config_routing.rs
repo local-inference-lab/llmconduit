@@ -607,9 +607,13 @@ async fn cli_model_route_injects_and_routes_request() {
     let target = MockServer::start().await;
     mount_chat_target_for_model(&target, "Qwen2.5", "chat-cli", "from-cli-route").await;
 
-    // No config file; the route comes only from the CLI spec.
+    // The config path names no file, so the route comes only from the CLI spec.
+    let path = std::env::temp_dir().join(format!(
+        "llmconduit-absent-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
     let config = Config::from_env_file_and_routes(
-        None,
+        Some(&path),
         &[format!("claude-haiku={}/v1/,Qwen2.5", target.uri())],
     )
     .expect("config with CLI route");
