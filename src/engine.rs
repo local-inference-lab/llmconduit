@@ -5,10 +5,9 @@ use crate::adapters::chat_to_responses::StreamState;
 use crate::adapters::responses_to_chat::LoweredTurn;
 use crate::adapters::responses_to_chat::ToolKind;
 use crate::adapters::responses_to_chat::{
-    lower_request_with_image_agent_and_roles, merge_adjacent_if_configured, shape_tail_message,
+    lower_request_with_roles, merge_adjacent_if_configured, shape_tail_message,
 };
 use crate::config::Config;
-use crate::config::UnsupportedImagePolicy;
 use crate::error::AppError;
 use crate::error::AppResult;
 use crate::models::chat::ChatCompletionChunk;
@@ -53,9 +52,6 @@ use crate::upstream::canonical_model_key;
 use crate::upstream::collect_models_response;
 use crate::upstream::extract_supported_model_catalog;
 use crate::upstream::sanitize_chat_request;
-use crate::vision::ImageCache;
-use crate::vision::VisionClient;
-use crate::vision::VisionRequest;
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
@@ -138,8 +134,6 @@ pub struct Gateway {
     replay_store: ReplayStore,
     upstream: Arc<dyn UpstreamClient>,
     search: Arc<dyn SearchClient>,
-    vision: Arc<dyn VisionClient>,
-    image_cache: Arc<ImageCache>,
     monitor: MonitorHub,
     raw_output: Option<RawOutput>,
     upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
@@ -591,14 +585,11 @@ fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
 }
 
 impl Gateway {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Config,
         replay_store: ReplayStore,
         upstream: Arc<dyn UpstreamClient>,
         search: Arc<dyn SearchClient>,
-        vision: Arc<dyn VisionClient>,
-        image_cache: Arc<ImageCache>,
         monitor: MonitorHub,
         raw_output: Option<RawOutput>,
     ) -> Self {
@@ -607,8 +598,6 @@ impl Gateway {
             replay_store,
             upstream,
             search,
-            vision,
-            image_cache,
             monitor,
             raw_output,
             upstream_model_catalog: Arc::new(Mutex::new(None)),
@@ -664,11 +653,6 @@ impl Gateway {
 
     pub(crate) fn with_runtime_state_from(mut self, previous: &Self) -> Self {
         self.unknown_tool_call_counts = previous.unknown_tool_call_counts.clone();
-        if self.config.image_cache_max_size == previous.config.image_cache_max_size
-            && self.config.image_cache_ttl_secs == previous.config.image_cache_ttl_secs
-        {
-            self.image_cache = previous.image_cache.clone();
-        }
         self
     }
 
@@ -705,15 +689,8 @@ impl Gateway {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = capability;
     }
 
-    /// Resolve `request_model` to the served upstream model and whether the
-    /// resolution was GENUINE (the request truly maps to the served backend, not
-    /// a catalog-default fallback). `genuine` is a byproduct of the one
-    /// normalization ladder — NOT a re-derived side-channel (T2 deleted
-    /// `request_model_genuinely_resolves`, which walked the ladder a second
-    /// time). G4 native-vision gating consumes it so a request-model
-    /// `native_vision` override attaches ONLY when the request genuinely maps to
-    /// the served backend (G4 round-8 #1).
-    pub async fn resolve_request_model(&self, request_model: &str) -> AppResult<(String, bool)> {
+    /// Resolve `request_model` to the served upstream model.
+    pub async fn resolve_request_model(&self, request_model: &str) -> AppResult<String> {
         let configured_model = self.config.resolve_upstream_model(request_model);
         self.normalize_upstream_model(&configured_model).await
     }
@@ -837,78 +814,8 @@ impl Gateway {
         self: Arc<Self>,
         request: ResponsesRequest,
     ) -> AppResult<ReceiverStream<SseEvent>> {
-        let (resolved_model, request_genuine) = self.resolve_request_model(&request.model).await?;
+        let resolved_model = self.resolve_request_model(&request.model).await?;
         let mut request = self.apply_system_prompt_prefix(request, &resolved_model);
-
-        // D1/E2b: minted here rather than just before the `tokio::spawn` below
-        // (its only prior use) so the E2b residual-image-degrade monitor
-        // emission further down can key off the SAME id every other event for
-        // this turn uses. Pure reordering: nothing between here and the spawn
-        // reads or depends on this value.
-        let response_id = format!("resp_{}", Uuid::new_v4().simple());
-
-        // Compute the resolved backend's configured image policy once and share
-        // it between image-agent gating and residual-image handling.
-        let native_vision = self
-            .backend_is_native_vision(&request.model, &resolved_model, request_genuine)
-            .await;
-
-        // G4 image-agent strip/cache seam. This runs AFTER model/profile
-        // resolution + system-prompt prefix but BEFORE replay lookup/lowering so
-        // that (a) gating sees the resolved/profiled backend, not the raw request
-        // model, and (b) replay hashes and the lowered upstream payload only ever
-        // see `[Image #N]` placeholder TEXT, never image bytes. When gating
-        // activates, `strip_and_cache_images` mutates `request` in place
-        // (images → placeholders, inject one `analyzeImage` tool + system
-        // instruction, dedup) and returns a per-turn session id; we then lower
-        // with the image agent active so `analyzeImage` classifies as the
-        // server-side tool and thread the session id to the executor.
-        let vision_session = self.activate_image_agent(&mut request, native_vision).await;
-
-        // For profiles configured with `native_vision: false`, handle every
-        // residual image that the active agent did not rewrite, including
-        // file ids, non-user messages, and old history.
-        if !native_vision {
-            if self.config.unsupported_image_policy == UnsupportedImagePolicy::Reject
-                && crate::vision::has_residual_images(&request.input)
-            {
-                // Reject BEFORE dispatch: a bad-request 4xx via `AppError::
-                // bad_request` (400), never `AppError::upstream` (502) — the
-                // provider is not contacted at all, so it is never cooled.
-                return Err(AppError::bad_request(
-                    "upstream model is text-only; images are not supported",
-                ));
-            }
-            let degraded_images = crate::vision::degrade_residual_images(&mut request.input);
-            if degraded_images > 0 {
-                // MVP observability (AC-6): a WARN log plus a monitor phase via
-                // `emit_with` (no-op under `MonitorHub::disabled()`). The
-                // response header is a documented follow-up —
-                // the engine returns a bare `ReceiverStream`, so surfacing this
-                // there needs a metadata wrapper, out of scope here.
-                tracing::warn!(
-                    count = degraded_images,
-                    model = %resolved_model,
-                    "residual image(s) degraded to text placeholders for a non-vision backend"
-                );
-                self.monitor
-                    .emit_with(response_id.as_str(), || MonitorEventKind::ToolPhase {
-                        phase: "residual_image_degraded".to_string(),
-                        detail: format!(
-                            "{degraded_images} image(s) replaced with a text placeholder"
-                        ),
-                    });
-                // Replay-safety (AC-5): bypass the cache entirely for this
-                // degraded turn, both the lookup just below AND the store
-                // insert in `run_turn` — reusing the SAME `request.store` flag
-                // both sides already gate on, rather than adding new plumbing.
-                // Required because `hash_visible_history` (`replay.rs`) hashes
-                // POST-transform items: two DIFFERENT images collapsing to
-                // byte-identical placeholder text at the same position would
-                // otherwise collide and serve the wrong cached response.
-                request.store = false;
-            }
-        }
 
         let (baseline_record, prefix_len) = self.find_replay_baseline(&request).await?;
         let mut tail_request = request.clone();
@@ -937,19 +844,16 @@ impl Gateway {
         // exactly as before, so the client sees the same canonical error;
         // budgeting only runs on a successful lowering (never a new error path).
         // `lower_request` is a pure transform and `find_replay_baseline` above is
-        // a side-effect-free read, so computing them here is safe. Pass the image
-        // agent flag so an injected/caller `analyzeImage` tool lowers as the
-        // server-side ImageAnalysis kind (run by the gateway) on active turns.
+        // a side-effect-free read, so computing them here is safe.
         let roles = self
             .config
             .resolve_roles_config_for_resolved_model(&request.model, &resolved_model);
-        let lowered = lower_request_with_image_agent_and_roles(
+        let lowered = lower_request_with_roles(
             &tail_request,
             baseline_record
                 .as_ref()
                 .map(|record| record.internal_messages.clone())
                 .unwrap_or_default(),
-            vision_session.is_some(),
             roles,
         )?;
 
@@ -1042,6 +946,7 @@ impl Gateway {
             .as_ref()
             .map(|record| record.internal_messages.len())
             .unwrap_or(0);
+        let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (tx, rx) = mpsc::channel(128);
         let gateway = Arc::clone(&self);
         tokio::spawn(async move {
@@ -1059,7 +964,6 @@ impl Gateway {
                     // stamp it onto `response.created` (see `created_event` below).
                     estimated_input_tokens,
                     resolved_model,
-                    vision_session,
                     tx.clone(),
                 )
                 .await;
@@ -1102,99 +1006,6 @@ impl Gateway {
         request
     }
 
-    /// G4 gating + strip. Decide whether the image agent runs for this turn and,
-    /// if so, strip images to placeholders, cache them, inject the
-    /// `analyzeImage` tool + system instruction, and return the per-turn cache
-    /// session id. Returns `None` (no mutation) when ANY gate fails.
-    ///
-    /// All gates (claude-relay + the canonical-Responses adaptation):
-    /// - `image_agent_enabled` is true and a `vision_url` is configured (no
-    ///   endpoint ⇒ nothing to offload to),
-    /// - the LATEST user message carries ≥1 image (old images in history must
-    ///   not re-trigger the agent),
-    /// - `native_vision` is `false` because a matching profile explicitly sets
-    ///   `native_vision: false`. Backends without an override receive images
-    ///   unchanged. The caller precomputes this value and shares it with the
-    ///   residual-image pass so the two paths cannot disagree,
-    /// - `tool_choice` is not `"none"` (the caller forbade tools, so injecting a
-    ///   mandatory tool would be a contradiction).
-    async fn activate_image_agent(
-        &self,
-        request: &mut ResponsesRequest,
-        native_vision: bool,
-    ) -> Option<String> {
-        if !self.config.image_agent_enabled || self.config.vision_url.is_none() {
-            return None;
-        }
-        if request.tool_choice == Value::String("none".to_string()) {
-            return None;
-        }
-        if !crate::vision::latest_user_message_has_images(&request.input) {
-            return None;
-        }
-        if native_vision {
-            return None;
-        }
-        // A per-turn session id keys the shared cache. It need only be unique for
-        // the lifetime of this turn: `strip_and_cache_images` clears+repopulates
-        // this session, the executor reads it, and a later turn gets a fresh id —
-        // so multi-turn placeholder numbering resets exactly like claude-relay.
-        let session_id = format!("vis_{}", Uuid::new_v4().simple());
-        self.image_cache
-            .strip_and_cache_images(request, &session_id);
-        Some(session_id)
-    }
-
-    /// Decide whether raw images pass through (`true`) or use the configured
-    /// image offload/placeholder path (`false`). Passthrough is the default;
-    /// model names are never interpreted as capability metadata.
-    ///
-    /// Every pre-first-chunk candidate must allow passthrough. A candidate is
-    /// disabled only by an explicit `native_vision: false` profile. An unknown
-    /// candidate set passes through because there is no negative capability
-    /// declaration.
-    ///
-    /// A request profile applies to the primary candidate only when model
-    /// resolution genuinely maps that request to the candidate. Fallbacks use
-    /// their own exact profiles, without applying `upstream_model` again.
-    async fn backend_is_native_vision(
-        &self,
-        request_model: &str,
-        resolved_model: &str,
-        request_genuine: bool,
-    ) -> bool {
-        let candidates = self
-            .upstream
-            .backend_candidate_plan(resolved_model)
-            .await
-            .candidates;
-        if candidates.is_empty() {
-            return true;
-        }
-        let request_override = if request_genuine {
-            self.config.profile_native_vision(request_model)
-        } else {
-            None
-        };
-        candidates.iter().enumerate().all(|(index, candidate)| {
-            if index == 0
-                && let Some(native) = request_override
-            {
-                return native;
-            }
-            self.candidate_is_native_vision(&candidate.model)
-        })
-    }
-
-    /// Return the exact candidate profile's image-passthrough policy. The model
-    /// is already the final backend model, so applying `upstream_model` again
-    /// would inspect a different model than the provider receives.
-    fn candidate_is_native_vision(&self, candidate_model: &str) -> bool {
-        self.config
-            .profile_native_vision(candidate_model)
-            .unwrap_or(true)
-    }
-
     async fn find_replay_baseline(
         &self,
         request: &ResponsesRequest,
@@ -1223,7 +1034,7 @@ impl Gateway {
         // shaping + adjacency merges apply ONLY to the tail
         // `current_messages[replay_prefix_len..]`, never the replayed prefix, so
         // the vLLM prefix cache stays byte-identical (mirrors the tail split in
-        // `lower_request_with_image_agent_and_roles`).
+        // `lower_request_with_roles`).
         replay_prefix_len: usize,
         tools: Vec<crate::models::chat::ChatTool>,
         tool_registry: crate::adapters::responses_to_chat::ToolRegistry,
@@ -1237,11 +1048,6 @@ impl Gateway {
         // upstream count can't be used this early.
         estimated_input_tokens: i64,
         upstream_model: String,
-        // G4: `Some(session_id)` when the image agent is active for this turn —
-        // the key into `self.image_cache` the `analyzeImage` executor resolves
-        // images against, and the signal to suppress `analyzeImage` streamed
-        // deltas from the client.
-        vision_session: Option<String>,
         tx: mpsc::Sender<SseEvent>,
     ) -> AppResult<()> {
         // Names the provider that serves this response, for the unknown-tool
@@ -1521,15 +1327,10 @@ impl Gateway {
 
         let mut accumulated_usage = AccumulatedUsage::default();
         let mut web_search_rounds = 0usize;
-        // G4: independent round counter for `analyzeImage` server-tool loops, so
-        // a model that keeps calling the vision tool cannot hang the turn. This
-        // is SEPARATE from `web_search_rounds` and the web-search hard ceiling
-        // (AGENTS.md: do not change `WEB_SEARCH_ROUNDS_HARD_CEILING`).
-        let mut image_analysis_rounds = 0usize;
         // E1: independent counter for in-gateway repair rounds triggered by a
         // hallucinated (unoffered) tool call, bounded by
-        // `UNKNOWN_TOOL_REPAIR_CEILING`. SEPARATE from the web-search / image
-        // ceilings (a model can mix all three). `pending_repair` is set after a
+        // `UNKNOWN_TOOL_REPAIR_CEILING`. SEPARATE from the web-search ceiling
+        // (a model can mix both). `pending_repair` is set after a
         // repair round is injected so a SUBSEQUENT clean round counts as a
         // `Repaired` outcome exactly once.
         let mut unknown_tool_repair_rounds = 0usize;
@@ -1648,13 +1449,12 @@ impl Gateway {
             // chunks are cumulative within a round, so the running total reported
             // to the debug UI is this base plus the round's latest chunk.
             let turn_base = accumulated_usage;
-            // G4 + E1: per-upstream-turn gate over streamed tool-call argument
-            // deltas. It buffers leading deltas (keyed by call_id) until the
-            // engine classifies the resolved tool name (`hidden` below), then
-            // DROPS hidden ones (internal `analyzeImage`, OR a hallucinated tool
-            // not in the offered set) or FLUSHES client-visible ones in order — so
-            // neither an `analyzeImage` arg fragment nor a hallucinated tool's
-            // arguments can ever leak even when a sparse upstream streams
+            // Per-upstream-turn gate over streamed tool-call argument deltas. It
+            // buffers leading deltas (keyed by call_id) until the engine
+            // classifies the resolved tool name (`hidden` below), then DROPS
+            // hidden ones (a hallucinated tool not in the offered set) or
+            // FLUSHES client-visible ones in order — so a hallucinated tool's
+            // arguments can never leak even when a sparse upstream streams
             // arguments before the name. The gate is a pure decision machine; the
             // engine forwards its emissions via `emit_function_call_delta`.
             let mut tool_delta_gate = ToolDeltaGate::new();
@@ -1761,10 +1561,10 @@ impl Gateway {
                             // Classify the (possibly still-`None`) resolved tool
                             // name against the offered registry: `None` while the
                             // name is unknown (gate buffers), `Some(true)` for a
-                            // HIDDEN tool — internal `analyzeImage` OR a
-                            // hallucinated name not in the offered set (gate drops
-                            // its buffered + later deltas, so the client never sees
-                            // it), `Some(false)` for a client-visible tool (gate
+                            // HIDDEN tool — a hallucinated name not in the
+                            // offered set (gate drops its buffered + later
+                            // deltas, so the client never sees it),
+                            // `Some(false)` for a client-visible tool (gate
                             // flushes + forwards). The gate returns the
                             // allocation-free decision; an overflow of the
                             // pending-byte cap fails the turn cleanly.
@@ -1839,14 +1639,12 @@ impl Gateway {
             last_finish_reason = finalized.finish_reason.clone();
             last_stop_sequence = finalized.stop_sequence.clone();
             current_messages = upstream_request.messages;
-            // G4 round-2 #5: a CLIENT tool whose arguments streamed entirely
-            // before its name (name arrived name-only, so no delta ever
-            // triggered the flush) still has its leading deltas buffered as
-            // `Pending`. Flush them now — in order, before the public items and
-            // the `function_call_arguments.done` emitted by `handle_tool_calls`
-            // — so the client receives all of its tool-arg deltas. ONLY
-            // `analyzeImage`/`ImageAnalysis` deltas are dropped; every other
-            // (client) tool's buffer is forwarded.
+            // A CLIENT tool whose arguments streamed entirely before its name
+            // (name arrived name-only, so no delta ever triggered the flush)
+            // still has its leading deltas buffered as `Pending`. Flush them
+            // now — in order, before the public items and the
+            // `function_call_arguments.done` emitted by `handle_tool_calls` — so
+            // the client receives all of its tool-arg deltas.
             //
             // E1: SKIP this flush entirely when the batch is TAINTED (any
             // rejected/hallucinated call present). The whole batch is discarded —
@@ -1855,9 +1653,6 @@ impl Gateway {
             // when it is discarded at turn end). The repair round re-issues them.
             if finalized.rejected_tool_calls.is_empty() {
                 for tool_call in &finalized.tool_calls {
-                    if matches!(tool_call.kind, ToolKind::ImageAnalysis) {
-                        continue;
-                    }
                     // Borrow the id (no clone): the gate takes `&str` and mints the
                     // single owned id it needs for the `Flush` decision.
                     let Some(call_id) = tool_call.internal_call.id.as_deref() else {
@@ -2012,7 +1807,6 @@ impl Gateway {
                 &response_id,
                 &finalized,
                 &tx,
-                vision_session.as_deref(),
                 &mut current_messages,
                 roles,
                 &mut public_history,
@@ -2023,26 +1817,20 @@ impl Gateway {
             // Decide whether to continue the tool loop. `handle_tool_calls`
             // already handed off any CLIENT-tool batch (and a mixed batch is
             // rejected before reaching here), so a batch that ran at all and
-            // contains no client tool is a pure SERVER-tool batch (web_search
-            // and/or analyzeImage). Its results are now in the chat history, so
-            // relax any forced `tool_choice` to `auto` (let the model answer or
-            // call again) and bump each present server tool's INDEPENDENT round
-            // ceiling so a tool-only loop cannot run forever.
+            // contains no client tool is a pure SERVER-tool batch (web_search).
+            // Its results are now in the chat history, so relax any forced
+            // `tool_choice` to `auto` (let the model answer or call again) and
+            // bump the round ceiling so a tool-only loop cannot run forever.
             let can_search = self.config.brave_api_key.is_some();
             let had_web_search = can_search
                 && finalized
                     .tool_calls
                     .iter()
                     .any(|call| matches!(call.kind, ToolKind::WebSearch));
-            let had_image_analysis = vision_session.is_some()
-                && finalized
-                    .tool_calls
-                    .iter()
-                    .any(|call| matches!(call.kind, ToolKind::ImageAnalysis));
-            let had_client_tool = finalized.tool_calls.iter().any(|call| {
-                !(matches!(call.kind, ToolKind::WebSearch) && can_search
-                    || matches!(call.kind, ToolKind::ImageAnalysis) && vision_session.is_some())
-            });
+            let had_client_tool = finalized
+                .tool_calls
+                .iter()
+                .any(|call| !(matches!(call.kind, ToolKind::WebSearch) && can_search));
             if !finalized.tool_calls.is_empty() && !had_client_tool {
                 if had_web_search {
                     web_search_rounds += 1;
@@ -2059,17 +1847,6 @@ impl Gateway {
                     let effective_limit = configured_limit.min(WEB_SEARCH_ROUNDS_HARD_CEILING);
                     if web_search_rounds >= effective_limit {
                         return Err(AppError::upstream("web search round limit exceeded"));
-                    }
-                }
-                if had_image_analysis {
-                    image_analysis_rounds += 1;
-                    // Absolute ceiling on `analyzeImage` rounds — INDEPENDENT of
-                    // the web-search ceiling (AGENTS.md: do not touch
-                    // `WEB_SEARCH_ROUNDS_HARD_CEILING`). A model that re-requests
-                    // image analysis every round must still terminate.
-                    const IMAGE_ANALYSIS_ROUNDS_HARD_CEILING: usize = 8;
-                    if image_analysis_rounds >= IMAGE_ANALYSIS_ROUNDS_HARD_CEILING {
-                        return Err(AppError::upstream("image analysis round limit exceeded"));
                     }
                 }
                 // Results are now in the message history; let the model answer
@@ -2155,14 +1932,8 @@ impl Gateway {
         Ok(())
     }
 
-    /// Resolve `model` against the upstream catalog, returning the served model
-    /// AND whether the resolution was GENUINE (true = the request truly maps to
-    /// the served backend; false = collapsed to a real, differing catalog
-    /// default because the model was blank/unmatched/ambiguous). The `genuine`
-    /// flag is a byproduct of this ONE ladder walk — not a re-derived
-    /// side-channel — so G4 gating (the only `genuine` consumer) keeps a single
-    /// resolution truth (T2 deleted `request_model_genuinely_resolves`).
-    async fn normalize_upstream_model(&self, model: &str) -> AppResult<(String, bool)> {
+    /// Resolve `model` against the upstream catalog, returning the served model.
+    async fn normalize_upstream_model(&self, model: &str) -> AppResult<String> {
         let catalog = match self.load_upstream_model_catalog().await {
             Ok(catalog) => catalog,
             Err(err) => {
@@ -2170,8 +1941,8 @@ impl Gateway {
                 if self.config.strict_routing {
                     return Err(err);
                 }
-                // Catalog unavailable ⇒ model flows through unchanged ⇒ genuine.
-                return Ok((model.to_string(), true));
+                // Catalog unavailable ⇒ model flows through unchanged.
+                return Ok(model.to_string());
             }
         };
         // Precedence (mirrors `RoutingModelCatalog::resolve`, G7; route-match
@@ -2185,16 +1956,9 @@ impl Gateway {
         // The ladder is duplicated here vs `RoutingModelCatalog::resolve` because
         // the engine normalizes against its own `UpstreamModelCatalog` (which also
         // carries G3 context limits for G3 budgeting) rather than the routing
-        // client's catalog. T2 collapsed the GATING side-channel
-        // (`request_model_genuinely_resolves` deleted; `genuine` is now a
-        // byproduct of this walk, and the gate's candidates come from a typed
-        // `BackendCandidatePlan` on the routing layer). The ladder DEDUP here
-        // remains because `UpstreamModelCatalog::context_limit_by_id` feeds G3
-        // budgeting, which T9 moves behind route/provider resolution — at which
-        // point this fn delegates to the routing catalog and the ladder
-        // collapses. Without step 2, a mixed `upstreams` + `model_routes` config
-        // would pre-normalize a route-only model to the catalog default here and
-        // the route would never fire.
+        // client's catalog. Without step 2, a mixed `upstreams` + `model_routes`
+        // config would pre-normalize a route-only model to the catalog default
+        // here and the route would never fire.
         if let Some(exact) = catalog.exact_id(model) {
             if exact != model {
                 tracing::info!(
@@ -2203,18 +1967,18 @@ impl Gateway {
                     "normalized upstream model name from backend catalog"
                 );
             }
-            return Ok((exact, true));
+            return Ok(exact);
         }
         if (!self.config.strict_routing || !model.trim().is_empty())
             && self.config.matches_model_route(model)
         {
             // Leave the model as-is; `RoutingUpstreamClient::resolve` performs
-            // the route match + upstream-model rewrite. A route match is genuine.
-            return Ok((model.to_string(), true));
+            // the route match + upstream-model rewrite.
+            return Ok(model.to_string());
         }
         if self.config.strict_routing {
             return if model.trim().is_empty() {
-                catalog.default_id().map(|id| (id, false)).ok_or_else(|| {
+                catalog.default_id().ok_or_else(|| {
                     AppError::upstream(
                         "no models are currently available from configured upstreams",
                     )
@@ -2233,25 +1997,21 @@ impl Gateway {
                     "normalized upstream model name from backend catalog"
                 );
             }
-            return Ok((canonical, true));
+            return Ok(canonical);
         }
         // No exact id, ad-hoc route, or canonical-key match: fall back to the
         // first catalog model (claude-relay parity). A NON-BLANK requested model
         // that lands here is a genuine mismatch — the loaded backend model
         // differs from what the client asked for — so surface it at WARN. A
         // blank/absent model defaulting to the first catalog id is expected and
-        // stays at INFO. Both blank and non-blank default-fallbacks are
-        // NON-genuine: the served model is the catalog default, not the request
-        // model (and a blank request has no model identity to attach an override
-        // to), so a `native_vision` override on the request model must NOT
-        // attach to the (different) default backend (G4 round-8 #1).
+        // stays at INFO.
         match catalog.default_id() {
             Some(default) if model.trim().is_empty() => {
                 tracing::info!(
                     fallback_model = %default,
                     "no model requested; using the default catalog model"
                 );
-                Ok((default, false))
+                Ok(default)
             }
             Some(default) => {
                 if self.should_warn_model_fallback(model) {
@@ -2261,14 +2021,13 @@ impl Gateway {
                         "requested model is not served by any configured upstream; falling back to the default catalog model"
                     );
                 }
-                Ok((default, false))
+                Ok(default)
             }
             None => {
                 // No default to collapse to (empty catalog) ⇒ the model passes
-                // through unchanged, so the request model IS the served model ⇒
-                // genuine (mirrors `RoutingModelCatalog::resolve` returning None
-                // for an empty catalog).
-                Ok((model.to_string(), true))
+                // through unchanged (mirrors `RoutingModelCatalog::resolve`
+                // returning None for an empty catalog).
+                Ok(model.to_string())
             }
         }
     }
@@ -2456,18 +2215,15 @@ impl Gateway {
     /// then either hands all calls to the client or runs all server tools
     /// sequentially in the order returned by the model.
     ///
-    /// A call is server-runnable when it is `web_search` and Brave is configured,
-    /// OR `analyzeImage` (`ToolKind::ImageAnalysis`) and the image agent is
-    /// active for this turn (`vision_session` is `Some`). Centralizing the
-    /// classification here keeps the mixed-tools rule a single decision and lets
-    /// new server tools slot in without scattering predicates.
+    /// A call is server-runnable when it is `web_search` and Brave is configured.
+    /// Centralizing the classification here keeps the mixed-tools rule a single
+    /// decision and lets new server tools slot in without scattering predicates.
     #[allow(clippy::too_many_arguments)]
     async fn handle_tool_calls(
         &self,
         response_id: &str,
         finalized: &FinalizedAssistantTurn,
         tx: &mpsc::Sender<SseEvent>,
-        vision_session: Option<&str>,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
         public_history: &mut Vec<ResponseItem>,
@@ -2478,13 +2234,11 @@ impl Gateway {
             return Err(AppError::cancelled());
         }
         let can_search = self.config.brave_api_key.is_some();
-        let image_agent_active = vision_session.is_some();
         // A single classification pass over the batch: every call is either a
         // server tool this gateway runs, or a client tool handed off. This is
         // the ONE place the server/client split is decided (review risk #1).
         let is_server_tool = |call: &ResolvedToolCall| match call.kind {
             ToolKind::WebSearch => can_search,
-            ToolKind::ImageAnalysis => image_agent_active,
             _ => false,
         };
         let has_server_tool = finalized.tool_calls.iter().any(is_server_tool);
@@ -2538,36 +2292,19 @@ impl Gateway {
             }
             return Ok(());
         }
-        // Server tools only: execute SEQUENTIALLY. A batch may mix `web_search`
-        // and `analyzeImage` (both server-runnable); each dispatches to its own
-        // executor in order, never in parallel.
+        // Server tools only: execute SEQUENTIALLY, in order, never in parallel.
         for tool_call in &finalized.tool_calls {
-            match tool_call.kind {
-                ToolKind::ImageAnalysis => {
-                    self.run_image_analysis(
-                        response_id,
-                        tool_call,
-                        vision_session,
-                        tx,
-                        current_messages,
-                        roles,
-                    )
-                    .await?;
-                }
-                _ => {
-                    self.run_web_search(
-                        response_id,
-                        tool_call,
-                        tx,
-                        current_messages,
-                        roles,
-                        public_history,
-                        response_output,
-                        event_state,
-                    )
-                    .await?;
-                }
-            }
+            self.run_web_search(
+                response_id,
+                tool_call,
+                tx,
+                current_messages,
+                roles,
+                public_history,
+                response_output,
+                event_state,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2719,126 +2456,20 @@ impl Gateway {
         )?;
         Ok(())
     }
-
-    /// Run the server-side `analyzeImage` tool (G4). Resolves the requested
-    /// cached images, calls the vision backend bounded by `request_timeout` and
-    /// cancellable via `tx.closed()`, and injects the description (or a
-    /// model-visible failure/timeout message) back into `current_messages` as
-    /// the tool result so the text model can answer.
-    ///
-    /// Unlike `run_web_search`, this emits NO public `output_item` events and
-    /// pushes NOTHING to `public_history`/`response_output`: `analyzeImage` is an
-    /// internal server tool that must never surface to any client (review risk
-    /// #3). A backend failure/timeout degrades to model-visible tool text so the
-    /// turn still completes (matching the Brave contract); an `AppError::internal`
-    /// is reserved for an impossible state (e.g. the dispatcher routed a
-    /// non-FunctionCall item here).
-    #[allow(clippy::too_many_arguments)] // distinct mutable tool-loop state threaded per turn
-    async fn run_image_analysis(
-        &self,
-        response_id: &str,
-        tool_call: &ResolvedToolCall,
-        vision_session: Option<&str>,
-        tx: &mpsc::Sender<SseEvent>,
-        current_messages: &mut Vec<ChatMessage>,
-        roles: Option<&crate::config::RolesConfig>,
-    ) -> AppResult<()> {
-        let ResponseItem::FunctionCall { .. } = &tool_call.public_item else {
-            return Err(AppError::internal(
-                "expected analyzeImage function call item",
-            ));
-        };
-        // The session is always present here: the dispatcher only routes to this
-        // executor when `vision_session.is_some()`. Treat its absence as an
-        // impossible state rather than silently degrading.
-        let session_id = vision_session.ok_or_else(|| {
-            AppError::internal("analyzeImage dispatched without a vision session")
-        })?;
-        if tx.is_closed() {
-            return Err(AppError::cancelled());
-        }
-        let vision_request =
-            VisionRequest::from_arguments(&tool_call.arguments, session_id, &self.image_cache);
-        self.monitor
-            .emit_with(response_id, || MonitorEventKind::ToolPhase {
-                phase: "image_analysis_running".to_string(),
-                detail: format!(
-                    "analyzeImage ids={:?} images={}",
-                    vision_request.image_ids,
-                    vision_request.images.len()
-                ),
-            });
-
-        let result_text = if vision_request.images.is_empty() {
-            // No requested id resolved to a cached image. Surface a model-visible
-            // message (not an error) so the model can recover (e.g. re-ask or
-            // answer without the image) instead of hanging the turn.
-            format!(
-                "[Vision analysis unavailable: no cached image found for ids {:?}. The image may have expired or the id is wrong.]",
-                vision_request.image_ids
-            )
-        } else {
-            // Bounded + cancellable, mirroring run_web_search: a stalled vision
-            // backend must not hang the turn, and a client hang-up cancels it.
-            tokio::select! {
-                biased;
-                _ = tx.closed() => return Err(AppError::cancelled()),
-                result = timeout(self.config.request_timeout, self.vision.analyze(&vision_request)) => match result {
-                    // Round-3 #3: redact the SUCCESS description before it is
-                    // logged (monitor preview below) or injected as a tool
-                    // result, so an echoing vision backend cannot leak a
-                    // submitted `data:`/signed image URL. Defense-in-depth even
-                    // though `ReqwestVisionClient` already redacts at the source,
-                    // so any `VisionClient` impl is covered. The error message is
-                    // already redacted inside the client.
-                    Ok(Ok(outcome)) => crate::redaction::redact_vision_text(&outcome.text),
-                    Ok(Err(err)) => format!("[Vision analysis failed: {err}]"),
-                    Err(_) => "[Vision analysis timed out before returning a result.]".to_string(),
-                },
-            }
-        };
-        self.monitor
-            .emit_with(response_id, || MonitorEventKind::ToolPhase {
-                phase: "image_analysis_completed".to_string(),
-                detail: format!("analyzeImage result {}", preview_text(&result_text)),
-            });
-
-        // Inject the description as the tool result keyed to the model's
-        // `analyzeImage` call id, so the follow-up upstream turn sees it. Nothing
-        // is added to public history/output.
-        push_shaped(
-            current_messages,
-            ChatMessage {
-                role: "tool".to_string(),
-                content: Some(Value::String(result_text)),
-                tool_call_id: tool_call.internal_call.id.clone(),
-                name: None,
-                reasoning_content: None,
-                thinking: None,
-                tool_calls: None,
-            },
-            roles,
-        )?;
-        Ok(())
-    }
 }
 
 /// E1: classify a streamed tool name as HIDDEN from the client (the
 /// [`ToolDeltaGate`] drops its argument deltas) vs client-visible. A name NOT in
 /// the offered registry is hidden (a hallucinated/unoffered tool — the client
-/// must not see it before the engine soft-rejects it); the server-side
-/// `analyzeImage` tool is hidden (G4); every other offered tool is visible
-/// (forwarded — `web_search` rendering is decided downstream by the converters).
+/// must not see it before the engine soft-rejects it); every offered tool is
+/// visible (forwarded — `web_search` rendering is decided downstream by the
+/// converters).
 fn is_hidden_tool_name(
     name: &str,
     registry: &crate::adapters::responses_to_chat::ToolRegistry,
 ) -> bool {
     let name_lc = name.to_ascii_lowercase();
-    match registry.get(&name_lc) {
-        None => true,
-        Some(ToolKind::ImageAnalysis) => true,
-        Some(_) => false,
-    }
+    registry.get(&name_lc).is_none()
 }
 
 /// The name a client declared for an offered function or custom tool, given
@@ -2860,7 +2491,7 @@ fn client_tool_name(
 
 /// E1: a synthetic `tool`-role chat message keyed to `call_id`, injected into the
 /// repair round so the upstream history stays well-formed (every replayed
-/// tool_call has a matching tool result). Mirrors the web-search/vision tool-result
+/// tool_call has a matching tool result). Mirrors the web-search tool-result
 /// shape.
 fn synthetic_tool_result(call_id: String, content: String) -> ChatMessage {
     ChatMessage {

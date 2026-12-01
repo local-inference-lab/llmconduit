@@ -226,7 +226,7 @@ async fn group_selection_requires_the_same_group_and_exact_resolved_model() {
 }
 
 #[tokio::test]
-async fn plan_includes_each_members_own_context_limit_and_nested_models() {
+async fn plan_includes_each_members_own_context_limit_and_nested_fallbacks() {
     let a = server("a", &[("model", 8192)]).await;
     let b = server("b", &[("model", 4096)]).await;
     let provider_b = RoutingUpstreamProvider::new(
@@ -249,17 +249,12 @@ async fn plan_includes_each_members_own_context_limit_and_nested_models() {
     assert_eq!(
         plan.candidates
             .into_iter()
-            .map(|c| (c.model, c.context_limit))
+            .map(|c| c.context_limit)
             .collect::<Vec<_>>(),
-        vec![
-            ("model".into(), Some(8192)),
-            ("model".into(), Some(4096)),
-            ("backup-model".into(), None)
-        ]
+        vec![Some(8192), Some(4096), None]
     );
     let plan = client.backend_candidate_plan("backup-alias").await;
     assert_eq!(plan.candidates.len(), 1);
-    assert_eq!(plan.candidates[0].model, "backup-model");
     assert_eq!(plan.candidates[0].context_limit, None);
     drain(open(&client, "backup-alias", "b").await).await;
     assert_eq!(hits(&a, "/v1/chat/completions").await, 0);

@@ -1,19 +1,11 @@
 //! Image-URI redaction primitives shared across every logging/echoing surface.
 //!
-//! These are intentionally NOT vision-specific: the inbound request trace
-//! (`http::redact_payload_secrets`), the upstream JSONL request log, the debug
-//! monitor + `/debug/ws` broadcast, and the vision success/error text all route
+//! The inbound request trace (`http::redact_payload_secrets`), the upstream
+//! JSONL request log, and the debug monitor + `/debug/ws` broadcast all route
 //! through the SAME redactor so a `data:` image payload or a signed image URL
 //! cannot leak to any sink (AGENTS.md redact rule). Keeping the URI semantics in
 //! one module means there is exactly one definition of "what is a sensitive URI
 //! run" to audit.
-//!
-//! The vision module re-exports [`redact_image_uris`], [`redact_image_uris_in_value`],
-//! and [`redact_vision_text`] so existing `crate::vision::*` call sites keep
-//! resolving; new code should prefer `crate::redaction::*`.
-
-/// Cap on the redacted vision text snippet that becomes model-visible/logged.
-const VISION_TEXT_REDACT_LIMIT: usize = 4096;
 
 /// URI prefixes that could carry raw image data or a signed image URL, in BOTH
 /// raw and JSON-escaped (`\/`) forms (G4 round-3 #4). Matched case-insensitively
@@ -42,10 +34,9 @@ fn is_uri_run_delimiter(c: char, is_data: bool) -> bool {
 /// every `data:` and `http(s)` URI run — case-insensitive, raw AND JSON-escaped
 /// (`\/`) form, including signed-URL query tokens — with `<redacted uri>`. This
 /// is the one place the URI semantics live; ALL logging/echoing surfaces route
-/// through it (inbound trace, upstream JSONL, debug monitor + `/debug/ws`, and
-/// vision success/error text), so request image bytes / signed URLs cannot leak
-/// to any sink (AGENTS.md redact rule). Does NOT truncate — callers that need a
-/// length cap layer it on (see [`redact_vision_text`]).
+/// through it (inbound trace, upstream JSONL, debug monitor + `/debug/ws`), so
+/// request image bytes / signed URLs cannot leak to any sink (AGENTS.md redact
+/// rule). Does NOT truncate.
 pub fn redact_image_uris(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -130,26 +121,6 @@ pub(crate) fn redact_payload_secrets_in_value(value: &mut serde_json::Value) {
     }
 }
 
-/// Vision text that becomes model-visible or logged — the successful
-/// `VisionOutcome.text` (round-3 #3) and error bodies/messages (review #3,
-/// round-2 #2, round-3 #4): image URIs redacted via [`redact_image_uris`], then
-/// UTF-8-safely capped so only a bounded, image-free, token-free remainder
-/// survives.
-pub fn redact_vision_text(text: &str) -> String {
-    let trimmed = redact_image_uris(text);
-    let trimmed = trimmed.trim();
-    if trimmed.chars().count() > VISION_TEXT_REDACT_LIMIT {
-        let end = trimmed
-            .char_indices()
-            .nth(VISION_TEXT_REDACT_LIMIT)
-            .map(|(idx, _)| idx)
-            .unwrap_or(trimmed.len());
-        format!("{}…[truncated]", &trimmed[..end])
-    } else {
-        trimmed.to_string()
-    }
-}
-
 /// The single authority for "is this object key sensitive" (its value must
 /// never be retained). Used by [`redact_payload_secrets_in_value`].
 fn is_sensitive_payload_key(key: &str) -> bool {
@@ -201,67 +172,36 @@ mod tests {
     }
 
     #[test]
-    fn redact_vision_text_strips_data_uris_and_caps_length() {
-        let body = "error before data:image/png;base64,AAAABBBBCCCC after";
-        let redacted = redact_vision_text(body);
-        assert!(
-            !redacted.contains("AAAABBBBCCCC"),
-            "base64 payload stripped"
-        );
-        assert!(!redacted.contains("data:image"), "data uri stripped");
-        assert!(redacted.contains("<redacted uri>"));
-        assert!(redacted.contains("error before"));
-        assert!(redacted.contains("after"));
-
-        // UTF-8-safe length cap (limit + the truncation marker).
-        let long = "x".repeat(VISION_TEXT_REDACT_LIMIT + 500);
-        let capped = redact_vision_text(&long);
-        assert!(capped.ends_with("…[truncated]"));
-        assert!(
-            capped.chars().count() <= VISION_TEXT_REDACT_LIMIT + "…[truncated]".chars().count()
-        );
-        // Truncation lands on a char boundary even with multi-byte content.
-        let multibyte = "é".repeat(VISION_TEXT_REDACT_LIMIT + 10);
-        let capped_mb = redact_vision_text(&multibyte);
-        assert!(capped_mb.is_char_boundary(capped_mb.len()));
-
-        // A JSON error message embedding a data URL inside quotes is bounded.
-        let json_err = "{\"detail\":\"bad input data:image/jpeg;base64,ZZZZ\"}";
-        let r = redact_vision_text(json_err);
-        assert!(!r.contains("ZZZZ"));
-    }
-
-    #[test]
-    fn redact_vision_text_is_case_insensitive_and_strips_http_image_urls() {
-        // Round-2 #2: uppercase DATA: and http(s) image URLs with signed-URL
-        // query tokens must all be redacted.
+    fn redact_image_uris_is_case_insensitive_and_strips_http_image_urls() {
+        // Uppercase DATA: and http(s) image URLs with signed-URL query tokens
+        // must all be redacted.
         let upper = "oops DATA:IMAGE/PNG;BASE64,SECRETPAYLOAD trailing";
-        let r = redact_vision_text(upper);
+        let r = redact_image_uris(upper);
         assert!(!r.contains("SECRETPAYLOAD"), "uppercase data: stripped");
         assert!(r.contains("<redacted uri>"));
         assert!(r.contains("trailing"));
 
         let signed =
             "fetch failed for https://cdn.example.com/img.png?sig=ABCSECRET123&exp=999 oh no";
-        let r = redact_vision_text(signed);
+        let r = redact_image_uris(signed);
         assert!(!r.contains("ABCSECRET123"), "signed-url token stripped");
         assert!(!r.contains("cdn.example.com"), "image host stripped");
         assert!(r.contains("fetch failed for"));
         assert!(r.contains("oh no"));
 
         let mixed_case_http = "HTTPS://Host/Path?token=ZZZ done";
-        let r = redact_vision_text(mixed_case_http);
+        let r = redact_image_uris(mixed_case_http);
         assert!(!r.contains("ZZZ"), "uppercase https stripped");
         assert!(r.contains("done"));
     }
 
     #[test]
-    fn redact_vision_text_strips_json_escaped_signed_urls() {
-        // Round-3 #4: a raw non-2xx body often contains JSON-escaped slashes
+    fn redact_image_uris_strips_json_escaped_signed_urls() {
+        // A raw non-2xx body often contains JSON-escaped slashes
         // (`https:\/\/...`); the escaped form must be redacted too.
         let escaped =
             r#"{"error":"could not load https:\/\/cdn.example.com\/i.png?sig=ESCAPEDTOKEN&x=1"}"#;
-        let r = redact_vision_text(escaped);
+        let r = redact_image_uris(escaped);
         assert!(
             !r.contains("ESCAPEDTOKEN"),
             "escaped signed-url token stripped"
@@ -275,13 +215,13 @@ mod tests {
 
         // Escaped http (no TLS) too, uppercase scheme.
         let escaped_http = r#"HTTP:\/\/host\/p?tok=ABC end"#;
-        let r = redact_vision_text(escaped_http);
+        let r = redact_image_uris(escaped_http);
         assert!(!r.contains("ABC"), "escaped http token stripped");
         assert!(r.contains("end"));
 
-        // A successful description echoing a data URL is redacted the same way.
+        // Prose echoing a data URL is redacted the same way.
         let success = "Here is your image data:image/png;base64,REALPAYLOAD and analysis.";
-        let r = redact_vision_text(success);
+        let r = redact_image_uris(success);
         assert!(!r.contains("REALPAYLOAD"));
         assert!(r.contains("and analysis."));
     }

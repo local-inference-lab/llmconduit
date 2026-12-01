@@ -531,23 +531,6 @@ fn valid_tag_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.'))
 }
 
-/// E2b: policy for a residual `InputImage` (one the G4 image agent did not
-/// strip — agent inactive/disabled, `tool_choice=="none"`, a `file_id` image,
-/// a non-`user`-role image, or old history) that would otherwise reach a
-/// backend configured with `native_vision: false`. `Placeholder` (the default)
-/// replaces it with an instructive text placeholder so the model self-corrects
-/// instead of the upstream rejecting raw image bytes;
-/// `Reject` fails the turn before dispatch with a 4xx instead. No `Drop`
-/// variant — silently discarding image content with no signal to the model or
-/// client is a defect, not a policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum UnsupportedImagePolicy {
-    #[default]
-    Placeholder,
-    Reject,
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
@@ -605,24 +588,6 @@ pub struct Config {
     /// 10 MiB (raise for very large prompts). Distinct from `max_sse_frame_bytes`,
     /// which bounds the UPSTREAM response read path, not the inbound request.
     pub max_request_body_bytes: usize,
-    /// Master switch for the G4 image agent (vision offload). When `false` the
-    /// strip/cache seam and `analyzeImage` tool injection are skipped entirely
-    /// and images flow to the upstream unchanged.
-    pub image_agent_enabled: bool,
-    /// OpenAI-compatible chat-completions endpoint of the vision backend the
-    /// image agent forwards stripped images to. `None` disables the agent even
-    /// when `image_agent_enabled` is true (no endpoint to call), matching
-    /// claude-relay's "skip without `vision_url`" gate.
-    pub vision_url: Option<Url>,
-    /// Model id sent to the vision backend.
-    pub vision_model: Option<String>,
-    /// Per-session LRU image-cache capacity.
-    pub image_cache_max_size: usize,
-    /// Per-session image-cache TTL (seconds).
-    pub image_cache_ttl_secs: u64,
-    /// Policy applied to a residual image for a profile configured with
-    /// `native_vision: false`. See [`UnsupportedImagePolicy`].
-    pub unsupported_image_policy: UnsupportedImagePolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -839,11 +804,6 @@ pub struct PersistedModelProfile {
     pub roles: Option<RolesConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_family: Option<String>,
-    /// Per-profile override for whether the resolved backend can natively see
-    /// images. `Some(false)` enables image offload or placeholder handling for
-    /// this profile. `Some(true)` and `None` pass images through unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "JsonMap::is_empty")]
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     /// Per-model map from a canonical reasoning-effort level (`none`/`low`/
@@ -887,8 +847,6 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
             #[serde(default)]
             template_family: Option<String>,
             #[serde(default)]
-            native_vision: Option<bool>,
-            #[serde(default)]
             upstream_chat_kwargs: JsonMap<String, JsonValue>,
             #[serde(default)]
             reasoning_effort_map: BTreeMap<String, JsonValue>,
@@ -904,11 +862,10 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
 
         let raw = RawPersistedModelProfile::deserialize(deserializer)?;
         let mut upstream_chat_kwargs = raw.shorthand_upstream_chat_kwargs;
-        // `template_family`/`native_vision`/effort knobs are recognized profile
+        // `template_family`/effort knobs are recognized profile
         // fields, not chat-template shorthand kwargs, so drop any copy the
         // `flatten` swept into the shorthand bucket (they live in typed fields).
         upstream_chat_kwargs.remove("template_family");
-        upstream_chat_kwargs.remove("native_vision");
         upstream_chat_kwargs.remove("reasoning_effort_map");
         upstream_chat_kwargs.remove("reasoning_effort_default");
         upstream_chat_kwargs.remove("reasoning_effort");
@@ -921,7 +878,6 @@ impl<'de> Deserialize<'de> for PersistedModelProfile {
             system_prompt_prefix: raw.system_prompt_prefix,
             roles: raw.roles,
             template_family: raw.template_family,
-            native_vision: raw.native_vision,
             upstream_chat_kwargs,
             reasoning_effort_map: raw.reasoning_effort_map,
             reasoning_effort_default: raw.reasoning_effort_default,
@@ -937,8 +893,6 @@ pub struct ModelProfile {
     pub system_prompt_prefix: Option<String>,
     pub roles: Option<RolesConfig>,
     pub template_family: Option<String>,
-    /// Per-profile native-vision override (G4); see `PersistedModelProfile`.
-    pub native_vision: Option<bool>,
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     /// Per-model reasoning-effort map + default; see `PersistedModelProfile`.
     pub reasoning_effort_map: BTreeMap<String, JsonValue>,
@@ -1075,27 +1029,6 @@ pub struct PersistedConfig {
     /// Bodies larger than this are rejected with HTTP 413. Defaults to 10 MiB.
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
-    /// Master switch for the G4 image agent (vision offload). Off by default so
-    /// the gateway's text-first design is preserved unless explicitly opted in.
-    #[serde(default)]
-    pub image_agent_enabled: bool,
-    /// OpenAI-compatible chat-completions endpoint of the vision backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision_url: Option<String>,
-    /// Model id sent to the vision backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision_model: Option<String>,
-    /// Per-session LRU image-cache capacity.
-    #[serde(default = "default_image_cache_max_size")]
-    pub image_cache_max_size: usize,
-    /// Per-session image-cache TTL (seconds).
-    #[serde(default = "default_image_cache_ttl_secs")]
-    pub image_cache_ttl_secs: u64,
-    /// E2b: policy for a residual image reaching a non-native-vision backend.
-    /// Defaults to `placeholder` (never a silent `drop`) — see
-    /// [`UnsupportedImagePolicy`].
-    #[serde(default = "default_unsupported_image_policy")]
-    pub unsupported_image_policy: UnsupportedImagePolicy,
 }
 
 fn default_bind_addr() -> String {
@@ -1158,23 +1091,6 @@ fn default_max_request_body_bytes() -> usize {
     10 * 1024 * 1024
 }
 
-/// Default per-session image-cache capacity (G4). Generous enough for a normal
-/// multi-image turn while bounding memory.
-fn default_image_cache_max_size() -> usize {
-    100
-}
-
-/// Default per-session image-cache TTL in seconds (G4), matching claude-relay's
-/// 300s default.
-fn default_image_cache_ttl_secs() -> u64 {
-    300
-}
-
-/// Default residual-image policy for explicitly text-only profiles.
-fn default_unsupported_image_policy() -> UnsupportedImagePolicy {
-    UnsupportedImagePolicy::Placeholder
-}
-
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
@@ -1205,12 +1121,6 @@ impl Default for PersistedConfig {
             min_completion_tokens: default_min_completion_tokens(),
             max_sse_frame_bytes: default_max_sse_frame_bytes(),
             max_request_body_bytes: default_max_request_body_bytes(),
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: default_image_cache_max_size(),
-            image_cache_ttl_secs: default_image_cache_ttl_secs(),
-            unsupported_image_policy: default_unsupported_image_policy(),
         }
     }
 }
@@ -1349,12 +1259,6 @@ impl Config {
         let model_profiles =
             resolve_model_profiles(&config.model_profiles, &config.model_profile_templates)?;
         let model_routes = resolve_model_routes(&config.model_routes)?;
-        let vision_url = match trim_nonempty(config.vision_url.as_deref()) {
-            Some(url) => {
-                Some(Url::parse(&url).map_err(|err| format!("invalid vision_url: {err}"))?)
-            }
-            None => None,
-        };
         Ok(Self {
             bind_addr,
             upstream_base_url,
@@ -1407,14 +1311,6 @@ impl Config {
             // Floor at 1 KiB so a misconfigured tiny/zero cap cannot reject every
             // request; the default (10 MiB) is far larger.
             max_request_body_bytes: config.max_request_body_bytes.max(1024),
-            image_agent_enabled: config.image_agent_enabled,
-            vision_url,
-            vision_model: trim_nonempty(config.vision_model.as_deref()),
-            // Floor the capacity at 1 so a misconfigured zero does not make the
-            // cache evict every image immediately and silently disable the agent.
-            image_cache_max_size: config.image_cache_max_size.max(1),
-            image_cache_ttl_secs: config.image_cache_ttl_secs,
-            unsupported_image_policy: config.unsupported_image_policy,
         })
     }
 
@@ -1588,19 +1484,6 @@ impl Config {
         &self.upstream_chat_kwargs
     }
 
-    /// Direct, PROFILE-ONLY `native_vision` lookup for EXACTLY `model` (G4
-    /// round-9 #1). Looks up the profile keyed on `model` and returns its
-    /// (already template-resolved) `native_vision`, with NO `upstream_model`
-    /// remap. This is the ONLY native_vision accessor G4 gating uses: each input
-    /// is already a final backend model (a candidate) or the literal request
-    /// model, so re-applying the `upstream_model` remap would judge a DIFFERENT
-    /// model's profile than the one the provider receives / than the request
-    /// actually carries.
-    pub fn profile_native_vision(&self, model: &str) -> Option<bool> {
-        self.model_profile(model)
-            .and_then(|profile| profile.native_vision)
-    }
-
     pub fn resolve_system_prompt_prefix(&self, request_model: &str) -> Option<String> {
         let upstream_model = self.resolve_upstream_model(request_model);
         self.resolve_system_prompt_prefix_for_resolved_model(request_model, &upstream_model)
@@ -1694,7 +1577,6 @@ struct ResolvedModelProfile {
     system_prompt_prefixes: Vec<String>,
     roles: Option<RolesConfig>,
     template_family: Option<String>,
-    native_vision: Option<bool>,
     upstream_chat_kwargs: JsonMap<String, JsonValue>,
     reasoning_effort_map: BTreeMap<String, JsonValue>,
     reasoning_effort_default: Option<String>,
@@ -1709,7 +1591,6 @@ impl ResolvedModelProfile {
             system_prompt_prefix: join_prompt_prefixes(self.system_prompt_prefixes),
             roles: self.roles,
             template_family: normalize_template_family(self.template_family.as_deref()),
-            native_vision: self.native_vision,
             upstream_chat_kwargs: self.upstream_chat_kwargs,
             reasoning_effort_map: self.reasoning_effort_map,
             reasoning_effort_default: self.reasoning_effort_default,
@@ -1909,9 +1790,6 @@ fn merge_resolved_model_profile(
     if source.template_family.is_some() {
         destination.template_family = source.template_family;
     }
-    if source.native_vision.is_some() {
-        destination.native_vision = source.native_vision;
-    }
     if source.roles.is_some() {
         destination.roles = source.roles;
     }
@@ -1951,9 +1829,6 @@ fn merge_persisted_model_profile(
     }
     if let Some(template_family) = trim_nonempty(source.template_family.as_deref()) {
         destination.template_family = Some(template_family);
-    }
-    if source.native_vision.is_some() {
-        destination.native_vision = source.native_vision;
     }
     if source.roles.is_some() {
         destination.roles.clone_from(&source.roles);
@@ -2326,41 +2201,6 @@ fn apply_env_overrides(config: &mut PersistedConfig) {
     {
         config.max_request_body_bytes = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_IMAGE_AGENT_ENABLED")
-        && let Ok(parsed) = value.trim().parse::<bool>()
-    {
-        config.image_agent_enabled = parsed;
-    }
-    if let Ok(value) = env::var("LLMCONDUIT_VISION_URL")
-        && !value.trim().is_empty()
-    {
-        config.vision_url = Some(value);
-    }
-    if let Ok(value) = env::var("LLMCONDUIT_VISION_MODEL")
-        && !value.trim().is_empty()
-    {
-        config.vision_model = Some(value);
-    }
-    if let Ok(value) = env::var("LLMCONDUIT_IMAGE_CACHE_MAX_SIZE")
-        && let Ok(parsed) = value.trim().parse::<usize>()
-        && parsed >= 1
-    {
-        config.image_cache_max_size = parsed;
-    }
-    if let Ok(value) = env::var("LLMCONDUIT_IMAGE_CACHE_TTL_SECS")
-        && let Ok(parsed) = value.trim().parse::<u64>()
-    {
-        config.image_cache_ttl_secs = parsed;
-    }
-    if let Ok(value) = env::var("LLMCONDUIT_UNSUPPORTED_IMAGE_POLICY") {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "placeholder" => config.unsupported_image_policy = UnsupportedImagePolicy::Placeholder,
-            "reject" => config.unsupported_image_policy = UnsupportedImagePolicy::Reject,
-            // Unrecognized value: ignore rather than silently defaulting to a
-            // DIFFERENT policy than a typo'd env var probably intended.
-            _ => {}
-        }
-    }
 }
 
 pub fn merge_json_maps(
@@ -2390,7 +2230,6 @@ mod tests {
     use super::PersistedModelProfile;
     use super::PersistedUpstream;
     use super::RolesConfig;
-    use super::UnsupportedImagePolicy;
     use super::apply_env_overrides;
     use super::default_config_path;
     use super::load_persisted_config;
@@ -2894,77 +2733,6 @@ model_profiles:
     }
 
     #[test]
-    fn unsupported_image_policy_defaults_to_placeholder_when_omitted() {
-        // `#[serde(default = "default_unsupported_image_policy")]` must fill in
-        // `Placeholder` for a config file written before E2b existed.
-        let parsed: PersistedConfig =
-            serde_yaml::from_str("upstream_base_url: http://127.0.0.1:8000/v1\n").expect("yaml");
-        assert_eq!(
-            parsed.unsupported_image_policy,
-            UnsupportedImagePolicy::Placeholder
-        );
-        let resolved = Config::from_persisted(&parsed).expect("config");
-        assert_eq!(
-            resolved.unsupported_image_policy,
-            UnsupportedImagePolicy::Placeholder
-        );
-    }
-
-    #[test]
-    fn unsupported_image_policy_parses_and_serializes_snake_case() {
-        let parsed: PersistedConfig =
-            serde_yaml::from_str("unsupported_image_policy: reject\n").expect("yaml");
-        assert_eq!(
-            parsed.unsupported_image_policy,
-            UnsupportedImagePolicy::Reject
-        );
-        let yaml = serde_yaml::to_string(&parsed).expect("serialize");
-        assert!(
-            yaml.contains("unsupported_image_policy: reject"),
-            "expected snake_case `reject`, got: {yaml}"
-        );
-    }
-
-    #[test]
-    fn apply_env_overrides_unsupported_image_policy_reject() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        unsafe {
-            std::env::set_var("LLMCONDUIT_UNSUPPORTED_IMAGE_POLICY", "Reject");
-        }
-        let mut config = PersistedConfig::default();
-        apply_env_overrides(&mut config);
-        assert_eq!(
-            config.unsupported_image_policy,
-            UnsupportedImagePolicy::Reject
-        );
-        unsafe {
-            std::env::remove_var("LLMCONDUIT_UNSUPPORTED_IMAGE_POLICY");
-        };
-    }
-
-    #[test]
-    fn apply_env_overrides_unsupported_image_policy_ignores_unrecognized_value() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        unsafe {
-            std::env::set_var("LLMCONDUIT_UNSUPPORTED_IMAGE_POLICY", "bogus");
-        }
-        let mut config = PersistedConfig {
-            unsupported_image_policy: UnsupportedImagePolicy::Reject,
-            ..PersistedConfig::default()
-        };
-        apply_env_overrides(&mut config);
-        // A typo'd value must not silently coerce to the OTHER policy — left
-        // unchanged rather than guessing which one was intended.
-        assert_eq!(
-            config.unsupported_image_policy,
-            UnsupportedImagePolicy::Reject
-        );
-        unsafe {
-            std::env::remove_var("LLMCONDUIT_UNSUPPORTED_IMAGE_POLICY");
-        };
-    }
-
-    #[test]
     fn apply_env_overrides_upstream_failure_cooldown() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         unsafe {
@@ -3010,7 +2778,6 @@ model_profiles:
                         JsonValue::Bool(true),
                     )]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3028,7 +2795,6 @@ model_profiles:
                         }),
                     )]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3044,12 +2810,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         };
@@ -3098,7 +2858,6 @@ model_profiles:
                         }),
                     )]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3114,12 +2873,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -3162,7 +2915,6 @@ model_profiles:
     fn profile_with_family(family: &str) -> PersistedModelProfile {
         PersistedModelProfile {
             template_family: Some(family.to_string()),
-            native_vision: None,
             ..PersistedModelProfile::default()
         }
     }
@@ -3276,7 +3028,6 @@ model_profiles:
                         ),
                     ]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3292,12 +3043,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -3350,7 +3095,6 @@ model_profiles:
                         }),
                     )]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3366,12 +3110,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -3436,7 +3174,6 @@ model_profiles:
                             }),
                         )]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3453,7 +3190,6 @@ model_profiles:
                             }),
                         )]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3470,12 +3206,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -3542,7 +3272,6 @@ model_profiles:
                             JsonValue::Bool(true),
                         )]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3557,7 +3286,6 @@ model_profiles:
                             JsonValue::Bool(false),
                         )]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3574,12 +3302,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -3612,7 +3334,6 @@ model_profiles:
                     system_prompt_prefix: Some("Profile prefix.".to_string()),
                     upstream_chat_kwargs: JsonMap::new(),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3661,7 +3382,6 @@ model_profiles:
                             ),
                         ]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3689,7 +3409,6 @@ model_profiles:
                             ),
                         ]),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3718,7 +3437,6 @@ model_profiles:
                         ),
                     ]),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3818,7 +3536,6 @@ model_profiles:
                     system_prompt_prefix: None,
                     upstream_chat_kwargs: JsonMap::new(),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3841,7 +3558,6 @@ model_profiles:
                         system_prompt_prefix: None,
                         upstream_chat_kwargs: JsonMap::new(),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3853,7 +3569,6 @@ model_profiles:
                         system_prompt_prefix: None,
                         upstream_chat_kwargs: JsonMap::new(),
                         template_family: None,
-                        native_vision: None,
                         ..Default::default()
                     },
                 ),
@@ -3866,7 +3581,6 @@ model_profiles:
                     system_prompt_prefix: None,
                     upstream_chat_kwargs: JsonMap::new(),
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -3969,12 +3683,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })
@@ -4013,7 +3721,6 @@ model_profiles:
                     upstream_chat_kwargs: JsonMap::new(),
                     system_prompt_prefix: None,
                     template_family: None,
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -4029,12 +3736,6 @@ model_profiles:
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
             model_routes: OrderedModelRoutes::default(),
             template_family: None,
         })

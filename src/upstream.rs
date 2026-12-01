@@ -55,31 +55,24 @@ pub struct UpstreamModelEntry {
 
 pub(crate) const MODEL_CATALOG_TTL: Duration = Duration::from_secs(1);
 
-/// One pre-first-chunk serving backend: its FINAL model id (after any
-/// routing/route/exposed-alias + per-provider `upstream_model` rewrite — no
-/// further remap) and the context-window length the upstream reports for it,
-/// for G3 pre-flight budgeting (T9). `context_limit: None` ⇒ the upstream did
-/// not report a window for this model (budgeting no-ops for it).
+/// One pre-first-chunk serving backend: the context-window length the upstream
+/// reports for the model it would serve, for pre-flight budgeting.
+/// `context_limit: None` ⇒ the upstream did not report a window for this model
+/// (budgeting no-ops for it).
 #[derive(Debug, Clone)]
 pub struct BackendCandidate {
-    pub model: String,
     pub context_limit: Option<i64>,
 }
 
 /// Typed backend-candidate plan: the routing/failover layer's answer to "which
-/// backend models could serve this request pre-first-chunk, and what context
-/// window does each report?" G4 native-vision gating consumes the candidate
-/// MODELS instead of re-deriving the set in the engine (T2); G3 pre-flight
-/// budgeting consumes the candidate CONTEXT LIMITS (conservative MIN — the
-/// strictest window across the failover chain — so a failover to a smaller
-/// model cannot overflow; unknown ⇒ no-op) instead of budgeting against the
-/// pre-routing `resolved_model` (T9). The `genuine` signal — whether the
-/// request model truly resolved vs. fell back to a catalog default — is
-/// ENGINE-side (a byproduct of `normalize_upstream_model`, not a re-derived
-/// ladder; see `backend_is_native_vision`).
+/// backends could serve this request pre-first-chunk, and what context window
+/// does each report?" Pre-flight budgeting consumes the candidate CONTEXT
+/// LIMITS (conservative MIN — the strictest window across the failover chain —
+/// so a failover to a smaller model cannot overflow; unknown ⇒ no-op) instead
+/// of budgeting against the pre-routing `resolved_model`.
 ///
-/// Empty `candidates` means the candidate set is unknown. Image handling then
-/// defaults to passthrough, while context budgeting no-ops.
+/// Empty `candidates` means the candidate set is unknown; context budgeting
+/// then no-ops.
 #[derive(Debug, Clone)]
 pub struct BackendCandidatePlan {
     pub candidates: Vec<BackendCandidate>,
@@ -127,40 +120,16 @@ pub trait UpstreamClient: Send + Sync {
         collect_supported_model_catalog(response).await
     }
 
-    /// Every backend model `requested_model` could ACTUALLY be served by
-    /// pre-first-chunk, after any routing/route/exposed-alias + per-provider
-    /// `upstream_model` rewrite (G4 review #2 + round-2 #1). This enumerates the
-    /// full candidate set — the primary AND all eligible failover providers (and
-    /// the routing target) — because failover happens before the first chunk, so
-    /// the model that ultimately serves may be any of them. Image passthrough is
-    /// disabled if any candidate explicitly sets `native_vision: false`.
-    ///
-    /// Default impl: thin projection over
-    /// [`backend_candidate_plan`](Self::backend_candidate_plan) — the single
-    /// source of truth since T2. A single-provider passthrough sends the request
-    /// model unchanged, so the only candidate is `requested_model` itself.
-    async fn candidate_backend_models(&self, requested_model: &str) -> Vec<String> {
-        self.backend_candidate_plan(requested_model)
-            .await
-            .candidates
-            .into_iter()
-            .map(|candidate| candidate.model)
-            .collect()
-    }
-
     /// Typed backend-candidate plan for `requested_model` — the routing/failover
-    /// layer's candidate set (model + per-candidate context limit) for G4
-    /// native-vision gating (T2) and G3 pre-flight budgeting (T9). The `genuine`
-    /// signal is engine-side; this method returns only `candidates`.
+    /// layer's candidate set (per-candidate context limit) for pre-flight
+    /// budgeting.
     ///
-    /// Default impl: a single-provider passthrough sends the request model
-    /// unchanged, so the only candidate is `requested_model` itself with no
-    /// known context limit (budgeting no-ops). Routing/failover clients override
-    /// to fold in the failover chain + per-provider context limits.
-    async fn backend_candidate_plan(&self, requested_model: &str) -> BackendCandidatePlan {
+    /// Default impl: a single-provider passthrough has exactly one candidate
+    /// with no known context limit (budgeting no-ops). Routing/failover clients
+    /// override to fold in the failover chain + per-provider context limits.
+    async fn backend_candidate_plan(&self, _requested_model: &str) -> BackendCandidatePlan {
         BackendCandidatePlan {
             candidates: vec![BackendCandidate {
-                model: requested_model.to_string(),
                 context_limit: None,
             }],
         }
@@ -287,15 +256,6 @@ impl RoutingUpstreamProvider {
     pub fn with_load_balance_group(mut self, group: Option<String>) -> Self {
         self.load_balance_group = group;
         self
-    }
-
-    /// The effective backend model of one of this routing provider's nested
-    /// failover providers (its `upstream_model` rewrite, if any). Used by G4
-    /// native-vision gating for an exposed-alias/fallback target that serves from
-    /// exactly one provider. `None` when the index is out of range or the
-    /// provider sends the request model through unchanged.
-    fn failover_provider_model(&self, failover_provider_index: usize) -> Option<String> {
-        self.client.provider_upstream_model(failover_provider_index)
     }
 }
 
@@ -491,13 +451,12 @@ impl UpstreamRequestLogger {
     }
 
     async fn log(&self, request: &ChatCompletionRequest) -> std::io::Result<()> {
-        // G4 round-4 #3: the JSONL request log is written to DISK and would
-        // otherwise serialize raw `data:` image bytes / signed `image_url`s for
-        // native-vision-passthrough / disabled-agent / missing-url /
-        // tool_choice:"none" image requests (any path that does NOT strip). The
-        // common no-image request serializes directly (format unchanged); only
-        // when the serialized bytes contain an image-URI marker do we re-redact
-        // via a CLONED JSON value through the shared redactor, so the on-disk log
+        // The JSONL request log is written to DISK and would otherwise
+        // serialize raw `data:` image bytes / signed `image_url`s for image
+        // requests, which are forwarded to the upstream as sent. The common
+        // no-image request serializes directly (format unchanged); only when
+        // the serialized bytes contain an image-URI marker do we re-redact via
+        // a CLONED JSON value through the shared redactor, so the on-disk log
         // never carries request image content.
         let mut payload = serde_json::to_vec(request).map_err(std::io::Error::other)?;
         if bytes_contain_image_uri(&payload) {
@@ -922,15 +881,6 @@ impl FailoverUpstreamClient {
             cooldown,
             states: Arc::new(Mutex::new(states)),
         }
-    }
-
-    /// The configured `upstream_model` rewrite of provider `index`, if any.
-    /// `None` when out of range or the provider sends the request model
-    /// unchanged. Used by G4 native-vision gating (round-2 #1).
-    fn provider_upstream_model(&self, index: usize) -> Option<String> {
-        self.providers
-            .get(index)
-            .and_then(|provider| provider.upstream_model.clone())
     }
 
     fn available_provider_indices(&self) -> Vec<usize> {
@@ -1859,24 +1809,15 @@ impl UpstreamClient for FailoverUpstreamClient {
             .await
     }
 
-    /// Typed plan: a failover chain's candidate set is each provider's
-    /// effective model — its `upstream_model` rewrite (matching
-    /// `request_for_provider`) or the request model when it sends through
-    /// unchanged (G4 round-2 #1). We enumerate ALL providers (not just
-    /// currently-available ones): cooldown is transient, so a fallback that is
-    /// non-native must still force strip+offload. Context limits are `None`
-    /// (a failover chain does not load per-provider `/v1/models` catalogs, so
-    /// G3 budgeting no-ops — matching pre-T9 behavior). `candidate_backend_models`
-    /// (trait default) projects from this.
-    async fn backend_candidate_plan(&self, requested_model: &str) -> BackendCandidatePlan {
+    /// Typed plan: a failover chain has one candidate per provider. ALL
+    /// providers are enumerated (not just currently-available ones): cooldown is
+    /// transient. Context limits are `None` (a failover chain does not load
+    /// per-provider `/v1/models` catalogs, so budgeting no-ops).
+    async fn backend_candidate_plan(&self, _requested_model: &str) -> BackendCandidatePlan {
         let candidates = self
             .providers
             .iter()
-            .map(|provider| BackendCandidate {
-                model: provider
-                    .upstream_model
-                    .clone()
-                    .unwrap_or_else(|| requested_model.to_string()),
+            .map(|_| BackendCandidate {
                 context_limit: None,
             })
             .collect();
@@ -1909,8 +1850,7 @@ impl UpstreamClient for RoutingUpstreamClient {
             };
         };
         let candidates = match resolution {
-            RoutingResolution::Route { model_id, .. } => vec![BackendCandidate {
-                model: model_id,
+            RoutingResolution::Route { .. } => vec![BackendCandidate {
                 context_limit: None,
             }],
             RoutingResolution::Catalog(candidate) => {
@@ -1926,12 +1866,12 @@ impl UpstreamClient for RoutingUpstreamClient {
                             candidates.extend(
                                 provider
                                     .client
-                                    .candidate_backend_models(&candidate.model_id)
+                                    .backend_candidate_plan(&candidate.model_id)
                                     .await
+                                    .candidates
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(index, model)| BackendCandidate {
-                                        model,
+                                    .map(|(index, _)| BackendCandidate {
                                         // Only the primary's own catalog establishes its context limit.
                                         context_limit: (index == 0)
                                             .then_some(primary_limit)
@@ -1939,13 +1879,8 @@ impl UpstreamClient for RoutingUpstreamClient {
                                     }),
                             );
                         }
-                        RoutingModelTarget::Fallback {
-                            failover_provider_index,
-                        } => {
+                        RoutingModelTarget::Fallback { .. } => {
                             candidates.push(BackendCandidate {
-                                model: provider
-                                    .failover_provider_model(failover_provider_index)
-                                    .unwrap_or(candidate.model_id),
                                 context_limit: None,
                             });
                         }
@@ -3476,12 +3411,11 @@ fn truncate_for_error(s: &str, max: usize) -> String {
 }
 
 /// Redact image `data:`/signed URLs from an upstream RESPONSE error body, then
-/// truncate it for an `AppError`/log message (G4 round-9 #2). A provider that
-/// echoes a native-vision-passthrough / disabled-agent image request can mirror
-/// the submitted `data:` bytes or a signed image URL back in its 4xx/5xx body;
-/// without this they would leak through `response.failed` and failover logs
-/// (AGENTS.md redact rule). Redaction runs BEFORE truncation so a split image
-/// URI cannot survive at the truncation boundary.
+/// truncate it for an `AppError`/log message. A provider that echoes an image
+/// request can mirror the submitted `data:` bytes or a signed image URL back in
+/// its 4xx/5xx body; without this they would leak through `response.failed`
+/// and failover logs (AGENTS.md redact rule). Redaction runs BEFORE truncation
+/// so a split image URI cannot survive at the truncation boundary.
 fn redact_and_truncate_error_body(body: &str, max: usize) -> String {
     truncate_for_error(&crate::redaction::redact_image_uris(body), max)
 }

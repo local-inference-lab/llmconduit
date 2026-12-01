@@ -581,7 +581,7 @@ fn chat_assistant_text_reasoning_and_calls_round_trip_in_one_message() {
 
 #[test]
 fn responses_reasoning_flushes_before_non_assistant_messages_and_tool_outputs() {
-    use llmconduit::adapters::responses_to_chat::lower_request_with_image_agent_and_roles;
+    use llmconduit::adapters::responses_to_chat::lower_request_with_roles;
     use llmconduit::config::RolesConfig;
     use llmconduit::models::responses::ResponsesRequest;
 
@@ -606,8 +606,7 @@ fn responses_reasoning_flushes_before_non_assistant_messages_and_tool_outputs() 
         let accepting_roles: RolesConfig = serde_json::from_value(json!({"*": {}})).unwrap();
         for roles in [None, Some(accepting_roles)] {
             let lowered =
-                lower_request_with_image_agent_and_roles(&request, vec![], false, roles.as_ref())
-                    .expect("lower");
+                lower_request_with_roles(&request, vec![], roles.as_ref()).expect("lower");
             assert_eq!(lowered.messages.len(), 4, "boundary {boundary}");
             assert_eq!(lowered.messages[1].role, "assistant");
             assert_eq!(lowered.messages[1].content, None);

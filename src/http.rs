@@ -872,7 +872,7 @@ async fn post_responses(
     Json(request): Json<ResponsesRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
-    let served = gateway.resolve_request_model(&request.model).await?.0;
+    let served = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
     let stream = gateway.stream_responses(request).await?;
     let response = if wants_stream {
@@ -1090,17 +1090,13 @@ async fn handle_count_tokens(
 
     let original_model = request.model.clone();
     let responses_request = anthropic_to_responses::convert_request(request)?;
-    let resolved_model = gateway.resolve_request_model(&original_model).await?.0;
+    let resolved_model = gateway.resolve_request_model(&original_model).await?;
     let responses_request = gateway.apply_system_prompt_prefix(responses_request, &resolved_model);
     let roles = gateway
         .config()
         .resolve_roles_config_for_resolved_model(&original_model, &resolved_model);
-    let lowered = responses_to_chat::lower_request_with_image_agent_and_roles(
-        &responses_request,
-        Vec::new(),
-        false,
-        roles,
-    )?;
+    let lowered =
+        responses_to_chat::lower_request_with_roles(&responses_request, Vec::new(), roles)?;
     let client_chat_template_kwargs = responses_request
         .extra_body
         .get("chat_template_kwargs")
@@ -1153,7 +1149,7 @@ async fn post_chat_completions(
     Json(request): Json<ChatCompletionRequest>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
-    let model = gateway.resolve_request_model(&request.model).await?.0;
+    let model = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
     let include_usage = request
         .stream_options
@@ -1186,7 +1182,7 @@ async fn post_completions(
             Some(Value::String(model)) => model.as_str(),
             Some(_) => return Err(AppError::bad_request("model must be a string")),
         };
-        let model = gateway.resolve_request_model(requested).await?.0;
+        let model = gateway.resolve_request_model(requested).await?;
         object.insert("model".into(), Value::String(model));
         Bytes::from(
             serde_json::to_vec(&request).map_err(|err| AppError::internal(err.to_string()))?,
@@ -1206,7 +1202,7 @@ async fn handle_post_messages(
     request: AnthropicRequest,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
-    let model = gateway.resolve_request_model(&request.model).await?.0;
+    let model = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
     let suppress_reasoning = !matches!(
         request.thinking.as_ref(),

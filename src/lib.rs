@@ -22,7 +22,6 @@ pub(crate) mod sse_guard;
 pub(crate) mod test_alloc_probe;
 pub(crate) mod tool_delta_gate;
 pub mod upstream;
-pub mod vision;
 
 /// Build provenance, embedded at compile time by `build.rs`: git short commit,
 /// working-tree dirty flag, and UTC build timestamp. Surfaced in `--version`
@@ -58,8 +57,6 @@ use crate::upstream::ReqwestUpstreamClient;
 use crate::upstream::RouteUpstreamProvider;
 use crate::upstream::RoutingUpstreamClient;
 use crate::upstream::RoutingUpstreamProvider;
-use crate::vision::ImageCache;
-use crate::vision::ReqwestVisionClient;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -244,25 +241,9 @@ pub(crate) fn build_app_generation(
             ))
         }
     };
-    let search = Arc::new(BraveSearchClient::new(http_client.clone(), config.clone()));
-    // G4 image agent: a vision client + a shared per-session image cache. The
-    // cache is constructed once and shared so the strip seam (in
-    // `stream_responses`) and the executor (`run_image_analysis`) see the same
-    // store. Construction is unconditional and cheap; gating happens per-turn.
-    let vision: Arc<dyn crate::vision::VisionClient> =
-        Arc::new(ReqwestVisionClient::new(http_client, &config));
-    let image_cache = Arc::new(ImageCache::from_config(&config));
+    let search = Arc::new(BraveSearchClient::new(http_client, config.clone()));
 
-    let gateway = Gateway::new(
-        config,
-        replay_store,
-        upstream,
-        search,
-        vision,
-        image_cache,
-        monitor,
-        raw_output,
-    );
+    let gateway = Gateway::new(config, replay_store, upstream, search, monitor, raw_output);
     let gateway = Arc::new(match previous {
         Some(previous) => gateway.with_runtime_state_from(previous),
         None => gateway,

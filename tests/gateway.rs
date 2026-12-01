@@ -5,7 +5,6 @@ use futures::StreamExt;
 use futures::stream;
 use llmconduit::config::Config;
 use llmconduit::config::FallbackUpstreamConfig;
-use llmconduit::config::UnsupportedImagePolicy;
 use llmconduit::config::UpstreamConfig;
 use llmconduit::engine::Gateway;
 use llmconduit::models::chat::ChatChunkChoice;
@@ -693,12 +692,6 @@ async fn uses_configured_upstream_model_override() {
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
         },
     );
 
@@ -781,12 +774,6 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
         },
     );
 
@@ -853,20 +840,20 @@ async fn model_catalog_refresh_expires_after_one_second() {
 
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
-        ("model-before".to_string(), false)
+        "model-before"
     );
     upstream.set_supported_models(["model-after"]).await;
     tokio::time::advance(std::time::Duration::from_millis(999)).await;
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
-        ("model-before".to_string(), false)
+        "model-before"
     );
     assert_eq!(upstream.supported_model_queries().await, 1);
 
     tokio::time::advance(std::time::Duration::from_millis(1)).await;
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
-        ("model-after".to_string(), false)
+        "model-after"
     );
     assert!(gateway.resolve_request_model("model-before").await.is_err());
     assert_eq!(upstream.supported_model_queries().await, 2);
@@ -993,14 +980,13 @@ async fn assert_model_catalog_refresh(routing: bool, refresh_models: bool) {
                 .upstream_client()
                 .backend_candidate_plan(model)
                 .await;
-            assert_eq!(plan.candidates[0].model, model);
             assert_eq!(plan.candidates[0].context_limit, Some(context_limit));
         }
     }
     assert!(gateway.resolve_request_model("model-before").await.is_err());
     assert_eq!(
         gateway.resolve_request_model("").await.unwrap(),
-        ("model-after".to_string(), false)
+        "model-after"
     );
 }
 
@@ -1309,12 +1295,6 @@ async fn forwards_configured_upstream_chat_kwargs() {
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
         },
     );
 
@@ -1367,7 +1347,6 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
                             "preserve_thinking": true
                         }),
                     )]),
-                    native_vision: None,
                     ..Default::default()
                 },
             )]),
@@ -1385,12 +1364,6 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
             max_request_body_bytes: 10 * 1024 * 1024,
-            image_agent_enabled: false,
-            vision_url: None,
-            vision_model: None,
-            image_cache_max_size: 100,
-            image_cache_ttl_secs: 300,
-            unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
         },
     );
 
@@ -1424,7 +1397,6 @@ async fn prepends_profile_system_prompt_prefix_for_responses_requests() {
             upstream_model: None,
             system_prompt_prefix: Some("Profile prefix.".to_string()),
             upstream_chat_kwargs: JsonMap::new(),
-            native_vision: None,
             ..Default::default()
         },
     )]);
@@ -1757,8 +1729,7 @@ async fn web_search_continuation_round_relaxes_forced_tool_choice() {
 #[tokio::test]
 async fn web_search_round_ceiling_terminates_loop() {
     // U5: a model that re-requests `web_search` every round must hit the round
-    // ceiling and error out rather than loop forever — mirroring
-    // `image_agent_round_ceiling_terminates_loop`. Queue far more forced
+    // ceiling and error out rather than loop forever. Queue far more forced
     // web_search rounds than the configured limit; the loop must terminate at
     // the effective limit (default `max_web_search_rounds: 5`) and the upstream
     // must be called a BOUNDED number of times (==5), proving finiteness.
@@ -2569,12 +2540,6 @@ async fn proxies_models_endpoint_with_etag() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
     let app = llmconduit::build_app(config);
     let response = app
@@ -2646,12 +2611,6 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
     let app = llmconduit::build_app(config);
     let response = app
@@ -2729,12 +2688,6 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
     let app = llmconduit::build_app(config);
     let response = app
@@ -2815,12 +2768,6 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
     let app = llmconduit::build_app(config);
     let response = app
@@ -2906,12 +2853,6 @@ async fn proxies_completions_endpoint_passthrough() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
     let app = llmconduit::build_app(config);
     let response = app
@@ -3916,17 +3857,11 @@ async fn merges_multiple_tool_calls_into_single_upstream_assistant_message() {
 /// drive the engine with a parking mock.
 fn test_gateway_with_upstream_client(upstream: Arc<dyn UpstreamClient>) -> Arc<Gateway> {
     let config = test_config();
-    let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
-        llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
-    );
-    let image_cache = Arc::new(llmconduit::vision::ImageCache::from_config(&config));
     Arc::new(Gateway::new(
         config,
         ReplayStore::new(1000),
         upstream,
         Arc::new(MockSearch::default()),
-        vision,
-        image_cache,
         MonitorHub::new(128),
         None,
     ))
@@ -4209,21 +4144,11 @@ fn test_gateway_with_config_and_raw_output(
     upstream.set_finalization_policies(
         llmconduit::upstream::BackendFinalizationPolicies::from_config(&config),
     );
-    // Non-image-agent tests get a no-op vision client; the cache is built from
-    // config and never activated unless `image_agent_enabled` + `vision_url`.
-    // A real (never-called) `ReqwestVisionClient` keeps this builder independent
-    // of the `MockVisionClient`, which now lives with the image-agent suite.
-    let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
-        llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
-    );
-    let image_cache = Arc::new(llmconduit::vision::ImageCache::from_config(&config));
     Arc::new(Gateway::new(
         config,
         ReplayStore::new(1000),
         Arc::new(upstream),
         Arc::new(search),
-        vision,
-        image_cache,
         MonitorHub::new(128),
         raw_output,
     ))
@@ -4257,12 +4182,6 @@ fn test_config() -> Config {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     }
 }
 
@@ -5247,7 +5166,6 @@ async fn chat_completions_fails_over_and_skips_primary_during_cooldown() {
                     "shared": "model"
                 }),
             )]),
-            native_vision: None,
             ..Default::default()
         },
     )]);
@@ -5456,21 +5374,7 @@ async fn chat_completions_preserves_multimodal_content_parts() {
     upstream
         .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
         .await;
-    // E2b: this test proves multimodal CONTENT-PART SHAPES survive canonical
-    // round-tripping unchanged (image_url/input_audio/file), which is only
-    // true when the backend is native-vision -- a non-native backend now
-    // degrades the image part to a text placeholder (the whole point of E2b;
-    // covered by its own dedicated tests). Force `native_vision: true` here so
-    // this test keeps proving adapter fidelity, not image-degradation policy.
-    let mut config = test_config();
-    config.model_profiles = std::collections::BTreeMap::from([(
-        "glm-5.1".to_string(),
-        llmconduit::config::ModelProfile {
-            native_vision: Some(true),
-            ..Default::default()
-        },
-    )]);
-    let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
     let body = json!({
@@ -5869,7 +5773,6 @@ async fn chat_completions_prepends_profile_system_prompt_prefix() {
             upstream_model: None,
             system_prompt_prefix: Some("Profile prefix.".to_string()),
             upstream_chat_kwargs: JsonMap::new(),
-            native_vision: None,
             ..Default::default()
         },
     )]);
@@ -6120,22 +6023,7 @@ async fn anthropic_messages_preserves_image_content_parts() {
     upstream
         .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
         .await;
-    // E2b: this test proves Anthropic image-source SHAPES (base64/url/file)
-    // all survive canonical round-tripping to `image_url`/`file_id` chat
-    // parts, which is only true on a native-vision backend -- a non-native
-    // backend now degrades every one of these to a text placeholder (the
-    // whole point of E2b; covered by its own dedicated tests). Force
-    // `native_vision: true` so this test keeps proving adapter fidelity, not
-    // image-degradation policy.
-    let mut config = test_config();
-    config.model_profiles = std::collections::BTreeMap::from([(
-        "claude-3-5-sonnet-20241022".to_string(),
-        llmconduit::config::ModelProfile {
-            native_vision: Some(true),
-            ..Default::default()
-        },
-    )]);
-    let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
     let body = serde_json::json!({
@@ -6569,7 +6457,6 @@ async fn anthropic_messages_prepends_profile_system_prompt_prefix() {
             upstream_model: None,
             system_prompt_prefix: Some("Profile prefix.".to_string()),
             upstream_chat_kwargs: JsonMap::new(),
-            native_vision: None,
             ..Default::default()
         },
     )]);
@@ -6880,21 +6767,7 @@ async fn responses_preserves_multimodal_input_parts() {
     upstream
         .push_response(vec![Ok(content_chunk("chat-1", "ok"))])
         .await;
-    // E2b: this test proves canonical `input_image`/`input_file`/`input_audio`
-    // parts survive lowering to the upstream chat payload unchanged, which is
-    // only true on a native-vision backend -- a non-native backend now
-    // degrades the image part to a text placeholder (the whole point of E2b;
-    // covered by its own dedicated tests). Force `native_vision: true` so this
-    // test keeps proving lowering fidelity, not image-degradation policy.
-    let mut config = test_config();
-    config.model_profiles = std::collections::BTreeMap::from([(
-        "glm-5.1".to_string(),
-        llmconduit::config::ModelProfile {
-            native_vision: Some(true),
-            ..Default::default()
-        },
-    )]);
-    let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
     let body = serde_json::json!({
@@ -6980,22 +6853,7 @@ async fn anthropic_messages_converts_tool_result_history() {
     upstream
         .push_response(vec![Ok(content_chunk("chat-2", "It's 72°F in Seattle."))])
         .await;
-    // E2b: this test's tool_result carries an image (radar.png) and proves it
-    // converts to a `FunctionCallOutput` + separate image message, which is
-    // only forwarded byte-for-byte on a native-vision backend -- a non-native
-    // backend now degrades it to a text placeholder (the exact "tool-output
-    // image" shape E2b targets; covered by its own dedicated tests). Force
-    // `native_vision: true` so this test keeps proving the tool_result/image
-    // conversion shape, not image-degradation policy.
-    let mut config = test_config();
-    config.model_profiles = std::collections::BTreeMap::from([(
-        "claude-3-5-sonnet-20241022".to_string(),
-        llmconduit::config::ModelProfile {
-            native_vision: Some(true),
-            ..Default::default()
-        },
-    )]);
-    let gateway = test_gateway_with_config(upstream.clone(), MockSearch::default(), config);
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
     let app = llmconduit::build_app_from_gateway(gateway);
 
     let body = serde_json::json!({
@@ -7418,28 +7276,12 @@ async fn cancels_mid_stream_when_client_disconnects() {
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
         max_request_body_bytes: 10 * 1024 * 1024,
-        image_agent_enabled: false,
-        vision_url: None,
-        vision_model: None,
-        image_cache_max_size: 100,
-        image_cache_ttl_secs: 300,
-        unsupported_image_policy: UnsupportedImagePolicy::Placeholder,
     };
-    // The image agent is off here, so the vision client is inert; a real
-    // `ReqwestVisionClient` that is never called satisfies the constructor
-    // (the `MockVisionClient` now lives with the image-agent suite in
-    // `tests/common`).
-    let vision: Arc<dyn llmconduit::vision::VisionClient> = Arc::new(
-        llmconduit::vision::ReqwestVisionClient::new(reqwest::Client::new(), &config),
-    );
-    let image_cache = Arc::new(llmconduit::vision::ImageCache::from_config(&config));
     let gateway = Arc::new(Gateway::new(
         config,
         ReplayStore::new(1000),
         Arc::new(upstream.clone()),
         Arc::new(MockSearch::default()),
-        vision,
-        image_cache,
         MonitorHub::new(128),
         None,
     ));
@@ -8720,4 +8562,168 @@ async fn e1_repair_round_is_cancellable_on_client_hangup() {
     tokio::time::timeout(std::time::Duration::from_secs(5), &mut dropped)
         .await
         .expect("repair-round upstream cancelled on client hang-up");
+}
+
+#[tokio::test]
+async fn oversized_nameless_tool_call_arguments_fail_the_turn() {
+    // The upstream streams a huge tool-call argument run WITHOUT ever sending
+    // the tool name. The pending buffer is capped, so the turn fails cleanly
+    // (response.failed) instead of growing memory.
+    let upstream = MockUpstream::default();
+    // ~1.5 MiB of args across many nameless chunks for one tool-call index.
+    let mut chunks = Vec::new();
+    for i in 0..192 {
+        chunks.push(Ok(ChatCompletionChunk {
+            id: "chat-1".to_string(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: Some(vec![ChatToolCall {
+                        id: None,
+                        index: Some(0),
+                        kind: "function".to_string(),
+                        function: ChatFunctionCall {
+                            name: None, // name NEVER arrives
+                            arguments: Some(serde_json::Value::String("x".repeat(8 * 1024))),
+                        },
+                    }]),
+                    function_call: None,
+                    refusal: None,
+                    extra: Default::default(),
+                },
+                finish_reason: if i == 191 {
+                    Some("tool_calls".to_string())
+                } else {
+                    None
+                },
+                stop_reason: None,
+            }],
+            usage: None,
+        }));
+    }
+    upstream.push_response(chunks).await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let request = base_request(vec![user_message("look")]);
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    assert!(
+        event_names(&events).contains(&"response.failed"),
+        "oversized unresolved tool buffer must fail the turn cleanly"
+    );
+}
+
+#[tokio::test]
+async fn client_tool_arguments_streamed_before_name_are_all_emitted() {
+    // A CLIENT tool whose arguments stream before its name (name arrives
+    // name-only, no further arg delta) must still have all its buffered deltas
+    // flushed.
+    let upstream = MockUpstream::default();
+    upstream
+        .push_response(vec![
+            // Chunk 1: client tool args only, no name, no id.
+            Ok(ChatCompletionChunk {
+                id: "chat-1".to_string(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![ChatToolCall {
+                            id: None,
+                            index: Some(0),
+                            kind: "function".to_string(),
+                            function: ChatFunctionCall {
+                                name: None,
+                                arguments: Some(serde_json::Value::String(
+                                    "{\"location\":".to_string(),
+                                )),
+                            },
+                        }]),
+                        function_call: None,
+                        refusal: None,
+                        extra: Default::default(),
+                    },
+                    finish_reason: None,
+                    stop_reason: None,
+                }],
+                usage: None,
+            }),
+            // Chunk 2: NAME-ONLY (+ id) — no arguments, so no delta is produced
+            // by the resolution path; the post-stream flush must emit chunk 1.
+            Ok(ChatCompletionChunk {
+                id: "chat-1".to_string(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![ChatToolCall {
+                            id: Some("call_fn_1".to_string()),
+                            index: Some(0),
+                            kind: "function".to_string(),
+                            function: ChatFunctionCall {
+                                name: Some("get_weather".to_string()),
+                                arguments: None,
+                            },
+                        }]),
+                        function_call: None,
+                        refusal: None,
+                        extra: Default::default(),
+                    },
+                    finish_reason: None,
+                    stop_reason: None,
+                }],
+                usage: None,
+            }),
+            // Chunk 3: remaining client args (resolved → emitted live).
+            Ok(ChatCompletionChunk {
+                id: "chat-1".to_string(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![ChatToolCall {
+                            id: Some("call_fn_1".to_string()),
+                            index: Some(0),
+                            kind: "function".to_string(),
+                            function: ChatFunctionCall {
+                                name: Some("get_weather".to_string()),
+                                arguments: Some(serde_json::Value::String(
+                                    "\"Seattle\"}".to_string(),
+                                )),
+                            },
+                        }]),
+                        function_call: None,
+                        refusal: None,
+                        extra: Default::default(),
+                    },
+                    finish_reason: Some("tool_calls".to_string()),
+                    stop_reason: None,
+                }],
+                usage: None,
+            }),
+        ])
+        .await;
+    let gateway = test_gateway(upstream.clone(), MockSearch::default());
+    let mut request = base_request(vec![user_message("weather?")]);
+    request.tools = vec![ToolSpec::Function {
+        name: "get_weather".to_string(),
+        description: "d".to_string(),
+        strict: false,
+        parameters: json!({"type": "object", "properties": {"location": {"type": "string"}}}),
+    }];
+    let events = collect_stream(gateway.stream_responses(request).await.expect("stream")).await;
+    // The full client-tool arguments must be reconstructible from the deltas:
+    // chunk1 `{"location":` (buffered, flushed) + chunk3 `"Seattle"}` (live).
+    let streamed: String = events
+        .iter()
+        .filter(|e| e["_event"] == "response.function_call_arguments.delta")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(
+        streamed, "{\"location\":\"Seattle\"}",
+        "all client-tool arg deltas must be emitted, including the pre-name buffer"
+    );
 }

@@ -308,7 +308,6 @@ async fn strict_routing_disables_global_and_nested_fallbacks() {
             .backend_candidate_plan("primary-model")
             .await;
         assert_eq!(candidates.candidates.len(), 1);
-        assert_eq!(candidates.candidates[0].model, "primary-model");
         assert!(fallback.received_requests().await.unwrap().is_empty());
         assert_eq!(chat_post_hits(&secondary).await, 0);
     }

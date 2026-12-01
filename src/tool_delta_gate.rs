@@ -1,13 +1,11 @@
 //! Streamed tool-call delta gate.
 //!
 //! An upstream may stream `function_call_arguments` deltas for a tool call BEFORE
-//! the function name arrives (sparse chunks). Some of those calls must never reach
-//! the client:
-//! - a server-side tool the gateway runs internally (`analyzeImage`, G4), and
-//! - a HALLUCINATED tool — a name the model emitted that was NOT in the offered
-//!   tool set this turn (E1). Both its name and its streamed argument fragments
-//!   must stay hidden so the engine can soft-reject + repair without the client
-//!   ever seeing the bad call.
+//! the function name arrives (sparse chunks). A HALLUCINATED tool call — a name
+//! the model emitted that was NOT in the offered tool set this turn — must never
+//! reach the client: both its name and its streamed argument fragments stay
+//! hidden so the engine can soft-reject + repair without the client ever seeing
+//! the bad call.
 //!
 //! Because a leading argument fragment can arrive while the name is still `None`,
 //! the gate BUFFERS leading deltas per `call_id` until the engine can classify the
@@ -153,9 +151,9 @@ impl ToolDeltaGate {
                 self.pending_buffer_bytes += delta_bytes;
                 Ok(DeltaDecision::None)
             }
-            // Resolved to a HIDDEN tool (unknown/hallucinated OR a server-side
-            // tool like `analyzeImage`): discard any buffered leading fragments
-            // and drop this delta. Buffered bytes leave the pending pool.
+            // Resolved to a HIDDEN tool (unknown/hallucinated): discard any
+            // buffered leading fragments and drop this delta. Buffered bytes
+            // leave the pending pool.
             Some(true) => {
                 if let Some(pending) = self.buffer.remove(call_id.as_str()) {
                     self.pending_buffer_bytes =
@@ -282,13 +280,12 @@ mod tests {
                 .unwrap(),
             DeltaDecision::None
         );
-        // Name resolves to a hidden tool (server-side analyzeImage, or an unknown
-        // hallucinated name): buffered leading fragment discarded, this delta
-        // dropped.
+        // Name resolves to a hidden tool (an unknown hallucinated name):
+        // buffered leading fragment discarded, this delta dropped.
         assert_eq!(
             gate.on_delta(
                 "c1".into(),
-                Some("analyzeImage".into()),
+                Some("unoffered_tool".into()),
                 "ge".into(),
                 Some(true)
             )
@@ -299,7 +296,7 @@ mod tests {
         assert_eq!(
             gate.on_delta(
                 "c1".into(),
-                Some("analyzeImage".into()),
+                Some("unoffered_tool".into()),
                 "rest".into(),
                 Some(true)
             )
