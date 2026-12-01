@@ -1,15 +1,18 @@
-//! `/debug` HTML, `/debug/app.js`, `/debug/images/{hash}` and `/debug/ws`
-//! handlers.
+//! The `/debug` page: its HTML shell and static assets, the upstreams report,
+//! extracted images and the event WebSocket.
 //!
-//! The page loads its client logic from `/debug/app.js` so it can ship a strict
-//! Content-Security-Policy (`script-src 'self'`, no `'unsafe-inline'`). The
-//! routes carry no authentication; access control is network placement.
-//! `/debug/ws` streams the hub's [`DebugFrame`]s as text messages: a snapshot
-//! (`hello` ... `snapshot_done`) followed by live frames.
+//! The page is embedded in the binary and makes no request outside the
+//! gateway. Its scripts and stylesheet are separate assets under `/debug/`, so
+//! the Content-Security-Policy allows neither inline scripts nor inline
+//! styles. The routes carry no authentication; access control is network
+//! placement. `/debug/ws` streams the hub's [`DebugFrame`]s as text messages:
+//! a snapshot (`hello` ... `snapshot_done`) followed by live frames.
 
 use crate::engine::Gateway;
 use crate::monitor::DebugFrame;
 use crate::monitor::MonitorHub;
+use crate::upstream::UpstreamDescription;
+use axum::Json;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::extract::ws::Message;
@@ -24,32 +27,57 @@ use futures::Sink;
 use futures::SinkExt;
 use futures::Stream;
 use futures::StreamExt;
+use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
-const DEBUG_HTML: &str = include_str!("debug.html");
-/// The debug client logic, served verbatim at `/debug/app.js` so `/debug` can
-/// use `script-src 'self'`.
-const DEBUG_APP_JS: &str = include_str!("debug_app.js");
+const DEBUG_HTML: &str = include_str!("debug/index.html");
+
+/// The static assets of the page by the name they are served under at
+/// `/debug/{name}`, each with its media type. `app.js` is the entry module
+/// with the socket and the views, `ui.js` holds the widgets it builds them
+/// from, and `core.js` is the DOM-free logic both import.
+const DEBUG_ASSETS: [(&str, &str, &str); 4] = [
+    (
+        "app.js",
+        "text/javascript; charset=utf-8",
+        include_str!("debug/app.js"),
+    ),
+    (
+        "ui.js",
+        "text/javascript; charset=utf-8",
+        include_str!("debug/ui.js"),
+    ),
+    (
+        "core.js",
+        "text/javascript; charset=utf-8",
+        include_str!("debug/core.js"),
+    ),
+    (
+        "app.css",
+        "text/css; charset=utf-8",
+        include_str!("debug/app.css"),
+    ),
+];
 
 /// Shortest time between two snapshots sent on one socket. A subscriber that
 /// keeps falling behind the broadcast ring is resynchronized at most this
 /// often.
 const RESNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Strict CSP for `/debug`. The script is served from `/debug/app.js`, so
-/// `script-src 'self'` needs no `'unsafe-inline'`. Styles remain inline
-/// (`<style>` in `debug.html`), so `style-src` keeps `'unsafe-inline'`.
-/// `connect-src` allows the WS upgrade. `img-src 'self'` covers the images
-/// served by `/debug/images/{hash}`.
+/// Content-Security-Policy of every `/debug` response. Scripts and styles
+/// load only from the gateway itself, with no inline code of either kind.
+/// `connect-src` allows the WebSocket and the upstreams report; `img-src`
+/// covers the images served by `/debug/images/{hash}`.
 pub const DEBUG_CSP: &str = "default-src 'self'; script-src 'self'; connect-src 'self' ws: wss:; \
-     style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; \
+     style-src 'self'; img-src 'self' data:; object-src 'none'; \
      base-uri 'self'; frame-ancestors 'none'";
 
-/// `GET /debug` — the debug UI shell. Carries the strict CSP + the standard
-/// security headers + `no-store` (transcripts must not be cached).
+/// `GET /debug`: the page shell.
 pub async fn debug_index() -> Response {
     let mut response = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -60,14 +88,53 @@ pub async fn debug_index() -> Response {
     response
 }
 
-/// `GET /debug/app.js` — the client module. Same security headers so the JS is
-/// served under the same hardened policy.
-pub async fn debug_app_js() -> Response {
-    let mut response = (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        DEBUG_APP_JS,
-    )
-        .into_response();
+/// `GET /debug/{asset}`: one of [`DEBUG_ASSETS`], or 404.
+pub async fn debug_asset(Path(name): Path<String>) -> Response {
+    let mut response = match DEBUG_ASSETS.iter().find(|(asset, _, _)| *asset == name) {
+        Some((_, content_type, body)) => {
+            ([(header::CONTENT_TYPE, *content_type)], *body).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    };
+    apply_debug_security_headers(response.headers_mut());
+    response
+}
+
+/// Body of `GET /debug/upstreams`.
+#[derive(Debug, Serialize)]
+struct UpstreamsReport {
+    /// Wall-clock time the report was built, so ages in it can be anchored.
+    generated_at_ms: u64,
+    strict_routing: bool,
+    /// Seconds between two background probes of one endpoint.
+    probe_interval_secs: u64,
+    /// mDNS discovery of Flare servers is on.
+    discovery: bool,
+    /// Every upstream the gateway dispatches to: primaries with their
+    /// fallback chains in configured order, then model-route targets.
+    upstreams: Vec<UpstreamDescription>,
+}
+
+/// `GET /debug/upstreams`: the configured and discovered upstreams with their
+/// current health and model lists. Built from the running configuration and
+/// in-memory health state; it performs no network IO and names no API key.
+pub async fn debug_upstreams(State(gateway): State<Arc<Gateway>>) -> Response {
+    let config = gateway.config();
+    let mut upstreams = gateway.upstream_client().describe_upstreams();
+    for upstream in &mut upstreams {
+        upstream.discovered = config.discovery.discovered.contains(&upstream.name);
+    }
+    let mut response = Json(UpstreamsReport {
+        generated_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0),
+        strict_routing: config.strict_routing,
+        probe_interval_secs: config.upstream_probe_interval_secs.max(1),
+        discovery: config.discovery.flare,
+        upstreams,
+    })
+    .into_response();
     apply_debug_security_headers(response.headers_mut());
     response
 }
@@ -223,7 +290,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn debug_app_behavior() {
+    fn page_logic_behavior() {
         if Command::new("node").arg("--version").output().is_err() {
             // The test harness captures `eprintln!`; write to the stream itself
             // so the skip shows up in a passing run.
@@ -237,10 +304,10 @@ mod tests {
             .arg("tests/debug_app.test.cjs")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
-            .expect("run debug_app.js behavior test");
+            .expect("run the page logic test");
         assert!(
             output.status.success(),
-            "debug_app.js behavior test failed:\nstdout:\n{}\nstderr:\n{}",
+            "tests/debug_app.test.cjs failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );

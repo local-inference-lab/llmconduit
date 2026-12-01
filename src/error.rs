@@ -38,6 +38,20 @@ pub(crate) enum UpstreamFailure {
 }
 
 impl UpstreamFailure {
+    /// Short name of the failure kind, as the debug UI shows it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::Transport => "transport",
+            Self::HeaderTimeout => "header_timeout",
+            Self::Status(_) => "status",
+            Self::StreamError => "stream_error",
+            Self::StreamRequestRejected => "stream_request_rejected",
+            Self::StreamTimeout => "stream_timeout",
+            Self::ContextOverflow => "context_overflow",
+        }
+    }
+
     /// The upstream rejected the request itself. The provider is healthy and an
     /// identical request would be rejected again.
     pub(crate) fn is_request_shaped(self) -> bool {

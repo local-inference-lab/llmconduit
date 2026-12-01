@@ -12,6 +12,10 @@
 //! appends it to an open tail that is sealed into one stored frame when it
 //! reaches [`TEXT_CHUNK_BYTE_LIMIT`], changes kind, or is followed by an event.
 //!
+//! The request summary ([`DebugRequest`]) is the other: a snapshot carries the
+//! current summary once, while a live subscriber receives it again whenever a
+//! field other than `updated_at_ms` changes.
+//!
 //! Base64 images found in payloads are stored once, keyed by SHA-256, and
 //! served by `GET /debug/images/{hash}`; the payload text carries a reference.
 
@@ -21,7 +25,12 @@ pub use payload::IMAGE_REFERENCE_PREFIX;
 pub(crate) use payload::PAYLOAD_PREVIEW_CHAR_LIMIT;
 pub use payload::PayloadImage;
 pub use payload::PayloadPreview;
+pub(crate) use payload::body_payload_event;
+pub(crate) use payload::body_started_event;
+pub(crate) use payload::bytes_started_event;
+pub(crate) use payload::client_request_event;
 pub(crate) use payload::final_response_event;
+pub(crate) use payload::forwarded_bytes_event;
 pub(crate) use payload::forwarded_request_event;
 pub(crate) use payload::preview_json;
 pub(crate) use payload::request_payload_event;
@@ -43,7 +52,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use tokio::sync::broadcast;
 
-const DEBUG_PROTOCOL_VERSION: u32 = 3;
+const DEBUG_PROTOCOL_VERSION: u32 = 4;
 /// Requests the hub of a running gateway retains.
 pub const RETAINED_REQUEST_LIMIT: usize = 512;
 /// A request whose latest event is older than this is removed.
@@ -69,6 +78,13 @@ const REQUEST_PAYLOAD_BYTE_LIMIT: usize = 24 * 1024 * 1024;
 const HUB_PAYLOAD_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 /// Shortest time between two age-expiry scans triggered by emitted events.
 const EXPIRY_SCAN_INTERVAL_MS: u64 = 1000;
+/// Longest preview of the last user message kept on a request summary, in
+/// characters.
+pub(crate) const PREVIEW_CHAR_LIMIT: usize = 240;
+/// Longest client `User-Agent` kept on a request summary, in characters.
+const CLIENT_CHAR_LIMIT: usize = 200;
+/// Longest failure message kept on an attempt-outcome event, in characters.
+const OUTCOME_MESSAGE_CHAR_LIMIT: usize = 2000;
 
 /// The retention budgets of a hub.
 #[derive(Debug, Clone, Copy)]
@@ -96,11 +112,107 @@ impl Limits {
     }
 }
 
+/// The client protocol surface a request arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugProtocol {
+    /// `POST /v1/messages`.
+    Messages,
+    /// `POST /v1/responses`.
+    Responses,
+    /// `GET /v1/responses` upgraded to a WebSocket.
+    ResponsesWs,
+    /// `POST /v1/chat/completions`.
+    Chat,
+    /// `POST /v1/completions`.
+    Completions,
+}
+
+/// How the gateway serves a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugPath {
+    /// Forwarded to an upstream in the client's own protocol.
+    Native,
+    /// Converted and run by the engine against `/v1/chat/completions`.
+    Engine,
+}
+
+/// What the HTTP layer knows about a request when it arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugOrigin {
+    pub protocol: DebugProtocol,
+    pub path: DebugPath,
+    /// The client's `User-Agent`, cut to [`CLIENT_CHAR_LIMIT`] characters.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client: String,
+    /// The client asked for a streamed response.
+    pub stream: bool,
+}
+
+impl DebugOrigin {
+    pub fn new(protocol: DebugProtocol, path: DebugPath, user_agent: &str, stream: bool) -> Self {
+        Self {
+            protocol,
+            path,
+            client: truncate_chars(user_agent.trim(), CLIENT_CHAR_LIMIT),
+            stream,
+        }
+    }
+}
+
+/// A request as the HTTP layer received it, handed to the path that serves it
+/// so that path's first hub events can describe the client's own request.
+/// Built only when the hub is enabled.
+#[derive(Debug, Clone)]
+pub(crate) struct ClientCapture {
+    pub(crate) origin: DebugOrigin,
+    /// The request body as the client sent it, after content decoding.
+    pub(crate) body: Bytes,
+}
+
+/// The upstream one on-wire request is sent to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugUpstream {
+    /// Configured name of the upstream.
+    pub name: String,
+    /// Base URL of the upstream, without credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    /// Model id the request is sent with.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+/// How one on-wire upstream request ended, as far as the reporting layer saw.
+#[derive(Debug, Clone)]
+pub struct UpstreamOutcome {
+    /// Configured name of the upstream.
+    pub upstream: String,
+    /// Status of the HTTP response, when one arrived.
+    pub status: Option<u16>,
+    /// Time from sending the request to its response headers or its failure.
+    pub elapsed_ms: u64,
+    /// Kind of failure (`unreachable`, `transport`, `header_timeout`,
+    /// `status`, `stream_error`, `stream_request_rejected`, `stream_timeout`,
+    /// `context_overflow`). `None` for an attempt that succeeded so far.
+    pub failure: Option<&'static str>,
+    pub message: Option<String>,
+    /// Another on-wire request follows for the same upstream round: the next
+    /// candidate upstream, or this upstream again with a reduced budget.
+    pub will_retry: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum MonitorEventKind {
     RequestStarted {
         model: String,
         stats: DebugRequestStats,
+        /// `None` when the request did not come through the HTTP layer.
+        origin: Option<DebugOrigin>,
+        /// Start of the last user message, at most [`PREVIEW_CHAR_LIMIT`]
+        /// characters.
+        preview: String,
     },
     RequestPayload {
         payload: PayloadPreview,
@@ -114,7 +226,11 @@ pub enum MonitorEventKind {
         message_count: usize,
         prompt_chars: usize,
         payload: PayloadPreview,
+        /// `None` when the sender is not a named network upstream.
+        target: Option<DebugUpstream>,
     },
+    /// The outcome of the latest [`UpstreamRequest`](Self::UpstreamRequest).
+    UpstreamOutcome(UpstreamOutcome),
     FinalResponse {
         status: String,
         payload: PayloadPreview,
@@ -134,6 +250,8 @@ pub enum MonitorEventKind {
     },
     FunctionCallArgumentsDelta {
         call_id: String,
+        /// Name of the called tool, once the stream has named it.
+        name: Option<String>,
         delta: String,
     },
     RefusalDelta {
@@ -151,6 +269,14 @@ pub enum MonitorEventKind {
         total: i64,
         cached: i64,
         reasoning: i64,
+    },
+    /// What the client's response carries, reported before
+    /// [`Completed`](Self::Completed) or [`Failed`](Self::Failed).
+    ResponseMeta {
+        /// Status of the HTTP response sent to the client.
+        http_status: Option<u16>,
+        /// The upstream's finish or stop reason.
+        finish_reason: Option<String>,
     },
     Completed,
     Failed {
@@ -275,6 +401,26 @@ pub struct DebugRequest {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<DebugUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<DebugOrigin>,
+    /// Start of the last user message of the request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+    /// Target of the latest upstream request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<DebugUpstream>,
+    /// On-wire upstream requests sent so far.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub upstream_requests: usize,
+    /// When the first streamed text or tool-argument delta arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_at_ms: Option<u64>,
+    /// Status of the HTTP response sent to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// The upstream's finish or stop reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
     /// Characters of streamed text dropped from the retained history.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub segments_omitted_chars: usize,
@@ -291,6 +437,9 @@ pub struct DebugRequest {
 pub enum DebugRequestStatus {
     Running,
     Completed,
+    /// Ended without an error but short of a natural stop: the output hit a
+    /// token limit.
+    Incomplete,
     Failed,
 }
 
@@ -322,6 +471,12 @@ pub struct DebugSegment {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub payload_sequence: u64,
     pub kind: DebugSegmentKind,
+    /// Id of the tool call a [`DebugSegmentKind::ToolCall`] run belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Name of that tool, when the stream has named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub text: String,
 }
 
@@ -330,6 +485,9 @@ pub struct DebugSegment {
 pub enum DebugSegmentKind {
     Output,
     Reasoning,
+    /// Argument text of one tool call.
+    ToolCall,
+    /// A line the gateway wrote about a tool phase.
     Tool,
 }
 
@@ -350,6 +508,35 @@ pub struct DebugTimelineEvent {
     #[serde(default, skip_serializing_if = "is_false")]
     pub payload_retention_omitted: bool,
     pub images: Vec<DebugEventImage>,
+    /// Present on `upstream_request` and `upstream_response` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<DebugAttempt>,
+}
+
+/// One on-wire upstream request and, on an `upstream_response` event, its
+/// outcome. A round is one upstream call of the turn; an attempt is one
+/// request sent for it, so a failover or a shrink-and-retry is a further
+/// attempt of the same round.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugAttempt {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub round: usize,
+    pub attempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub will_retry: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -597,9 +784,9 @@ impl Shared {
     fn emit(&self, response_id: &str, now: u64, kind: MonitorEventKind) {
         let mut frames = Vec::new();
         match route(kind) {
-            Routed::Started { model, stats } => {
+            Routed::Started(started) => {
                 let mut state = self.lock();
-                state.start_request(response_id, now, model, stats, &mut frames);
+                state.start_request(response_id, now, started, &mut frames);
                 state.expire(now, false, &mut frames);
                 self.broadcast(frames);
             }
@@ -615,14 +802,14 @@ impl Shared {
                 let reserved = {
                     let mut state = self.lock();
                     let reserved =
-                        state.reserve(response_id, now, event.is_upstream_request(), &mut frames);
+                        state.reserve(response_id, now, event.upstream_target(), &mut frames);
                     self.broadcast(std::mem::take(&mut frames));
                     reserved
                 };
-                let Some((at, round)) = reserved else {
+                let Some((at, attempt)) = reserved else {
                     return;
                 };
-                let prepared = event.prepare(response_id, at, round);
+                let prepared = event.prepare(response_id, at, attempt);
                 let mut state = self.lock();
                 state.insert_event(response_id, at, prepared, &mut frames);
                 state.expire(now, false, &mut frames);
@@ -635,14 +822,20 @@ impl Shared {
 /// An event sorted by how the hub handles it.
 enum Routed {
     /// Opens the request's record.
-    Started {
-        model: String,
-        stats: DebugRequestStats,
-    },
+    Started(Started),
     /// Small: applied and serialized in one critical section.
     Live(LiveEvent),
     /// Carries a payload body: serialized outside the lock.
     Payload(PayloadEvent),
+}
+
+/// What a request reports about itself when it starts.
+#[derive(Default)]
+struct Started {
+    model: String,
+    stats: DebugRequestStats,
+    origin: Option<DebugOrigin>,
+    preview: String,
 }
 
 enum LiveEvent {
@@ -652,6 +845,7 @@ enum LiveEvent {
     },
     FunctionCallArguments {
         call_id: String,
+        name: Option<String>,
         delta: String,
     },
     ToolPhase {
@@ -659,6 +853,11 @@ enum LiveEvent {
         detail: String,
     },
     Usage(DebugUsage),
+    UpstreamOutcome(UpstreamOutcome),
+    ResponseMeta {
+        http_status: Option<u16>,
+        finish_reason: Option<String>,
+    },
     Completed,
     Failed {
         message: String,
@@ -675,14 +874,18 @@ struct PayloadEvent {
     images: Vec<PayloadImage>,
     /// Streamed text after this event belongs to a new round.
     starts_round: bool,
+    /// The event reports a response that ended at a token limit.
+    incomplete: bool,
 }
 
 enum PayloadSummary {
     Text(String),
-    /// An upstream request, summarized with the round number the hub assigns.
+    /// An upstream request, summarized with the round and attempt numbers the
+    /// hub assigns.
     UpstreamRequest {
         message_count: usize,
         prompt_chars: usize,
+        target: Option<DebugUpstream>,
     },
 }
 
@@ -692,7 +895,8 @@ fn route(kind: MonitorEventKind) -> Routed {
                          summary: PayloadSummary,
                          preview: PayloadPreview,
                          entry_count: usize,
-                         starts_round: bool| {
+                         starts_round: bool,
+                         incomplete: bool| {
         Routed::Payload(PayloadEvent {
             kind: kind.to_string(),
             summary,
@@ -702,45 +906,64 @@ fn route(kind: MonitorEventKind) -> Routed {
             entry_count: Some(entry_count),
             images: preview.images,
             starts_round,
+            incomplete,
         })
     };
     match kind {
-        MonitorEventKind::RequestStarted { model, stats } => Routed::Started { model, stats },
+        MonitorEventKind::RequestStarted {
+            model,
+            stats,
+            origin,
+            preview,
+        } => Routed::Started(Started {
+            model,
+            stats,
+            origin,
+            preview: truncate_chars(&preview, PREVIEW_CHAR_LIMIT),
+        }),
         MonitorEventKind::RequestPayload {
             payload,
             entry_count,
         } => payload_event(
             "request_payload",
-            PayloadSummary::Text("Responses request".to_string()),
+            PayloadSummary::Text(format!("entries={entry_count}")),
             payload,
             entry_count,
             true,
+            false,
         ),
         MonitorEventKind::UpstreamRequest {
             message_count,
             prompt_chars,
             payload,
+            target,
         } => payload_event(
             "upstream_request",
             PayloadSummary::UpstreamRequest {
                 message_count,
                 prompt_chars,
+                target,
             },
             payload,
             message_count,
             true,
+            false,
         ),
         MonitorEventKind::FinalResponse {
             status,
             payload,
             entry_count,
-        } => payload_event(
-            "final_response",
-            PayloadSummary::Text(format!("status={status}")),
-            payload,
-            entry_count,
-            false,
-        ),
+        } => {
+            let incomplete = status == "incomplete";
+            payload_event(
+                "final_response",
+                PayloadSummary::Text(format!("status={status}")),
+                payload,
+                entry_count,
+                false,
+                incomplete,
+            )
+        }
         MonitorEventKind::ResponseItem {
             event,
             summary,
@@ -754,14 +977,21 @@ fn route(kind: MonitorEventKind) -> Routed {
             entry_count: None,
             images: Vec::new(),
             starts_round: false,
+            incomplete: false,
         }),
         MonitorEventKind::OutputTextDelta { delta } | MonitorEventKind::RefusalDelta { delta } => {
             text(DebugSegmentKind::Output, delta)
         }
         MonitorEventKind::ReasoningTextDelta { delta } => text(DebugSegmentKind::Reasoning, delta),
-        MonitorEventKind::FunctionCallArgumentsDelta { call_id, delta } => {
-            Routed::Live(LiveEvent::FunctionCallArguments { call_id, delta })
-        }
+        MonitorEventKind::FunctionCallArgumentsDelta {
+            call_id,
+            name,
+            delta,
+        } => Routed::Live(LiveEvent::FunctionCallArguments {
+            call_id,
+            name,
+            delta,
+        }),
         MonitorEventKind::ToolPhase { phase, detail } => {
             Routed::Live(LiveEvent::ToolPhase { phase, detail })
         }
@@ -778,6 +1008,16 @@ fn route(kind: MonitorEventKind) -> Routed {
             cached,
             reasoning,
         })),
+        MonitorEventKind::UpstreamOutcome(outcome) => {
+            Routed::Live(LiveEvent::UpstreamOutcome(outcome))
+        }
+        MonitorEventKind::ResponseMeta {
+            http_status,
+            finish_reason,
+        } => Routed::Live(LiveEvent::ResponseMeta {
+            http_status,
+            finish_reason,
+        }),
         MonitorEventKind::Completed => Routed::Live(LiveEvent::Completed),
         MonitorEventKind::Failed { message } => Routed::Live(LiveEvent::Failed { message }),
     }
@@ -791,14 +1031,21 @@ struct PreparedEvent {
     omitted_frame: DebugFrame,
     images: Vec<PayloadImage>,
     starts_round: bool,
+    incomplete: bool,
 }
 
 impl PayloadEvent {
-    fn is_upstream_request(&self) -> bool {
-        matches!(self.summary, PayloadSummary::UpstreamRequest { .. })
+    /// For an upstream request, its target: `Some(None)` when the sender named
+    /// none. `None` for any other payload event.
+    fn upstream_target(&self) -> Option<Option<&DebugUpstream>> {
+        match &self.summary {
+            PayloadSummary::UpstreamRequest { target, .. } => Some(target.as_ref()),
+            PayloadSummary::Text(_) => None,
+        }
     }
 
-    fn prepare(self, response_id: &str, at: Stamp, round: usize) -> PreparedEvent {
+    /// `attempt` carries the round and attempt numbers of an upstream request.
+    fn prepare(self, response_id: &str, at: Stamp, attempt: Option<DebugAttempt>) -> PreparedEvent {
         let retained_chars = self
             .original_chars
             .unwrap_or_else(|| self.preview.chars().count());
@@ -806,12 +1053,24 @@ impl PayloadEvent {
             sequence: at.sequence,
             timestamp_ms: at.timestamp_ms,
             kind: self.kind,
-            summary: match self.summary {
-                PayloadSummary::Text(summary) => summary,
-                PayloadSummary::UpstreamRequest {
-                    message_count,
-                    prompt_chars,
-                } => format!("round={round} messages={message_count} prompt_chars={prompt_chars}"),
+            summary: match (&self.summary, &attempt) {
+                (PayloadSummary::Text(summary), _) => summary.clone(),
+                (
+                    PayloadSummary::UpstreamRequest {
+                        message_count,
+                        prompt_chars,
+                        ..
+                    },
+                    attempt,
+                ) => {
+                    let (round, number) = attempt
+                        .as_ref()
+                        .map_or((0, 0), |attempt| (attempt.round, attempt.attempt));
+                    format!(
+                        "round={round} attempt={number} messages={message_count} \
+                         prompt_chars={prompt_chars}"
+                    )
+                }
             },
             payload_preview: Some(self.preview),
             payload_truncated: self.truncated,
@@ -819,6 +1078,7 @@ impl PayloadEvent {
             payload_entry_count: self.entry_count,
             payload_retention_omitted: false,
             images: self.images.iter().map(|image| image.meta.clone()).collect(),
+            attempt,
         };
         let frame = event_append_frame(response_id, &event);
         event.payload_preview = None;
@@ -830,6 +1090,7 @@ impl PayloadEvent {
             omitted_frame: event_append_frame(response_id, &event),
             images: self.images,
             starts_round: self.starts_round,
+            incomplete: self.incomplete,
         }
     }
 }
@@ -927,10 +1188,14 @@ struct RequestRecord {
     image_refs: HashMap<ImageHash, usize>,
     /// Sequence of the latest request or upstream-request payload event.
     payload_sequence: u64,
-    upstream_request_count: usize,
-    active_function_call_id: Option<String>,
-    /// Kind of the latest streamed text and whether it ended with a newline.
-    last_text: Option<(DebugSegmentKind, bool)>,
+    /// Round and attempt numbers of the latest upstream request, with its
+    /// target.
+    attempt: DebugAttempt,
+    /// The latest attempt failed and another one follows in the same round.
+    retry_pending: bool,
+    /// A final response or finish reason reported an output cut at a token
+    /// limit.
+    incomplete: bool,
 }
 
 struct Entry {
@@ -1015,14 +1280,14 @@ impl MonitorState {
         frames: &mut Vec<DebugFrame>,
     ) {
         match route(kind) {
-            Routed::Started { model, stats } => {
-                self.start_request(response_id, now, model, stats, frames);
+            Routed::Started(started) => {
+                self.start_request(response_id, now, started, frames);
             }
             Routed::Live(event) => self.apply_live(response_id, now, event, frames),
             Routed::Payload(event) => {
-                let upstream = event.is_upstream_request();
-                if let Some((at, round)) = self.reserve(response_id, now, upstream, frames) {
-                    let prepared = event.prepare(response_id, at, round);
+                let reserved = self.reserve(response_id, now, event.upstream_target(), frames);
+                if let Some((at, attempt)) = reserved {
+                    let prepared = event.prepare(response_id, at, attempt);
                     self.insert_event(response_id, at, prepared, frames);
                 }
             }
@@ -1050,15 +1315,39 @@ impl MonitorState {
             .expect("record was ensured");
         let retained = &mut self.retained;
         match event {
-            LiveEvent::Text { kind, delta } => record.append_delta(at, kind, &delta, frames),
-            LiveEvent::FunctionCallArguments { call_id, delta } => {
-                record.append_function_call_delta(at, &call_id, &delta, frames);
+            LiveEvent::Text { kind, delta } => {
+                if !delta.is_empty() {
+                    record.mark_first_token(at, frames);
+                }
+                record.append_text(at, kind, None, &delta, frames);
+            }
+            LiveEvent::FunctionCallArguments {
+                call_id,
+                name,
+                delta,
+            } => {
+                if !delta.is_empty() {
+                    record.mark_first_token(at, frames);
+                }
+                record.append_text(
+                    at,
+                    DebugSegmentKind::ToolCall,
+                    Some((&call_id, name.as_deref())),
+                    &delta,
+                    frames,
+                );
             }
             LiveEvent::ToolPhase { phase, detail } => {
                 if let Some(line) = tool_phase_line(&phase, &detail) {
-                    record.append_line(at, DebugSegmentKind::Tool, &line, frames);
+                    record.append_text(
+                        at,
+                        DebugSegmentKind::Tool,
+                        None,
+                        &format!("{line}\n"),
+                        frames,
+                    );
                 }
-                record.push_timeline_event(at, phase, detail, retained, frames);
+                record.push_timeline_event(at, phase, detail, None, retained, frames);
             }
             LiveEvent::Usage(usage) => {
                 Arc::make_mut(&mut record.request).usage = Some(usage);
@@ -1073,6 +1362,20 @@ impl MonitorState {
                 record.usage_frame = Some(frame.clone());
                 frames.push(frame);
             }
+            LiveEvent::UpstreamOutcome(outcome) => {
+                record.push_outcome(at, outcome, retained, frames);
+            }
+            LiveEvent::ResponseMeta {
+                http_status,
+                finish_reason,
+            } => {
+                if finish_reason.as_deref().is_some_and(is_token_limit_reason) {
+                    record.incomplete = true;
+                }
+                let request = Arc::make_mut(&mut record.request);
+                request.http_status = http_status.or(request.http_status);
+                request.finish_reason = finish_reason.or(request.finish_reason.take());
+            }
             LiveEvent::Completed => record.finish(at, None, retained, frames),
             LiveEvent::Failed { message } => record.finish(at, Some(message), retained, frames),
         }
@@ -1082,8 +1385,7 @@ impl MonitorState {
         &mut self,
         response_id: &str,
         now: u64,
-        model: String,
-        stats: DebugRequestStats,
+        started: Started,
         frames: &mut Vec<DebugFrame>,
     ) {
         // A second start under one id replaces the record of the first.
@@ -1095,10 +1397,10 @@ impl MonitorState {
         self.removed_running.remove(response_id);
         let at = self.stamp(now);
         let summary = format!(
-            "model={model} input_items={} tools={}",
-            stats.input_items, stats.tool_count
+            "model={} input_items={} tools={}",
+            started.model, started.stats.input_items, started.stats.tool_count
         );
-        self.insert_record(response_id, now, model, stats, frames);
+        self.insert_record(response_id, now, started, frames);
         let record = self
             .records
             .get_mut(response_id)
@@ -1107,21 +1409,24 @@ impl MonitorState {
             at,
             "request_started".to_string(),
             summary,
+            None,
             &mut self.retained,
             frames,
         );
     }
 
     /// First critical section of a payload event: make sure its record
-    /// exists, and assign the event's sequence and, for an upstream request,
-    /// its round. `None` when the request's events are being dropped.
+    /// exists and assign the event's sequence. For an upstream request
+    /// (`upstream_target` is `Some`), also number it and record its target on
+    /// the request summary. `None` when the request's events are being
+    /// dropped.
     fn reserve(
         &mut self,
         response_id: &str,
         now: u64,
-        upstream_request: bool,
+        upstream_target: Option<Option<&DebugUpstream>>,
         frames: &mut Vec<DebugFrame>,
-    ) -> Option<(Stamp, usize)> {
+    ) -> Option<(Stamp, Option<DebugAttempt>)> {
         if self.removed_running.contains(response_id) {
             return None;
         }
@@ -1131,10 +1436,8 @@ impl MonitorState {
             .records
             .get_mut(response_id)
             .expect("record was ensured");
-        if upstream_request {
-            record.upstream_request_count += 1;
-        }
-        Some((at, record.upstream_request_count))
+        let attempt = upstream_target.map(|target| record.begin_attempt(target, frames));
+        Some((at, attempt))
     }
 
     /// Second critical section of a payload event: store and broadcast the
@@ -1163,6 +1466,9 @@ impl MonitorState {
         if prepared.starts_round {
             record.payload_sequence = at.sequence;
         }
+        if prepared.incomplete {
+            record.incomplete = true;
+        }
         self.enforce_hub_budget(response_id);
     }
 
@@ -1183,13 +1489,7 @@ impl MonitorState {
     fn ensure_record(&mut self, response_id: &str, now: u64, frames: &mut Vec<DebugFrame>) {
         match self.records.get_mut(response_id) {
             Some(record) => Arc::make_mut(&mut record.request).updated_at_ms = now,
-            None => self.insert_record(
-                response_id,
-                now,
-                String::new(),
-                DebugRequestStats::default(),
-                frames,
-            ),
+            None => self.insert_record(response_id, now, Started::default(), frames),
         }
     }
 
@@ -1197,8 +1497,7 @@ impl MonitorState {
         &mut self,
         response_id: &str,
         now: u64,
-        model: String,
-        stats: DebugRequestStats,
+        started: Started,
         frames: &mut Vec<DebugFrame>,
     ) {
         while self.records.len() >= self.limits.requests {
@@ -1216,7 +1515,7 @@ impl MonitorState {
             self.remove_record(index, "capacity", frames);
         }
         let id: Arc<str> = Arc::from(response_id);
-        let record = RequestRecord::new(Arc::clone(&id), self.limits, now, model, stats);
+        let record = RequestRecord::new(Arc::clone(&id), self.limits, now, started);
         frames.push(request_upsert_frame(&record.request));
         self.order.push_back(Arc::clone(&id));
         self.records.insert(id, record);
@@ -1295,25 +1594,26 @@ impl MonitorState {
 }
 
 impl RequestRecord {
-    fn new(
-        id: Arc<str>,
-        limits: Limits,
-        now: u64,
-        model: String,
-        stats: DebugRequestStats,
-    ) -> Self {
+    fn new(id: Arc<str>, limits: Limits, now: u64, started: Started) -> Self {
         Self {
             limits,
             request: Arc::new(DebugRequest {
                 response_id: id.to_string(),
-                model,
+                model: started.model,
                 started_at_ms: now,
                 updated_at_ms: now,
                 completed_at_ms: None,
                 status: DebugRequestStatus::Running,
-                stats,
+                stats: started.stats,
                 error: None,
                 usage: None,
+                origin: started.origin,
+                preview: started.preview,
+                upstream: None,
+                upstream_requests: 0,
+                first_token_at_ms: None,
+                http_status: None,
+                finish_reason: None,
                 segments_omitted_chars: 0,
                 events_omitted: 0,
                 payload_previews_omitted: 0,
@@ -1328,76 +1628,112 @@ impl RequestRecord {
             payload_bytes: 0,
             image_refs: HashMap::new(),
             payload_sequence: 0,
-            upstream_request_count: 0,
-            active_function_call_id: None,
-            last_text: None,
+            attempt: DebugAttempt::default(),
+            retry_pending: false,
+            incomplete: false,
         }
     }
 
-    /// Streamed output, reasoning or refusal text.
-    fn append_delta(
+    /// Broadcast the request summary as it is now.
+    fn push_summary(&self, frames: &mut Vec<DebugFrame>) {
+        frames.push(request_upsert_frame(&self.request));
+    }
+
+    /// Record when the response's first streamed text arrived.
+    fn mark_first_token(&mut self, at: Stamp, frames: &mut Vec<DebugFrame>) {
+        if self.request.first_token_at_ms.is_none() {
+            Arc::make_mut(&mut self.request).first_token_at_ms = Some(at.timestamp_ms);
+            self.push_summary(frames);
+        }
+    }
+
+    /// Number an upstream request that is about to be reported and record its
+    /// target on the summary. A request that follows a failed attempt with a
+    /// retry pending is the next attempt of the same round; any other opens a
+    /// round.
+    fn begin_attempt(
+        &mut self,
+        target: Option<&DebugUpstream>,
+        frames: &mut Vec<DebugFrame>,
+    ) -> DebugAttempt {
+        if std::mem::take(&mut self.retry_pending) {
+            self.attempt.attempt += 1;
+        } else {
+            self.attempt.round += 1;
+            self.attempt.attempt = 1;
+        }
+        let (upstream, base_url, model) = target.map_or_else(Default::default, |target| {
+            (
+                target.name.clone(),
+                target.base_url.clone(),
+                target.model.clone(),
+            )
+        });
+        self.attempt.upstream = upstream;
+        self.attempt.base_url = base_url;
+        self.attempt.model = model;
+        let request = Arc::make_mut(&mut self.request);
+        request.upstream_requests += 1;
+        if let Some(target) = target {
+            request.upstream = Some(target.clone());
+        }
+        self.push_summary(frames);
+        self.attempt.clone()
+    }
+
+    /// Store and broadcast the outcome of the latest upstream request.
+    fn push_outcome(
         &mut self,
         at: Stamp,
-        kind: DebugSegmentKind,
-        delta: &str,
+        outcome: UpstreamOutcome,
+        retained: &mut Retained,
         frames: &mut Vec<DebugFrame>,
     ) {
-        // Text that follows tool arguments or text of another kind starts on
-        // its own line.
-        let after_tool_arguments = self.active_function_call_id.take().is_some();
-        if let Some((last_kind, false)) = self.last_text
-            && (after_tool_arguments || last_kind != kind)
-        {
-            self.append_text(at, kind, "\n", frames);
+        self.retry_pending = outcome.will_retry;
+        let message = outcome
+            .message
+            .map(|message| truncate_chars(&message, OUTCOME_MESSAGE_CHAR_LIMIT));
+        let mut summary = match (outcome.status, outcome.failure) {
+            (Some(status), None) => format!("{} answered {status}", outcome.upstream),
+            (Some(status), Some(_)) => format!("{} failed with {status}", outcome.upstream),
+            (None, Some(failure)) => format!("{} failed: {failure}", outcome.upstream),
+            (None, None) => format!("{} answered", outcome.upstream),
+        };
+        summary.push_str(&format!(" after {} ms", outcome.elapsed_ms));
+        if outcome.will_retry {
+            summary.push_str("; another attempt follows");
         }
-        self.append_text(at, kind, delta, frames);
-    }
-
-    fn append_function_call_delta(
-        &mut self,
-        at: Stamp,
-        call_id: &str,
-        delta: &str,
-        frames: &mut Vec<DebugFrame>,
-    ) {
-        if self.active_function_call_id.as_deref() != Some(call_id) {
-            self.ensure_newline(at, DebugSegmentKind::Tool, frames);
-            self.append_text(
-                at,
-                DebugSegmentKind::Tool,
-                &format!("tool arguments {}:\n", short_id(call_id)),
-                frames,
-            );
-            self.active_function_call_id = Some(call_id.to_string());
-        }
-        self.append_text(at, DebugSegmentKind::Tool, delta, frames);
-    }
-
-    /// A complete line of its own.
-    fn append_line(
-        &mut self,
-        at: Stamp,
-        kind: DebugSegmentKind,
-        line: &str,
-        frames: &mut Vec<DebugFrame>,
-    ) {
-        self.active_function_call_id = None;
-        self.ensure_newline(at, kind, frames);
-        self.append_text(at, kind, line, frames);
-        self.append_text(at, kind, "\n", frames);
-    }
-
-    fn ensure_newline(&mut self, at: Stamp, kind: DebugSegmentKind, frames: &mut Vec<DebugFrame>) {
-        if matches!(self.last_text, Some((_, false))) {
-            self.append_text(at, kind, "\n", frames);
-        }
+        let attempt = DebugAttempt {
+            // An outcome reported for an upstream other than the one the
+            // latest request went to still names its own upstream.
+            upstream: outcome.upstream,
+            base_url: String::new(),
+            model: String::new(),
+            round: self.attempt.round,
+            attempt: self.attempt.attempt,
+            status: outcome.status,
+            elapsed_ms: Some(outcome.elapsed_ms),
+            failure: outcome.failure.map(str::to_string),
+            message,
+            will_retry: outcome.will_retry,
+        };
+        self.push_timeline_event(
+            at,
+            "upstream_response".to_string(),
+            summary,
+            Some(attempt),
+            retained,
+            frames,
+        );
     }
 
     /// Broadcast `text` as its own frame and append it to the open tail.
+    /// `tool_call` carries the call id and tool name of tool-argument text.
     fn append_text(
         &mut self,
         at: Stamp,
         kind: DebugSegmentKind,
+        tool_call: Option<(&str, Option<&str>)>,
         text: &str,
         frames: &mut Vec<DebugFrame>,
     ) {
@@ -1409,19 +1745,23 @@ impl RequestRecord {
             timestamp_ms: at.timestamp_ms,
             payload_sequence: self.payload_sequence,
             kind,
+            call_id: tool_call.map(|(call_id, _)| call_id.to_string()),
+            name: tool_call.and_then(|(_, name)| name.map(str::to_string)),
             text: text.to_string(),
         };
         frames.push(segment_append_frame(&self.id, &segment));
         match &mut self.tail {
-            Some(tail) if tail.kind == kind && tail.payload_sequence == self.payload_sequence => {
+            Some(tail) if tail.continues_with(&segment) => {
                 tail.text.push_str(text);
+                if tail.name.is_none() {
+                    tail.name = segment.name;
+                }
             }
             _ => {
                 self.seal_tail();
                 self.tail = Some(segment);
             }
         }
-        self.last_text = Some((kind, text.ends_with('\n')));
         if self
             .tail
             .as_ref()
@@ -1487,6 +1827,7 @@ impl RequestRecord {
         at: Stamp,
         kind: String,
         summary: String,
+        attempt: Option<DebugAttempt>,
         retained: &mut Retained,
         frames: &mut Vec<DebugFrame>,
     ) {
@@ -1503,6 +1844,7 @@ impl RequestRecord {
                 payload_entry_count: None,
                 payload_retention_omitted: false,
                 images: Vec::new(),
+                attempt,
             },
         );
         frames.push(frame.clone());
@@ -1621,7 +1963,8 @@ impl RequestRecord {
         }
     }
 
-    /// Record the terminal status: completed, or failed with `error`.
+    /// Record the terminal status: failed with `error`, incomplete when the
+    /// output was cut at a token limit, completed otherwise.
     fn finish(
         &mut self,
         at: Stamp,
@@ -1629,17 +1972,9 @@ impl RequestRecord {
         retained: &mut Retained,
         frames: &mut Vec<DebugFrame>,
     ) {
-        self.active_function_call_id = None;
         let status = match &error {
-            Some(message) => {
-                self.append_line(
-                    at,
-                    DebugSegmentKind::Tool,
-                    &format!("failed: {message}"),
-                    frames,
-                );
-                DebugRequestStatus::Failed
-            }
+            Some(_) => DebugRequestStatus::Failed,
+            None if self.incomplete => DebugRequestStatus::Incomplete,
             None => DebugRequestStatus::Completed,
         };
         let request = Arc::make_mut(&mut self.request);
@@ -1648,6 +1983,7 @@ impl RequestRecord {
         if error.is_some() {
             request.error = error.clone();
         }
+        self.push_summary(frames);
         let status_frame = DebugFrame::encode(&DebugWsMessage::RequestStatus {
             response_id: self.id.to_string(),
             status,
@@ -1656,32 +1992,49 @@ impl RequestRecord {
         });
         self.status_frame = Some(status_frame.clone());
         frames.push(status_frame);
-        let (kind, summary) = match error {
-            Some(message) => ("failed", message),
-            None => ("completed", "completed".to_string()),
+        let (kind, summary) = match (error, status) {
+            (Some(message), _) => ("failed", message),
+            (None, DebugRequestStatus::Incomplete) => ("completed", "incomplete".to_string()),
+            (None, _) => ("completed", "completed".to_string()),
         };
-        self.push_timeline_event(at, kind.to_string(), summary, retained, frames);
+        self.push_timeline_event(at, kind.to_string(), summary, None, retained, frames);
     }
 }
 
+impl DebugSegment {
+    /// Whether `next` extends this run: the same kind, round and tool call.
+    fn continues_with(&self, next: &DebugSegment) -> bool {
+        self.kind == next.kind
+            && self.payload_sequence == next.payload_sequence
+            && self.call_id == next.call_id
+    }
+}
+
+/// Whether a finish or stop reason says the output was cut at a token limit.
+fn is_token_limit_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded"
+    )
+}
+
+/// `text` cut to at most `limit` characters, with an ellipsis when cut.
+fn truncate_chars(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((byte_index, _)) => format!("{}…", &text[..byte_index]),
+        None => text.to_string(),
+    }
+}
+
+/// The line a tool phase adds to the request's streamed text. Phases that
+/// restate what the text and payloads already show (a tool call handed to the
+/// client, a tool result the client sent) add none; each is still a timeline
+/// event.
 fn tool_phase_line(phase: &str, detail: &str) -> Option<String> {
     match phase {
-        "provider_tool_detected" => None,
-        "client_tool_handoff"
-        | "client_tool_result"
-        | "provider_tool_running"
-        | "provider_tool_completed" => Some(detail.to_string()),
+        "provider_tool_detected" | "client_tool_handoff" | "client_tool_result" => None,
+        "provider_tool_running" | "provider_tool_completed" => Some(detail.to_string()),
         _ => Some(format!("{phase}: {detail}")),
-    }
-}
-
-fn short_id(call_id: &str) -> String {
-    const LIMIT: usize = 18;
-    // The id comes from the upstream and may hold multi-byte characters, so
-    // cut it on a character boundary.
-    match call_id.char_indices().nth(LIMIT) {
-        Some((byte_index, _)) => format!("{}...", &call_id[..byte_index]),
-        None => call_id.to_string(),
     }
 }
 

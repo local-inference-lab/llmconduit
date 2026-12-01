@@ -25,6 +25,15 @@ impl LoadBalancer {
         })))
     }
 
+    /// Requests currently reserved on `provider`.
+    pub(super) fn outstanding(&self, provider: usize) -> usize {
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .providers
+            .get(provider)
+            .map_or(0, |load| load.outstanding)
+    }
+
     pub(super) fn reserve(&self, candidates: &[usize]) -> Option<Reservation> {
         // Selection and reservation share a lock so simultaneous arrivals see each other.
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());

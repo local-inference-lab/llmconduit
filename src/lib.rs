@@ -257,7 +257,8 @@ pub(crate) fn build_app_generation(
         }
         Arc::new(
             RoutingUpstreamClient::with_routes(providers, route_providers, route_specs)
-                .with_strict_routing(config.strict_routing),
+                .with_strict_routing(config.strict_routing)
+                .with_monitor(monitor.clone()),
         )
     } else {
         let primary_upstream = make_top_level_client();

@@ -279,7 +279,9 @@ fn request_started_event_counts_the_request_shape() {
         ]
     }))
     .expect("request deserializes");
-    let MonitorEventKind::RequestStarted { model, stats } = request_started_event(&request) else {
+    let MonitorEventKind::RequestStarted { model, stats, .. } =
+        request_started_event(&request, None)
+    else {
         panic!("request_started_event builds RequestStarted");
     };
     assert_eq!(model, "model-a");

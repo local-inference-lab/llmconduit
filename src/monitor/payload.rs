@@ -2,8 +2,11 @@
 //! request and response bodies, and extraction of inline base64 images.
 
 use super::DebugEventImage;
+use super::DebugOrigin;
 use super::DebugRequestStats;
+use super::DebugUpstream;
 use super::MonitorEventKind;
+use super::PREVIEW_CHAR_LIMIT;
 use crate::models::chat::ChatCompletionRequest;
 use crate::models::responses::ContentItem;
 use crate::models::responses::LocalShellAction;
@@ -379,8 +382,11 @@ fn push_json_path_key(path: &mut String, key: &str) {
 }
 
 /// The [`MonitorEventKind::RequestStarted`] event for a Responses request: its
-/// model and the shape of its input.
-pub(crate) fn request_started_event(request: &ResponsesRequest) -> MonitorEventKind {
+/// model, the shape of its input, and where the request came from.
+pub(crate) fn request_started_event(
+    request: &ResponsesRequest,
+    origin: Option<DebugOrigin>,
+) -> MonitorEventKind {
     let messages_with_role = |wanted: &str| {
         request
             .input
@@ -426,7 +432,85 @@ pub(crate) fn request_started_event(request: &ResponsesRequest) -> MonitorEventK
             input_chars: request.input.iter().map(response_item_chars).sum(),
             instructions_chars: request.instructions.chars().count(),
         },
+        origin,
+        preview: request
+            .input
+            .iter()
+            .rev()
+            .filter_map(|item| match item {
+                ResponseItem::Message { role, content, .. } if role == "user" => Some(
+                    content
+                        .iter()
+                        .filter_map(|content| match content {
+                            ContentItem::InputText { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            })
+            .map(|text| preview_of(&text))
+            .find(|preview| !preview.is_empty())
+            .unwrap_or_default(),
     }
+}
+
+/// The start of `text` as a one-line preview: runs of whitespace collapsed,
+/// at most [`PREVIEW_CHAR_LIMIT`] characters.
+fn preview_of(text: &str) -> String {
+    let mut preview = String::new();
+    for word in text.split_whitespace() {
+        if !preview.is_empty() {
+            preview.push(' ');
+        }
+        preview.push_str(word);
+        if preview.len() >= PREVIEW_CHAR_LIMIT * 4 {
+            break;
+        }
+    }
+    if let Some((byte_index, _)) = preview.char_indices().nth(PREVIEW_CHAR_LIMIT) {
+        preview.truncate(byte_index);
+    }
+    preview
+}
+
+/// The text of a message's content in any of the client protocols: a string,
+/// or the text parts of a content array.
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text.as_str()),
+                other => other.get("text").and_then(Value::as_str),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// A preview of the last user message of a request body: the last `user`
+/// entry of `messages` or `input` that carries text, a string `input`, or a
+/// legacy `prompt`. A user entry that only returns tool results has no text
+/// and is passed over.
+fn body_preview(body: &JsonMap<String, Value>) -> String {
+    let last_user = body_entries(body)
+        .iter()
+        .rev()
+        .filter(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|entry| entry.get("content"))
+        .map(content_text)
+        .find(|text| !text.trim().is_empty());
+    let text = last_user.or_else(|| {
+        ["input", "prompt"]
+            .into_iter()
+            .find_map(|key| body.get(key).and_then(Value::as_str))
+            .map(str::to_string)
+    });
+    text.map(|text| preview_of(&text)).unwrap_or_default()
 }
 
 fn chars(text: &str) -> usize {
@@ -539,9 +623,152 @@ pub(crate) fn final_response_event(resource: &ResponseResource) -> MonitorEventK
     }
 }
 
-/// The [`MonitorEventKind::UpstreamRequest`] event for one chat POST, built
-/// from the request body that goes on the wire.
-pub(crate) fn upstream_request_event(request: &ChatCompletionRequest) -> MonitorEventKind {
+/// The conversation entries of a request body: chat or Messages `messages`,
+/// or Responses `input` items.
+fn body_entries(body: &JsonMap<String, Value>) -> &[Value] {
+    body.get("messages")
+        .or_else(|| body.get("input"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn value_chars(value: &Value) -> usize {
+    match value {
+        Value::String(text) => chars(text),
+        Value::Null => 0,
+        other => chars(&other.to_string()),
+    }
+}
+
+/// The [`MonitorEventKind::RequestStarted`] event for a request body in any
+/// of the client protocols: its model and the shape of its conversation.
+pub(crate) fn body_started_event(
+    body: &JsonMap<String, Value>,
+    origin: DebugOrigin,
+) -> MonitorEventKind {
+    let entries = body_entries(body);
+    let with_role = |role: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry.get("role").and_then(Value::as_str) == Some(role))
+            .count()
+    };
+    let with_type = |kinds: &[&str]| {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kinds.contains(&kind))
+            })
+            .count()
+    };
+    // Chat tool calls sit on assistant messages and Messages tool blocks sit
+    // inside message content; Responses carries both as input items.
+    let blocks_of_type = |kind: &str| {
+        entries
+            .iter()
+            .filter_map(|entry| entry.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some(kind))
+            .count()
+    };
+    let chat_tool_calls: usize = entries
+        .iter()
+        .filter_map(|entry| entry.get("tool_calls").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    let function_calls =
+        with_type(&["function_call"]) + chat_tool_calls + blocks_of_type("tool_use");
+    let function_outputs =
+        with_type(&["function_call_output"]) + with_role("tool") + blocks_of_type("tool_result");
+    let user_messages = with_role("user");
+    MonitorEventKind::RequestStarted {
+        model: body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        stats: DebugRequestStats {
+            input_items: entries.len(),
+            tool_count: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            turn_count: user_messages,
+            user_messages,
+            assistant_messages: with_role("assistant"),
+            system_messages: with_role("system"),
+            developer_messages: with_role("developer"),
+            reasoning_items: with_type(&["reasoning"]) + blocks_of_type("thinking"),
+            function_calls,
+            function_outputs,
+            tool_items: function_calls
+                + function_outputs
+                + with_type(&["custom_tool_call", "custom_tool_call_output"]),
+            input_chars: match body.get("input") {
+                Some(Value::String(text)) => chars(text),
+                _ => entries
+                    .iter()
+                    .filter_map(|entry| entry.get("content").or_else(|| entry.get("output")))
+                    .map(value_chars)
+                    .sum(),
+            },
+            instructions_chars: body
+                .get("instructions")
+                .or_else(|| body.get("system"))
+                .map_or(0, value_chars),
+        },
+        origin: Some(origin),
+        preview: body_preview(body),
+    }
+}
+
+/// [`body_started_event`] for a body as received. A body that is not a JSON
+/// object reports no model and an empty conversation.
+pub(crate) fn bytes_started_event(body: &[u8], origin: DebugOrigin) -> MonitorEventKind {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(body)) => body_started_event(&body, origin),
+        _ => MonitorEventKind::RequestStarted {
+            model: String::new(),
+            stats: DebugRequestStats::default(),
+            origin: Some(origin),
+            preview: String::new(),
+        },
+    }
+}
+
+/// The [`MonitorEventKind::RequestPayload`] event for a parsed request body
+/// in any of the client protocols.
+pub(crate) fn body_payload_event(body: &JsonMap<String, Value>) -> MonitorEventKind {
+    MonitorEventKind::RequestPayload {
+        payload: PayloadPreview::of(body),
+        entry_count: body_entries(body).len(),
+    }
+}
+
+/// The [`MonitorEventKind::RequestPayload`] event for a request body as the
+/// client sent it. A body that is not JSON is shown as one string.
+pub(crate) fn client_request_event(body: &[u8]) -> MonitorEventKind {
+    let value = serde_json::from_slice::<Value>(body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+    MonitorEventKind::RequestPayload {
+        entry_count: value
+            .get("messages")
+            .or_else(|| value.get("input"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        payload: PayloadPreview::of(&value),
+    }
+}
+
+/// The [`MonitorEventKind::UpstreamRequest`] event for one chat POST to
+/// `target`, built from the request body that goes on the wire.
+pub(crate) fn upstream_request_event(
+    request: &ChatCompletionRequest,
+    target: DebugUpstream,
+) -> MonitorEventKind {
     let message_chars: usize = request
         .messages
         .iter()
@@ -572,13 +799,14 @@ pub(crate) fn upstream_request_event(request: &ChatCompletionRequest) -> Monitor
         message_count: request.messages.len(),
         prompt_chars: message_chars + tool_chars + extra_chars,
         payload: PayloadPreview::of(request),
+        target: Some(target),
     }
 }
 
 /// The [`MonitorEventKind::UpstreamRequest`] event for a request body that is
-/// forwarded to an upstream in the client's own protocol: a chat or Messages
+/// forwarded to `target` in the client's own protocol: a chat or Messages
 /// body with `messages`, or a Responses body with `input`.
-pub(crate) fn forwarded_request_event(body: &Value) -> MonitorEventKind {
+pub(crate) fn forwarded_request_event(body: &Value, target: DebugUpstream) -> MonitorEventKind {
     let field_chars = |key: &str| match body.get(key) {
         None | Some(Value::Null) => 0,
         Some(Value::String(text)) => chars(text),
@@ -595,7 +823,16 @@ pub(crate) fn forwarded_request_event(body: &Value) -> MonitorEventKind {
             .map(field_chars)
             .sum(),
         payload: PayloadPreview::of(body),
+        target: Some(target),
     }
+}
+
+/// [`forwarded_request_event`] for a body forwarded as the bytes the client
+/// sent. A body that is not JSON is shown as one string.
+pub(crate) fn forwarded_bytes_event(body: &[u8], target: DebugUpstream) -> MonitorEventKind {
+    let value = serde_json::from_slice::<Value>(body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
+    forwarded_request_event(&value, target)
 }
 
 #[cfg(test)]

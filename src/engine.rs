@@ -33,6 +33,7 @@ use crate::models::responses::ResponseUsage;
 use crate::models::responses::ResponsesEnvelope;
 use crate::models::responses::ResponsesRequest;
 use crate::models::responses::WebSearchAction;
+use crate::monitor::ClientCapture;
 use crate::monitor::MonitorEventKind;
 use crate::monitor::MonitorHub;
 use crate::monitor::preview_json;
@@ -712,6 +713,7 @@ impl Gateway {
         self.monitor.emit_with(response_id, || {
             MonitorEventKind::FunctionCallArgumentsDelta {
                 call_id: call_id.clone(),
+                name: name.clone(),
                 delta: delta.clone(),
             }
         });
@@ -775,7 +777,20 @@ impl Gateway {
 
     pub async fn stream_responses(
         self: Arc<Self>,
+        request: ResponsesRequest,
+    ) -> AppResult<ReceiverStream<SseEvent>> {
+        self.stream_responses_from(request, &mut None).await
+    }
+
+    /// [`stream_responses`](Self::stream_responses) for a request the HTTP
+    /// layer received. `capture` describes that request for the debug hub and
+    /// is taken once the turn is running and reports itself; it is left in
+    /// place when the request is refused before that, so the caller can report
+    /// the refusal.
+    pub(crate) async fn stream_responses_from(
+        self: Arc<Self>,
         mut request: ResponsesRequest,
+        capture: &mut Option<ClientCapture>,
     ) -> AppResult<ReceiverStream<SseEvent>> {
         // Stop sequences are validated before the stream exists, so a request
         // with too many of them is refused with its HTTP status and emits no
@@ -879,10 +894,16 @@ impl Gateway {
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (tx, rx) = mpsc::channel(128);
         let gateway = Arc::clone(&self);
+        let capture = capture.take();
+        // A streamed response has already answered 200 when a turn fails.
+        let streamed = capture
+            .as_ref()
+            .map_or(request.stream, |capture| capture.origin.stream);
         tokio::spawn(async move {
             let result = gateway
                 .run_turn(
                     response_id.clone(),
+                    capture,
                     request,
                     lowered.messages,
                     lowered.tools,
@@ -905,6 +926,12 @@ impl Gateway {
                         });
                     return;
                 }
+                gateway.monitor.emit_with(response_id.as_str(), || {
+                    MonitorEventKind::ResponseMeta {
+                        http_status: Some(if streamed { 200 } else { err.status.as_u16() }),
+                        finish_reason: None,
+                    }
+                });
                 gateway
                     .monitor
                     .emit_with(response_id.as_str(), || MonitorEventKind::Failed {
@@ -939,6 +966,7 @@ impl Gateway {
     async fn run_turn(
         &self,
         response_id: String,
+        capture: Option<ClientCapture>,
         request: ResponsesRequest,
         mut current_messages: Vec<ChatMessage>,
         mut tools: Vec<crate::models::chat::ChatTool>,
@@ -959,12 +987,21 @@ impl Gateway {
         // warn log and counter. Shared with every upstream request of the
         // response: the bare leaf or the failover layer records the name.
         let serving_provider = Arc::new(crate::upstream::ServingProvider::default());
+        // The debug hub shows the body the client sent when the HTTP layer
+        // captured it, and the converted request otherwise.
+        let (origin, client_body) = match capture {
+            Some(capture) => (Some(capture.origin), Some(capture.body)),
+            None => (None, None),
+        };
         self.monitor.emit_with(response_id.as_str(), || {
-            crate::monitor::request_started_event(&request)
+            crate::monitor::request_started_event(&request, origin)
         });
-        self.monitor.emit_with(response_id.as_str(), || {
-            crate::monitor::request_payload_event(&request)
-        });
+        self.monitor
+            .emit_with(response_id.as_str(), || match &client_body {
+                Some(body) => crate::monitor::client_request_event(body),
+                None => crate::monitor::request_payload_event(&request),
+            });
+        drop(client_body);
         // `trailing_tool_output_items` reverse-walks the request tail and
         // allocates a `Vec`, so gate the whole loop on `is_enabled()` to keep the
         // disabled (`MonitorHub::disabled()`) path zero-overhead — the inner
@@ -1578,6 +1615,11 @@ impl Gateway {
         } else {
             self.send_event(&tx, completed_event(resource)).await?;
         }
+        self.monitor
+            .emit_with(response_id.as_str(), || MonitorEventKind::ResponseMeta {
+                http_status: Some(200),
+                finish_reason: last_finish_reason.clone(),
+            });
         self.monitor.emit(response_id, MonitorEventKind::Completed);
         Ok(())
     }

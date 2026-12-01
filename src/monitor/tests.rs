@@ -1,9 +1,15 @@
+use super::CLIENT_CHAR_LIMIT;
 use super::DebugFrame;
+use super::DebugOrigin;
+use super::DebugPath;
+use super::DebugProtocol;
+use super::DebugRequest;
 use super::DebugRequestStats;
 use super::DebugRequestStatus;
 use super::DebugSegment;
 use super::DebugSegmentKind;
 use super::DebugTimelineEvent;
+use super::DebugUpstream;
 use super::DebugWsMessage;
 use super::EntryContent;
 use super::IMAGE_REFERENCE_PREFIX;
@@ -11,11 +17,14 @@ use super::Limits;
 use super::MonitorEventKind;
 use super::MonitorHub;
 use super::MonitorState;
+use super::OUTCOME_MESSAGE_CHAR_LIMIT;
+use super::PREVIEW_CHAR_LIMIT;
 use super::PayloadPreview;
 use super::REQUEST_EVENT_LIMIT;
 use super::REQUEST_RETENTION_MS;
 use super::REQUEST_TEXT_BYTE_LIMIT;
 use super::SnapshotItem;
+use super::UpstreamOutcome;
 use super::payload::ImageHash;
 use super::segment_append_frame;
 use pretty_assertions::assert_eq;
@@ -36,6 +45,8 @@ fn started(model: &str) -> MonitorEventKind {
             input_chars: 5,
             ..DebugRequestStats::default()
         },
+        origin: None,
+        preview: String::new(),
     }
 }
 
@@ -63,6 +74,7 @@ fn upstream_request(body: &Value) -> MonitorEventKind {
         message_count: 0,
         prompt_chars: 0,
         payload: PayloadPreview::of(body),
+        target: None,
     }
 }
 
@@ -328,7 +340,7 @@ fn snapshot_is_framed_by_hello_and_snapshot_done() {
     assert!(matches!(
         messages.first(),
         Some(DebugWsMessage::Hello {
-            protocol_version: 3,
+            protocol_version: 4,
             history_limit: 8,
             history_retention_ms: REQUEST_RETENTION_MS,
         })
@@ -381,6 +393,9 @@ fn frames_built_from_borrowed_parts_decode_as_their_message() {
         [
             "request_upsert",
             "event_append",
+            // The first streamed text stamps the first-token time on the
+            // summary, which is sent again.
+            "request_upsert",
             "segment_append",
             "event_append"
         ]
@@ -472,31 +487,47 @@ fn streamed_text_is_stored_as_sent() {
             .filter(|segment| segment.kind == DebugSegmentKind::Tool)
             .map(|segment| segment.text.as_str())
             .collect();
-        assert_eq!(tool, "\nfetched https://example.com/a\n");
+        assert_eq!(tool, "fetched https://example.com/a\n");
     }
 }
 
 #[test]
-fn text_of_another_kind_and_tool_arguments_start_on_their_own_line() {
+fn tool_arguments_are_runs_of_their_own_per_call_and_carry_the_tool_name() {
     let hub = MonitorHub::new(8);
     hub.emit("resp_1", started("model-a"));
     hub.emit("resp_1", reasoning("thinking"));
     hub.emit("resp_1", output("answer"));
-    for delta in ["{\"q\":", "1}"] {
-        hub.emit(
-            "resp_1",
-            MonitorEventKind::FunctionCallArgumentsDelta {
-                call_id: "café_☕_überlang_call_id_9876543210".to_string(),
-                delta: delta.to_string(),
-            },
-        );
-    }
+    let arguments = |call_id: &str, name: Option<&str>, delta: &str| {
+        MonitorEventKind::FunctionCallArgumentsDelta {
+            call_id: call_id.to_string(),
+            name: name.map(str::to_string),
+            delta: delta.to_string(),
+        }
+    };
+    // The first delta of a call may arrive before the stream names the tool.
+    hub.emit("resp_1", arguments("call_a", None, "{\"q\":"));
+    hub.emit("resp_1", arguments("call_a", Some("lookup"), "1}"));
+    hub.emit("resp_1", arguments("call_b", Some("read_file"), "{}"));
     hub.emit(
         "resp_1",
         MonitorEventKind::RefusalDelta {
             delta: "no".to_string(),
         },
     );
+    // A server tool phase writes a line; a hand-off to the client is only a
+    // timeline event, as the tool call itself is already in the text.
+    for (phase, detail) in [
+        ("client_tool_handoff", "handing off"),
+        ("provider_tool_running", "web_search: rust"),
+    ] {
+        hub.emit(
+            "resp_1",
+            MonitorEventKind::ToolPhase {
+                phase: phase.to_string(),
+                detail: detail.to_string(),
+            },
+        );
+    }
     hub.emit(
         "resp_1",
         MonitorEventKind::Failed {
@@ -505,26 +536,49 @@ fn text_of_another_kind_and_tool_arguments_start_on_their_own_line() {
     );
 
     let messages = hub.snapshot().messages;
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| matches!(
+                message,
+                DebugWsMessage::EventAppend { event, .. }
+                    if event.kind == "client_tool_handoff" || event.kind == "provider_tool_running"
+            ))
+            .count(),
+        2,
+        "both phases are timeline events"
+    );
     let runs: Vec<_> = messages
         .iter()
         .filter_map(|message| match message {
-            DebugWsMessage::SegmentAppend { segment, .. } => {
-                Some((segment.kind, segment.text.as_str()))
-            }
+            DebugWsMessage::SegmentAppend { segment, .. } => Some((
+                segment.kind,
+                segment.call_id.as_deref(),
+                segment.name.as_deref(),
+                segment.text.as_str(),
+            )),
             _ => None,
         })
         .collect();
     assert_eq!(
         runs,
         [
-            (DebugSegmentKind::Reasoning, "thinking"),
-            (DebugSegmentKind::Output, "\nanswer"),
+            (DebugSegmentKind::Reasoning, None, None, "thinking"),
+            (DebugSegmentKind::Output, None, None, "answer"),
             (
-                DebugSegmentKind::Tool,
-                "\ntool arguments café_☕_überlang_ca...:\n{\"q\":1}"
+                DebugSegmentKind::ToolCall,
+                Some("call_a"),
+                Some("lookup"),
+                "{\"q\":1}"
             ),
-            (DebugSegmentKind::Output, "\nno"),
-            (DebugSegmentKind::Tool, "\nfailed: boom\n"),
+            (
+                DebugSegmentKind::ToolCall,
+                Some("call_b"),
+                Some("read_file"),
+                "{}"
+            ),
+            (DebugSegmentKind::Output, None, None, "no"),
+            (DebugSegmentKind::Tool, None, None, "web_search: rust\n"),
         ]
     );
     assert!(messages.iter().any(|message| matches!(
@@ -538,16 +592,6 @@ fn text_of_another_kind_and_tool_arguments_start_on_their_own_line() {
             if request.status == DebugRequestStatus::Failed
                 && request.error.as_deref() == Some("boom")
     )));
-}
-
-#[test]
-fn short_id_cuts_on_a_character_boundary() {
-    let multibyte = "café_☕_tool_call_überlang_id_0123456789";
-    let expected: String = multibyte.chars().take(18).collect();
-    assert_eq!(super::short_id(multibyte), format!("{expected}..."));
-    assert_eq!(super::short_id("call_123"), "call_123");
-    let exactly_18 = "é".repeat(18);
-    assert_eq!(super::short_id(&exactly_18), exactly_18);
 }
 
 #[test]
@@ -580,13 +624,13 @@ fn adjacent_deltas_of_one_kind_are_coalesced_and_sealed_at_the_chunk_limit() {
             (DebugSegmentKind::Output, "a".repeat(32)),
             (DebugSegmentKind::Output, "a".repeat(32)),
             (DebugSegmentKind::Output, "a".repeat(16)),
-            (DebugSegmentKind::Reasoning, "\nbbbb".to_string()),
+            (DebugSegmentKind::Reasoning, "bbbb".to_string()),
         ]
     );
     let record = state.records.get("resp_1").expect("record");
     assert_eq!(
         record.tail.as_ref().map(|tail| tail.text.as_str()),
-        Some("\nbbbb")
+        Some("bbbb")
     );
     assert_counters_consistent(&state);
 }
@@ -639,6 +683,7 @@ fn snapshot_replays_the_frames_a_live_subscriber_saw() {
             "resp_a",
             MonitorEventKind::FunctionCallArgumentsDelta {
                 call_id: "call_1".to_string(),
+                name: Some("lookup".to_string()),
                 delta: delta.to_string(),
             },
         );
@@ -749,7 +794,7 @@ impl RequestFrames {
     }
 }
 
-/// Join each run of adjacent text frames of one kind and round into the frame
+/// Join each run of adjacent text frames of one kind, round and tool call into the frame
 /// the hub stores for it: the first delta's sequence and time, all the text.
 fn coalesce_text(response_id: &str, timeline: &[String]) -> Vec<String> {
     let mut coalesced = Vec::new();
@@ -766,11 +811,11 @@ fn coalesce_text(response_id: &str, timeline: &[String]) -> Vec<String> {
     for text in timeline {
         match serde_json::from_str(text).expect("frame decodes") {
             DebugWsMessage::SegmentAppend { segment, .. } => match &mut run {
-                Some(open)
-                    if open.kind == segment.kind
-                        && open.payload_sequence == segment.payload_sequence =>
-                {
+                Some(open) if open.continues_with(&segment) => {
                     open.text.push_str(&segment.text);
+                    if open.name.is_none() {
+                        open.name = segment.name;
+                    }
                 }
                 _ => {
                     flush(&mut run, &mut coalesced);
@@ -811,10 +856,10 @@ fn payload_events_separate_the_text_of_two_rounds() {
     assert_eq!(
         order,
         [
-            "Responses request",
+            "entries=0",
             "before",
-            "round=1 messages=0 prompt_chars=0",
-            "round=2 messages=0 prompt_chars=0",
+            "round=1 attempt=1 messages=0 prompt_chars=0",
+            "round=2 attempt=1 messages=0 prompt_chars=0",
             "after"
         ]
     );
@@ -828,13 +873,10 @@ fn payload_events_separate_the_text_of_two_rounds() {
             .sequence
     };
     let segments = segments(&frames);
-    assert_eq!(
-        segments[0].payload_sequence,
-        sequence_of("Responses request")
-    );
+    assert_eq!(segments[0].payload_sequence, sequence_of("entries=0"));
     assert_eq!(
         segments[1].payload_sequence,
-        sequence_of("round=2 messages=0 prompt_chars=0")
+        sequence_of("round=2 attempt=1 messages=0 prompt_chars=0")
     );
 }
 
@@ -915,7 +957,10 @@ fn request_payload_budget_drops_the_oldest_bodies_and_keeps_the_newest() {
     assert_eq!(bodies, [false, false, true, true]);
     let omitted = &stored[0];
     assert!(omitted.payload_retention_omitted);
-    assert_eq!(omitted.summary, "round=1 messages=0 prompt_chars=0");
+    assert_eq!(
+        omitted.summary,
+        "round=1 attempt=1 messages=0 prompt_chars=0"
+    );
     assert!(
         omitted
             .payload_original_chars
@@ -1268,6 +1313,7 @@ fn counters_match_a_recount_across_inserts_and_evictions() {
             6 => reasoning(&"é".repeat(1 + next(30) as usize)),
             7 => MonitorEventKind::FunctionCallArgumentsDelta {
                 call_id: format!("call_{}", next(2)),
+                name: None,
                 delta: "{}".to_string(),
             },
             8 => MonitorEventKind::ToolPhase {
@@ -1302,4 +1348,355 @@ fn counters_match_a_recount_across_inserts_and_evictions() {
     assert!(state.records.is_empty() && state.order.is_empty());
     assert_eq!(state.retained.bytes(), 0);
     assert!(state.retained.images.images.is_empty());
+}
+
+fn upstream_request_to(name: &str, model: &str) -> MonitorEventKind {
+    MonitorEventKind::UpstreamRequest {
+        message_count: 1,
+        prompt_chars: 2,
+        payload: PayloadPreview::of(&json!({ "model": model, "messages": [] })),
+        target: Some(DebugUpstream {
+            name: name.to_string(),
+            base_url: format!("http://{name}.test/v1"),
+            model: model.to_string(),
+        }),
+    }
+}
+
+fn outcome(
+    upstream: &str,
+    status: Option<u16>,
+    failure: Option<&'static str>,
+    will_retry: bool,
+) -> MonitorEventKind {
+    MonitorEventKind::UpstreamOutcome(UpstreamOutcome {
+        upstream: upstream.to_string(),
+        status,
+        elapsed_ms: 12,
+        failure,
+        message: failure.map(|failure| format!("{failure} detail")),
+        will_retry,
+    })
+}
+
+/// The latest summary of `response_id` among `frames`.
+fn latest_summary(frames: &[DebugFrame], response_id: &str) -> DebugRequest {
+    frames
+        .iter()
+        .filter_map(|frame| match frame.decode() {
+            DebugWsMessage::RequestUpsert { request } if request.response_id == response_id => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("a summary was sent")
+}
+
+#[test]
+fn request_origin_is_kept_on_the_summary_with_a_bounded_client() {
+    let hub = MonitorHub::new(8);
+    let long_agent = format!("  claude-cli/2.1 {}", "é".repeat(400));
+    hub.emit(
+        "resp_1",
+        MonitorEventKind::RequestStarted {
+            model: "alias".to_string(),
+            stats: DebugRequestStats::default(),
+            origin: Some(DebugOrigin::new(
+                DebugProtocol::ResponsesWs,
+                DebugPath::Native,
+                &long_agent,
+                true,
+            )),
+            preview: "p".repeat(PREVIEW_CHAR_LIMIT * 2),
+        },
+    );
+    let summary = latest_summary(&snapshot_frames(&hub), "resp_1");
+    let origin = summary.origin.expect("origin is reported");
+    assert_eq!(origin.protocol, DebugProtocol::ResponsesWs);
+    assert_eq!(origin.path, DebugPath::Native);
+    assert!(origin.stream);
+    assert!(origin.client.starts_with("claude-cli/2.1 é"));
+    assert_eq!(origin.client.chars().count(), CLIENT_CHAR_LIMIT + 1);
+    assert!(origin.client.ends_with('…'));
+    assert_eq!(summary.preview.chars().count(), PREVIEW_CHAR_LIMIT + 1);
+    assert_eq!(
+        serde_json::to_value(&origin).expect("origin serializes")["protocol"],
+        "responses_ws"
+    );
+
+    // A request reported without an origin serializes without the field.
+    hub.emit("resp_2", started("model-b"));
+    let summary = latest_summary(&snapshot_frames(&hub), "resp_2");
+    assert_eq!(summary.origin, None);
+    let value = serde_json::to_value(&summary).expect("summary serializes");
+    for absent in [
+        "origin",
+        "preview",
+        "upstream",
+        "upstream_requests",
+        "first_token_at_ms",
+        "http_status",
+        "finish_reason",
+    ] {
+        assert!(
+            value.get(absent).is_none(),
+            "{absent} is omitted while unset"
+        );
+    }
+}
+
+#[test]
+fn upstream_requests_are_numbered_by_round_and_attempt_from_their_outcomes() {
+    let hub = MonitorHub::new(8);
+    let mut receiver = hub.subscribe();
+    hub.emit("resp_1", started("alias"));
+    // Round 1: the first upstream fails over, the second one's stream breaks
+    // before its first chunk, the third serves.
+    hub.emit("resp_1", upstream_request_to("a", "model-a"));
+    hub.emit("resp_1", outcome("a", Some(503), Some("status"), true));
+    hub.emit("resp_1", upstream_request_to("b", "model-b"));
+    hub.emit("resp_1", outcome("b", Some(200), None, false));
+    hub.emit("resp_1", outcome("b", None, Some("stream_error"), true));
+    hub.emit("resp_1", upstream_request_to("c", "model-c"));
+    hub.emit("resp_1", outcome("c", Some(200), None, false));
+    hub.emit("resp_1", output("searching"));
+    // Round 2: a further upstream call of the same turn.
+    hub.emit("resp_1", upstream_request_to("c", "model-c"));
+    hub.emit("resp_1", outcome("c", None, Some("unreachable"), false));
+
+    type Row = (
+        String,
+        String,
+        usize,
+        usize,
+        Option<u16>,
+        Option<String>,
+        bool,
+    );
+    let row = |kind: &str,
+               upstream: &str,
+               round: usize,
+               attempt: usize,
+               status: Option<u16>,
+               failure: Option<&str>,
+               will_retry: bool|
+     -> Row {
+        (
+            kind.to_string(),
+            upstream.to_string(),
+            round,
+            attempt,
+            status,
+            failure.map(str::to_string),
+            will_retry,
+        )
+    };
+    let request = "upstream_request";
+    let response = "upstream_response";
+    let live = drain(&mut receiver);
+    for frames in [live.clone(), snapshot_frames(&hub)] {
+        let attempts: Vec<Row> = events(&frames)
+            .into_iter()
+            .filter_map(|event| {
+                let attempt = event.attempt?;
+                Some((
+                    event.kind,
+                    attempt.upstream,
+                    attempt.round,
+                    attempt.attempt,
+                    attempt.status,
+                    attempt.failure,
+                    attempt.will_retry,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                row(request, "a", 1, 1, None, None, false),
+                row(response, "a", 1, 1, Some(503), Some("status"), true),
+                row(request, "b", 1, 2, None, None, false),
+                row(response, "b", 1, 2, Some(200), None, false),
+                row(response, "b", 1, 2, None, Some("stream_error"), true),
+                row(request, "c", 1, 3, None, None, false),
+                row(response, "c", 1, 3, Some(200), None, false),
+                row(request, "c", 2, 1, None, None, false),
+                row(response, "c", 2, 1, None, Some("unreachable"), false),
+            ]
+        );
+    }
+    let requests: Vec<_> = events(&live)
+        .into_iter()
+        .filter(|event| event.kind == "upstream_request")
+        .collect();
+    assert_eq!(
+        requests[1].summary,
+        "round=1 attempt=2 messages=1 prompt_chars=2"
+    );
+    let attempt = requests[1].attempt.as_ref().expect("attempt");
+    assert_eq!(attempt.base_url, "http://b.test/v1");
+    assert_eq!(attempt.model, "model-b");
+    let failed = events(&live)
+        .into_iter()
+        .find(|event| event.kind == "upstream_response")
+        .expect("outcome event");
+    assert_eq!(
+        failed.summary,
+        "a failed with 503 after 12 ms; another attempt follows"
+    );
+    assert_eq!(
+        failed
+            .attempt
+            .and_then(|attempt| attempt.message)
+            .as_deref(),
+        Some("status detail")
+    );
+
+    // The summary names the target of the latest request and counts them all.
+    let summary = latest_summary(&live, "resp_1");
+    assert_eq!(summary.upstream_requests, 4);
+    assert_eq!(
+        summary.upstream,
+        Some(DebugUpstream {
+            name: "c".to_string(),
+            base_url: "http://c.test/v1".to_string(),
+            model: "model-c".to_string(),
+        })
+    );
+    assert_eq!(summary.model, "alias", "the requested model is kept");
+    assert_eq!(
+        latest_summary(&snapshot_frames(&hub), "resp_1").upstream,
+        summary.upstream
+    );
+}
+
+#[test]
+fn first_token_time_response_meta_and_incomplete_status_reach_the_summary() {
+    let mut state = MonitorState::new(Limits::new(8));
+    let mut live = Vec::new();
+    state.apply("resp_1", 1_000, started("model-a"), &mut live);
+    assert_eq!(latest_summary(&live, "resp_1").first_token_at_ms, None);
+    state.apply("resp_1", 1_100, output(""), &mut live);
+    assert_eq!(
+        latest_summary(&live, "resp_1").first_token_at_ms,
+        None,
+        "an empty delta is not a token"
+    );
+    state.apply("resp_1", 1_250, reasoning("hm"), &mut live);
+    state.apply("resp_1", 1_400, output("answer"), &mut live);
+    assert_eq!(
+        latest_summary(&live, "resp_1").first_token_at_ms,
+        Some(1_250),
+        "the first delta of any kind is the first token"
+    );
+    state.apply(
+        "resp_1",
+        1_900,
+        MonitorEventKind::ResponseMeta {
+            http_status: Some(200),
+            finish_reason: Some("length".to_string()),
+        },
+        &mut live,
+    );
+    state.apply("resp_1", 2_000, MonitorEventKind::Completed, &mut live);
+
+    for frames in [live.clone(), state_frames(&state)] {
+        let summary = latest_summary(&frames, "resp_1");
+        assert_eq!(summary.status, DebugRequestStatus::Incomplete);
+        assert_eq!(summary.http_status, Some(200));
+        assert_eq!(summary.finish_reason.as_deref(), Some("length"));
+        assert_eq!(summary.first_token_at_ms, Some(1_250));
+        assert_eq!(summary.completed_at_ms, Some(2_000));
+        assert!(frames.iter().any(|frame| matches!(
+            frame.decode(),
+            DebugWsMessage::RequestStatus {
+                status: DebugRequestStatus::Incomplete,
+                error: None,
+                ..
+            }
+        )));
+    }
+    // One summary per change: start, first token, finish.
+    let upserts = live
+        .iter()
+        .filter(|frame| matches!(frame.decode(), DebugWsMessage::RequestUpsert { .. }))
+        .count();
+    assert_eq!(upserts, 3);
+
+    // A first token that is a tool-call argument counts too, and a final
+    // response that reports `incomplete` marks the request without a reason.
+    let mut live = Vec::new();
+    state.apply("resp_2", 3_000, started("model-a"), &mut live);
+    state.apply(
+        "resp_2",
+        3_100,
+        MonitorEventKind::FunctionCallArgumentsDelta {
+            call_id: "call_1".to_string(),
+            name: Some("lookup".to_string()),
+            delta: "{".to_string(),
+        },
+        &mut live,
+    );
+    state.apply(
+        "resp_2",
+        3_200,
+        MonitorEventKind::FinalResponse {
+            status: "incomplete".to_string(),
+            payload: PayloadPreview::of(&json!({ "output": [] })),
+            entry_count: 0,
+        },
+        &mut live,
+    );
+    state.apply("resp_2", 3_300, MonitorEventKind::Completed, &mut live);
+    let summary = latest_summary(&live, "resp_2");
+    assert_eq!(summary.first_token_at_ms, Some(3_100));
+    assert_eq!(summary.status, DebugRequestStatus::Incomplete);
+
+    // A failure wins over an incomplete output, and keeps the reported status.
+    let mut live = Vec::new();
+    state.apply("resp_3", 4_000, started("model-a"), &mut live);
+    state.apply(
+        "resp_3",
+        4_100,
+        MonitorEventKind::ResponseMeta {
+            http_status: Some(502),
+            finish_reason: Some("length".to_string()),
+        },
+        &mut live,
+    );
+    state.apply(
+        "resp_3",
+        4_200,
+        MonitorEventKind::Failed {
+            message: "upstream closed".to_string(),
+        },
+        &mut live,
+    );
+    let summary = latest_summary(&live, "resp_3");
+    assert_eq!(summary.status, DebugRequestStatus::Failed);
+    assert_eq!(summary.http_status, Some(502));
+    assert_eq!(summary.error.as_deref(), Some("upstream closed"));
+}
+
+#[test]
+fn a_long_outcome_message_is_cut() {
+    let hub = MonitorHub::new(8);
+    hub.emit("resp_1", started("model-a"));
+    hub.emit(
+        "resp_1",
+        MonitorEventKind::UpstreamOutcome(UpstreamOutcome {
+            upstream: "a".to_string(),
+            status: None,
+            elapsed_ms: 1,
+            failure: Some("transport"),
+            message: Some("x".repeat(OUTCOME_MESSAGE_CHAR_LIMIT * 2)),
+            will_retry: false,
+        }),
+    );
+    let message = events(&snapshot_frames(&hub))
+        .into_iter()
+        .find_map(|event| event.attempt?.message)
+        .expect("outcome message");
+    assert_eq!(message.chars().count(), OUTCOME_MESSAGE_CHAR_LIMIT + 1);
 }

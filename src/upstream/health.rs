@@ -138,6 +138,11 @@ impl EndpointHealth {
         self.state().reachable
     }
 
+    /// The endpoint's base URL without credentials.
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
     /// How long the endpoint has been unreachable without interruption. `None`
     /// while it is reachable.
     pub(crate) fn unreachable_for(&self) -> Option<Duration> {

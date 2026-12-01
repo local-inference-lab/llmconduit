@@ -5,7 +5,10 @@ use crate::error::AppResult;
 use crate::error::UpstreamFailure;
 use crate::models::chat::ChatCompletionChunk;
 use crate::models::chat::ChatCompletionRequest;
+use crate::monitor::DebugUpstream;
+use crate::monitor::MonitorEventKind;
 use crate::monitor::MonitorHub;
+use crate::monitor::UpstreamOutcome;
 use crate::native::NativeRequest;
 use crate::native::Shaping;
 use crate::native::sse::SseEventReader;
@@ -40,8 +43,12 @@ use std::time::Duration;
 use url::Url;
 
 mod balance;
+mod describe;
 mod health;
 use balance::{LoadBalancer, Reservation};
+pub use describe::UpstreamDescription;
+pub use describe::UpstreamModel;
+pub use describe::UpstreamRole;
 pub use health::EndpointHealth;
 pub use health::EndpointProber;
 pub use health::EndpointSnapshot;
@@ -145,6 +152,29 @@ pub enum ProxyPayload {
     Native(Arc<NativeRequest>),
 }
 
+/// What the layers above a leaf client would do with a failed attempt. It only
+/// labels the outcome the leaf reports to the debug-UI hub; dispatch never
+/// reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetryHint {
+    /// A later provider of the fallback chain would be tried.
+    chain: bool,
+    /// Another member of the load-balance group would be tried after a
+    /// failure a sibling may not share.
+    sibling: bool,
+}
+
+impl RetryHint {
+    /// Whether another upstream is tried after an attempt fails with `error`.
+    fn applies_to(self, error: &AppError) -> bool {
+        match error.upstream_failure_kind() {
+            Some(UpstreamFailure::ContextOverflow) => false,
+            Some(failure) => self.chain || (self.sibling && failure.retries_group_sibling()),
+            None => self.chain,
+        }
+    }
+}
+
 /// One request to forward to the same surface of an upstream.
 #[derive(Debug, Clone)]
 pub struct ProxyRequest {
@@ -162,8 +192,8 @@ pub struct ProxyRequest {
     /// Bounds the wait for the headers of a streamed response, the wait for
     /// the first event of a held stream, and each gap between chunks.
     pub request_timeout: Duration,
-    /// Keys the debug-UI event for the forwarded body. Without one no event is
-    /// emitted.
+    /// Keys the debug-UI events for the forwarded body and its outcome. Without
+    /// one no event is emitted.
     pub response_id: Option<String>,
     /// Another upstream would be tried if this attempt's event stream opened
     /// with an error. Only then is the stream held until its first event has
@@ -174,6 +204,9 @@ pub struct ProxyRequest {
     /// is returned as soon as the upstream sends its headers and every body
     /// byte, comment lines included, is relayed as it arrives.
     pub further_candidate: bool,
+    /// Set by the failover and routing layers for each attempt. The caller of
+    /// [`UpstreamClient::proxy`] passes the default.
+    pub retry: RetryHint,
 }
 
 /// Body bytes of a forwarded response in arrival order. An error item ends the
@@ -294,6 +327,13 @@ pub trait UpstreamClient: Send + Sync {
         Vec::new()
     }
 
+    /// Every network upstream this client dispatches to, with its current
+    /// health and model list, for `GET /debug/upstreams`. Reads in-memory
+    /// state only.
+    fn describe_upstreams(&self) -> Vec<UpstreamDescription> {
+        Vec::new()
+    }
+
     /// Probe every distinct endpoint once and wait for the results, so the
     /// model lists and reachability this client reads describe the endpoints as
     /// they are when the call returns.
@@ -342,8 +382,8 @@ pub struct ReqwestUpstreamClient {
     /// leaves this `false`: it dispatches before the wrapper knows which
     /// provider served, and the first label recorded wins.
     tag_primary_provider: bool,
-    /// Debug-UI hub that receives one `UpstreamRequest` event per chat POST and
-    /// per forwarded native request.
+    /// Debug-UI hub that receives one `UpstreamRequest` event per request this
+    /// client puts on the wire, followed by an `UpstreamOutcome` for it.
     monitor: MonitorHub,
     /// Reachability and last good model list of this client's endpoint, shared
     /// with every other leaf that dispatches to the same endpoint.
@@ -561,6 +601,9 @@ pub struct RoutingUpstreamClient {
     /// The catalog assembled from the providers' last good model lists, reused
     /// until one of those lists changes.
     catalog: Arc<Mutex<Option<CachedRoutingModelCatalog>>>,
+    /// Debug-UI hub. When it is enabled, each attempt is told whether a group
+    /// sibling is left to try, so the leaf can report it.
+    monitor: MonitorHub,
 }
 
 #[derive(Debug, Clone)]
@@ -853,9 +896,10 @@ impl ReqwestUpstreamClient {
         self
     }
 
-    /// Attach the debug-UI hub. Every chat POST and every forwarded native
-    /// request this client sends is reported to it as an `UpstreamRequest`
-    /// event. The default hub is disabled.
+    /// Attach the debug-UI hub. Every chat POST and every forwarded request
+    /// this client sends that carries a response id is reported to it as an
+    /// `UpstreamRequest` event followed by an `UpstreamOutcome`. The default
+    /// hub is disabled.
     pub(crate) fn with_monitor(mut self, monitor: MonitorHub) -> Self {
         self.monitor = monitor;
         self
@@ -867,6 +911,76 @@ impl ReqwestUpstreamClient {
     pub(crate) fn into_bare_primary(mut self) -> Self {
         self.tag_primary_provider = true;
         self
+    }
+
+    /// This endpoint as the target of a request sent with `model`.
+    fn debug_target(&self, model: &str) -> DebugUpstream {
+        DebugUpstream {
+            name: self.name.clone(),
+            base_url: self.health.label().to_string(),
+            model: model.to_string(),
+        }
+    }
+
+    /// The start time of an attempt whose outcome is reported to the debug-UI
+    /// hub. `None` when the hub is disabled.
+    fn attempt_clock(&self) -> Option<std::time::Instant> {
+        self.monitor.is_enabled().then(std::time::Instant::now)
+    }
+
+    /// Report that an on-wire request was answered with `status` after
+    /// `elapsed`. Nothing is reported without a response id or a clock.
+    fn report_answer(
+        &self,
+        response_id: Option<&str>,
+        elapsed: Option<Duration>,
+        status: StatusCode,
+    ) {
+        let (Some(response_id), Some(elapsed)) = (response_id, elapsed) else {
+            return;
+        };
+        self.monitor.emit_with(response_id, || {
+            MonitorEventKind::UpstreamOutcome(UpstreamOutcome {
+                upstream: self.name.clone(),
+                status: Some(status.as_u16()),
+                elapsed_ms: duration_ms(elapsed),
+                failure: None,
+                message: None,
+                will_retry: false,
+            })
+        });
+    }
+
+    /// Report that an on-wire request failed with `error` after `elapsed`.
+    /// `status` is the status of the response when one arrived; a status
+    /// failure carries its own. Nothing is reported without a response id or
+    /// a clock.
+    fn report_failure(
+        &self,
+        response_id: Option<&str>,
+        elapsed: Option<Duration>,
+        status: Option<StatusCode>,
+        error: &AppError,
+        will_retry: bool,
+    ) {
+        let (Some(response_id), Some(elapsed)) = (response_id, elapsed) else {
+            return;
+        };
+        self.monitor.emit_with(response_id, || {
+            let failure = error.upstream_failure_kind();
+            let status = match failure {
+                Some(UpstreamFailure::Status(status)) => Some(status),
+                _ => status,
+            };
+            MonitorEventKind::UpstreamOutcome(UpstreamOutcome {
+                upstream: self.name.clone(),
+                status: status.map(|status| status.as_u16()),
+                elapsed_ms: duration_ms(elapsed),
+                failure: Some(failure.map_or("error", UpstreamFailure::label)),
+                message: Some(error.to_string()),
+                will_retry,
+            })
+        });
     }
 
     fn with_auth(&self, request: RequestBuilder) -> RequestBuilder {
@@ -970,7 +1084,7 @@ impl ReqwestUpstreamClient {
         }
         if let Some(response_id) = response_id {
             self.monitor.emit_with(response_id, || {
-                crate::monitor::upstream_request_event(request)
+                crate::monitor::upstream_request_event(request, self.debug_target(&request.model))
             });
         }
         self.send_chat_request(url, request, header_timeout).await
@@ -978,14 +1092,16 @@ impl ReqwestUpstreamClient {
 
     /// The leaf's chat-completions dispatch: POST the finalized + sanitized
     /// `request`, with the context-overflow shrink-and-retry. `response_id` keys
-    /// the debug-UI event emitted by `logged_send_chat_request`.
-    /// `header_timeout` bounds the wait for response headers of each POST.
+    /// the debug-UI events: the request emitted by `logged_send_chat_request`
+    /// and the outcome of each POST, which `retry` labels. `header_timeout`
+    /// bounds the wait for response headers of each POST.
     async fn dispatch_chat_stream(
         &self,
         url: &Url,
         request: ChatCompletionRequest,
         response_id: Option<&str>,
         header_timeout: Option<Duration>,
+        retry: RetryHint,
     ) -> AppResult<UpstreamStream> {
         // First attempt. On a non-2xx whose body indicates a context/completion
         // token-limit overflow, shrink `max_completion_tokens` and retry once.
@@ -993,22 +1109,52 @@ impl ReqwestUpstreamClient {
         // can never duplicate already-streamed tokens, and it stays inside the
         // leaf client so the failover/routing layers never see a context-limit
         // error as a provider failure (it is a same-provider shrink-and-retry).
-        let response = self
+        let started = self.attempt_clock();
+        let elapsed = || started.map(|started| started.elapsed());
+        let response = match self
             .logged_send_chat_request(url, &request, response_id, header_timeout)
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                self.report_failure(response_id, elapsed(), None, &err, retry.applies_to(&err));
+                return Err(err);
+            }
+        };
         let status = response.status();
         if status.is_success() {
+            self.report_answer(response_id, elapsed(), status);
             return stream_success_response(response, self.max_sse_frame_bytes).await;
         }
+        let headers_elapsed = elapsed();
 
         let body = response.text().await.unwrap_or_default();
-        if let Some(retry) = classify_context_overflow(
+        let status_failure = |status: StatusCode, body: &str| {
+            AppError::upstream_failure(
+                format!(
+                    "upstream chat failed with {status}: {}",
+                    redact_and_truncate_error_body(body, 500)
+                ),
+                UpstreamFailure::Status(status),
+            )
+        };
+        if let Some(retry_plan) = classify_context_overflow(
             &body,
             self.min_completion_tokens,
             Some(estimate_leaf_input_tokens(&request)),
         ) {
+            if headers_elapsed.is_some() {
+                // The same upstream is asked again with a reduced budget.
+                self.report_failure(
+                    response_id,
+                    headers_elapsed,
+                    None,
+                    &status_failure(status, &body),
+                    true,
+                );
+            }
             let mut retried = request.clone();
-            retried.max_output_tokens = Some(retry.max_completion_tokens);
+            retried.max_output_tokens = Some(retry_plan.max_completion_tokens);
             // The reduced budget lives on the typed `max_output_tokens` field
             // (serialized as `max_tokens`). Any max-token alias that flowed into
             // `extra_body` (`max_tokens`, `max_completion_tokens`,
@@ -1018,22 +1164,33 @@ impl ReqwestUpstreamClient {
             // strip them so only the reduced typed field applies.
             remove_max_token_aliases(&mut retried.extra_body);
             tracing::warn!(
-                reason = retry.reason,
-                ctx_limit = retry.ctx_limit,
-                input_tokens = retry.input_tokens.unwrap_or(0),
-                input_is_lower_bound = retry.input_tokens_is_lower_bound,
-                new_max_completion_tokens = retry.max_completion_tokens,
+                reason = retry_plan.reason,
+                ctx_limit = retry_plan.ctx_limit,
+                input_tokens = retry_plan.input_tokens.unwrap_or(0),
+                input_is_lower_bound = retry_plan.input_tokens_is_lower_bound,
+                new_max_completion_tokens = retry_plan.max_completion_tokens,
                 "upstream context-window overflow; retrying once with reduced completion budget"
             );
             // The retry is the body that goes on the wire on the shrink path, so
             // the debug-UI event carries the shrunk request.
-            let retry_response = self
+            let started = self.attempt_clock();
+            let elapsed = || started.map(|started| started.elapsed());
+            let retry_response = match self
                 .logged_send_chat_request(url, &retried, response_id, header_timeout)
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    self.report_failure(response_id, elapsed(), None, &err, retry.applies_to(&err));
+                    return Err(err);
+                }
+            };
             let retry_status = retry_response.status();
             if retry_status.is_success() {
+                self.report_answer(response_id, elapsed(), retry_status);
                 return stream_success_response(retry_response, self.max_sse_frame_bytes).await;
             }
+            let headers_elapsed = elapsed();
             // The retry also failed. A second context overflow is a sizing
             // problem of this request, not a provider failure, and another
             // provider would overflow the same way: the `ContextOverflow` kind
@@ -1041,42 +1198,47 @@ impl ReqwestUpstreamClient {
             // shrink-and-retry is made. Any other status is an ordinary status
             // failure.
             let retry_body = retry_response.text().await.unwrap_or_default();
-            if classify_context_overflow(
+            let err = if classify_context_overflow(
                 &retry_body,
                 self.min_completion_tokens,
                 Some(estimate_leaf_input_tokens(&retried)),
             )
             .is_some()
             {
-                return Err(AppError::upstream_failure(
+                AppError::upstream_failure(
                     format!(
                         "upstream context-window overflow persisted after shrink-and-retry; \
                          failed with {retry_status}: {}",
                         redact_and_truncate_error_body(&retry_body, 500)
                     ),
                     UpstreamFailure::ContextOverflow,
-                ));
-            }
-            return Err(AppError::upstream_failure(
-                format!(
-                    "upstream chat failed with {retry_status}: {}",
-                    redact_and_truncate_error_body(&retry_body, 500)
-                ),
-                UpstreamFailure::Status(retry_status),
-            ));
+                )
+            } else {
+                status_failure(retry_status, &retry_body)
+            };
+            self.report_failure(
+                response_id,
+                headers_elapsed,
+                Some(retry_status),
+                &err,
+                retry.applies_to(&err),
+            );
+            return Err(err);
         }
 
         // The status travels with the error. A request-shaped status
         // (400/413/415/422, e.g. an image reaching a text-only upstream) may
         // still be tried on the next provider of a fallback chain, but is never
         // counted against the provider that returned it.
-        Err(AppError::upstream_failure(
-            format!(
-                "upstream chat failed with {status}: {}",
-                redact_and_truncate_error_body(&body, 500)
-            ),
-            UpstreamFailure::Status(status),
-        ))
+        let err = status_failure(status, &body);
+        self.report_failure(
+            response_id,
+            headers_elapsed,
+            None,
+            &err,
+            retry.applies_to(&err),
+        );
+        Err(err)
     }
 
     /// Forward one request to this endpoint. A native payload is patched for
@@ -1099,13 +1261,23 @@ impl ReqwestUpstreamClient {
     ) -> AppResult<ProxyResponse> {
         let surface = request.surface;
         let url = self.endpoint_url(surface.path())?;
+        let response_id = request.response_id.as_deref();
         let body = match &request.payload {
             ProxyPayload::Raw(body) => {
-                if proxy_body_model(body).unwrap_or_default() == request.model {
+                let body = if proxy_body_model(body).unwrap_or_default() == request.model {
                     body.clone()
                 } else {
                     proxy_body_with_model(body.clone(), &request.model)
+                };
+                if let Some(response_id) = response_id {
+                    self.monitor.emit_with(response_id, || {
+                        crate::monitor::forwarded_bytes_event(
+                            &body,
+                            self.debug_target(&request.model),
+                        )
+                    });
                 }
+                body
             }
             ProxyPayload::Native(native) => {
                 let body = Value::Object(native.patched_body(
@@ -1126,9 +1298,12 @@ impl ReqwestUpstreamClient {
                         "failed to append upstream request log"
                     );
                 }
-                if let Some(response_id) = &request.response_id {
-                    self.monitor.emit_with(response_id.as_str(), || {
-                        crate::monitor::forwarded_request_event(&body)
+                if let Some(response_id) = response_id {
+                    self.monitor.emit_with(response_id, || {
+                        crate::monitor::forwarded_request_event(
+                            &body,
+                            self.debug_target(&request.model),
+                        )
                     });
                 }
                 Bytes::from(serde_json::to_vec(&body).map_err(|err| {
@@ -1136,6 +1311,8 @@ impl ReqwestUpstreamClient {
                 })?)
             }
         };
+        let started = self.attempt_clock();
+        let elapsed = || started.map(|started| started.elapsed());
         let send = self
             .with_auth(copy_proxy_request_headers(
                 self.client.post(url),
@@ -1146,17 +1323,26 @@ impl ReqwestUpstreamClient {
         // A non-streamed response sends its headers only when generation is
         // complete, so only a streamed request bounds the wait for them.
         let result = if request.stream {
-            tokio::time::timeout(request.request_timeout, send)
-                .await
-                .map_err(|_| {
-                    AppError::upstream_failure(
+            match tokio::time::timeout(request.request_timeout, send).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let err = AppError::upstream_failure(
                         format!(
                             "upstream {} request timed out waiting for response headers",
                             surface.path()
                         ),
                         UpstreamFailure::HeaderTimeout,
-                    )
-                })?
+                    );
+                    self.report_failure(
+                        response_id,
+                        elapsed(),
+                        None,
+                        &err,
+                        request.retry.applies_to(&err),
+                    );
+                    return Err(err);
+                }
+            }
         } else {
             send.await
         };
@@ -1165,11 +1351,38 @@ impl ReqwestUpstreamClient {
                 self.health.mark_reachable();
                 response
             }
-            Err(err) => return Err(self.send_failure(surface.path(), err)),
+            Err(err) => {
+                let err = self.send_failure(surface.path(), err);
+                self.report_failure(
+                    response_id,
+                    elapsed(),
+                    None,
+                    &err,
+                    request.retry.applies_to(&err),
+                );
+                return Err(err);
+            }
         };
         let status = response.status();
         let headers = response.headers().clone();
+        let headers_elapsed = elapsed();
+        if !status.is_success() && headers_elapsed.is_some() {
+            let err = AppError::upstream_failure(
+                format!("upstream {} failed with {status}", surface.path()),
+                UpstreamFailure::Status(status),
+            );
+            self.report_failure(
+                response_id,
+                headers_elapsed,
+                None,
+                &err,
+                request.retry.applies_to(&err),
+            );
+        }
         if !status.is_success() || !is_plain_event_stream(&headers) {
+            if status.is_success() {
+                self.report_answer(response_id, headers_elapsed, status);
+            }
             let body = response.bytes_stream().map(|chunk| {
                 chunk.map_err(|err| {
                     AppError::upstream_failure(
@@ -1199,6 +1412,7 @@ impl ReqwestUpstreamClient {
             ),
         );
         if !request.further_candidate {
+            self.report_answer(response_id, headers_elapsed, status);
             return Ok(ProxyResponse {
                 status,
                 headers,
@@ -1207,8 +1421,37 @@ impl ReqwestUpstreamClient {
                 first_event_unread: true,
             });
         }
-        let (buffered, failure) =
-            peek_first_event(&mut body, surface, request.request_timeout).await?;
+        let peeked = peek_first_event(&mut body, surface, request.request_timeout).await;
+        let (buffered, failure) = match peeked {
+            Ok(peeked) => peeked,
+            Err(err) => {
+                self.report_failure(
+                    response_id,
+                    headers_elapsed,
+                    Some(status),
+                    &err,
+                    request.retry.applies_to(&err),
+                );
+                return Err(err);
+            }
+        };
+        match failure {
+            Some(failure) if headers_elapsed.is_some() => {
+                let err = AppError::upstream_failure(
+                    format!("upstream {} stream opened with an error", surface.path()),
+                    failure,
+                );
+                self.report_failure(
+                    response_id,
+                    headers_elapsed,
+                    Some(status),
+                    &err,
+                    request.retry.applies_to(&err),
+                );
+            }
+            Some(_) => {}
+            None => self.report_answer(response_id, headers_elapsed, status),
+        }
         Ok(ProxyResponse {
             status,
             headers,
@@ -1249,9 +1492,10 @@ impl ReqwestUpstreamClient {
         {
             serving.set("primary");
         }
+        let retry = backend.retry;
         let request = sanitize_chat_request(backend.request, self.flatten_content);
 
-        self.dispatch_chat_stream(&url, request, response_id.as_deref(), header_timeout)
+        self.dispatch_chat_stream(&url, request, response_id.as_deref(), header_timeout, retry)
             .await
     }
 }
@@ -1379,6 +1623,10 @@ impl UpstreamClient for ReqwestUpstreamClient {
     fn endpoint_probers(&self) -> Vec<EndpointProber> {
         self.prober().into_iter().collect()
     }
+
+    fn describe_upstreams(&self) -> Vec<UpstreamDescription> {
+        vec![self.describe(UpstreamRole::Primary)]
+    }
 }
 
 impl FailoverUpstreamClient {
@@ -1488,6 +1736,7 @@ impl FailoverUpstreamClient {
             // Carry the response id and the shared serving-provider slot forward.
             response_id: backend.response_id.clone(),
             serving: backend.serving.clone(),
+            retry: backend.retry,
         }
     }
 
@@ -1575,9 +1824,12 @@ impl FailoverUpstreamClient {
     ) -> AppResult<UpstreamStream> {
         self.refuse_unreachable_standalone()?;
         let mut last_error = None;
-        for provider_index in provider_indices {
+        let last_position = provider_indices.len().saturating_sub(1);
+        for (position, provider_index) in provider_indices.into_iter().enumerate() {
             let provider = &self.providers[provider_index];
-            let provider_request = Self::request_for_provider(provider, backend);
+            let mut provider_request = Self::request_for_provider(provider, backend);
+            provider_request.retry.chain = position < last_position;
+            let started = provider.client.attempt_clock();
             let stream = match provider
                 .client
                 .open_chat_stream(&provider_request, Some(request_timeout))
@@ -1618,6 +1870,15 @@ impl FailoverUpstreamClient {
                     ));
                 }
                 Err(err) => {
+                    // The stream opened and then failed before its first
+                    // chunk, which the leaf could not see.
+                    provider.client.report_failure(
+                        backend.response_id.as_deref(),
+                        started.map(|started| started.elapsed()),
+                        None,
+                        &err,
+                        provider_request.retry.applies_to(&err),
+                    );
                     self.record_failure(provider_index, &err);
                     last_error = Some(err);
                 }
@@ -1711,6 +1972,7 @@ impl FailoverUpstreamClient {
             }
             provider_request.further_candidate =
                 request.further_candidate || position < last_position;
+            provider_request.retry.chain = position < last_position;
             let outcome = provider
                 .client
                 .proxy_attempt(&provider_request, &provider.upstream_chat_kwargs)
@@ -1843,12 +2105,40 @@ impl RoutingUpstreamClient {
             routes,
             strict_routing: false,
             catalog: Arc::new(Mutex::new(None)),
+            monitor: MonitorHub::disabled(),
         }
     }
 
     pub fn with_strict_routing(mut self, strict_routing: bool) -> Self {
         self.strict_routing = strict_routing;
         self
+    }
+
+    /// Attach the debug-UI hub. The default hub is disabled.
+    pub(crate) fn with_monitor(mut self, monitor: MonitorHub) -> Self {
+        self.monitor = monitor;
+        self
+    }
+
+    /// Whether another member of the reserved member's load-balance group is
+    /// left to try. Computed only for the debug-UI hub.
+    fn sibling_remains(
+        &self,
+        catalog: &RoutingModelCatalog,
+        resolution: &RoutingModelCandidate,
+        reservation: &Option<Reservation>,
+        provider_index: usize,
+        tried: &[usize],
+    ) -> bool {
+        self.monitor.is_enabled()
+            && reservation.is_some()
+            && self
+                .balanced_candidates(catalog, resolution)
+                .iter()
+                .any(|member| {
+                    member.provider_index != provider_index
+                        && !tried.contains(&member.provider_index)
+                })
     }
 
     fn balanced_candidates(
@@ -1957,6 +2247,7 @@ impl RoutingUpstreamClient {
             // Carry the response id and the shared serving-provider slot forward.
             response_id: backend.response_id.clone(),
             serving: backend.serving.clone(),
+            retry: backend.retry,
         }
     }
 
@@ -2388,6 +2679,10 @@ impl UpstreamClient for FailoverUpstreamClient {
             .collect()
     }
 
+    fn describe_upstreams(&self) -> Vec<UpstreamDescription> {
+        self.describe_chain(UpstreamRole::Primary)
+    }
+
     /// Typed plan: a failover chain has one candidate per provider. All
     /// providers are enumerated, whatever their current health: any of them may
     /// serve the request. Context limits are `None` (a failover chain does not
@@ -2510,8 +2805,15 @@ impl UpstreamClient for RoutingUpstreamClient {
                 .ok_or_else(|| {
                     AppError::internal("resolved upstream provider index was out of range")
                 })?;
-            let routed_request =
+            let mut routed_request =
                 self.routed_request(backend, &candidate.model_id, &provider.name, match_kind);
+            routed_request.retry.sibling = self.sibling_remains(
+                &catalog,
+                &resolution,
+                &reservation,
+                candidate.provider_index,
+                &tried,
+            );
             let result = match candidate.target {
                 RoutingModelTarget::Primary => {
                     provider
@@ -2655,6 +2957,13 @@ impl UpstreamClient for RoutingUpstreamClient {
                         member.provider_index != candidate.provider_index
                             && !tried.contains(&member.provider_index)
                     });
+            request.retry.sibling = self.sibling_remains(
+                &catalog,
+                &resolution,
+                &reservation,
+                candidate.provider_index,
+                &tried,
+            );
             let outcome = match candidate.target {
                 RoutingModelTarget::Primary => provider.client.proxy(request.clone()).await,
                 RoutingModelTarget::Fallback {
@@ -2761,6 +3070,15 @@ impl UpstreamClient for RoutingUpstreamClient {
             .flat_map(UpstreamClient::endpoint_probers)
             .collect()
     }
+
+    fn describe_upstreams(&self) -> Vec<UpstreamDescription> {
+        self.describe_routing()
+    }
+}
+
+/// Whole milliseconds of `duration`.
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn stream_timeout_error() -> AppError {
@@ -3020,6 +3338,8 @@ pub struct BackendChatRequest {
     /// Shared slot naming the provider that serves this response. Allocated per
     /// response by the engine; the bare leaf or the failover layer fills it.
     pub serving: Option<Arc<ServingProvider>>,
+    /// Set by the failover and routing layers for each attempt.
+    pub retry: RetryHint,
 }
 
 impl BackendChatRequest {
@@ -3041,6 +3361,7 @@ impl BackendChatRequest {
             thinking_override: None,
             response_id,
             serving,
+            retry: RetryHint::default(),
         }
     }
 
@@ -4154,6 +4475,7 @@ mod tests {
     use super::ProxyRequest;
     use super::ProxySurface;
     use super::ReqwestUpstreamClient;
+    use super::RetryHint;
     use super::UpstreamModelEntry;
     use super::UpstreamRequestLogger;
     use super::extract_supported_model_catalog;
@@ -5896,11 +6218,57 @@ mod tests {
             );
             assert!(preview.get("tool_choice").is_none());
             assert!(
-                event.summary.starts_with(&format!("round={} ", index + 1)),
-                "the hub numbers the sends of one response: {}",
+                event
+                    .summary
+                    .starts_with(&format!("round=1 attempt={} ", index + 1)),
+                "the shrunk retry is the second attempt of the round: {}",
                 event.summary
             );
+            let attempt = event.attempt.as_ref().expect("the event names its attempt");
+            assert_eq!(
+                (attempt.round, attempt.attempt, attempt.upstream.as_str()),
+                (1, index + 1, "primary")
+            );
+            assert_eq!(attempt.model, "served-model");
+            assert_eq!(attempt.base_url, format!("{}/v1/", server.uri()));
         }
+        // Each POST is followed by its outcome: the overflow that is retried on
+        // the same upstream, then the response that serves the request.
+        let outcomes: Vec<_> = hub
+            .snapshot()
+            .messages
+            .into_iter()
+            .filter_map(|message| match message {
+                crate::monitor::DebugWsMessage::EventAppend { event, .. }
+                    if event.kind == "upstream_response" =>
+                {
+                    event.attempt
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 2, "one outcome per chat POST");
+        assert_eq!(
+            (outcomes[0].round, outcomes[0].attempt, outcomes[0].status),
+            (1, 1, Some(400))
+        );
+        assert_eq!(outcomes[0].failure.as_deref(), Some("status"));
+        assert!(outcomes[0].will_retry, "the shrunk request follows");
+        assert!(
+            outcomes[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("maximum context length")),
+            "{:?}",
+            outcomes[0].message
+        );
+        assert_eq!(
+            (outcomes[1].round, outcomes[1].attempt, outcomes[1].status),
+            (1, 2, Some(200))
+        );
+        assert_eq!(outcomes[1].failure, None);
+        assert!(!outcomes[1].will_retry);
+        assert!(outcomes.iter().all(|outcome| outcome.elapsed_ms.is_some()));
         let max_tokens = |event: &crate::monitor::DebugTimelineEvent| {
             serde_json::from_str::<Value>(event.payload_preview.as_deref().expect("preview"))
                 .expect("preview is JSON")["max_tokens"]
@@ -6175,6 +6543,7 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(5),
                 response_id: None,
                 further_candidate: false,
+                retry: RetryHint::default(),
             })
             .await
             .expect_err("the completions proxy refuses the same way");
@@ -6227,6 +6596,7 @@ mod tests {
                     request_timeout: std::time::Duration::from_secs(5),
                     response_id: None,
                     further_candidate: false,
+                    retry: RetryHint::default(),
                 })
                 .await
                 .expect("the last provider's response is relayed");

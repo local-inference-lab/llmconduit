@@ -125,6 +125,7 @@ async fn proxy_completions(client: &RoutingUpstreamClient) -> ProxyResponse {
             request_timeout: Duration::from_secs(5),
             response_id: None,
             further_candidate: false,
+            retry: Default::default(),
         })
         .await
         .unwrap()

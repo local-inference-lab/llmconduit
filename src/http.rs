@@ -5,9 +5,10 @@ use crate::adapters::chat_completions::ChatCompletionStreamConverter;
 use crate::adapters::responses_to_anthropic::AnthropicStreamCollector;
 use crate::adapters::responses_to_anthropic::AnthropicStreamConverter;
 use crate::adapters::responses_to_chat;
-use crate::debug_ui::debug_app_js;
+use crate::debug_ui::debug_asset;
 use crate::debug_ui::debug_image;
 use crate::debug_ui::debug_index;
+use crate::debug_ui::debug_upstreams;
 use crate::debug_ui::debug_ws;
 use crate::engine::Gateway;
 use crate::error::AppError;
@@ -17,7 +18,12 @@ use crate::models::anthropic::AnthropicThinking;
 use crate::models::chat::ChatCompletionRequest;
 use crate::models::chat::normalize_stop;
 use crate::models::responses::ResponsesRequest;
+use crate::monitor::ClientCapture;
+use crate::monitor::DebugOrigin;
+use crate::monitor::DebugPath;
+use crate::monitor::DebugProtocol;
 use crate::monitor::MonitorEventKind;
+use crate::monitor::MonitorHub;
 use crate::native::NativeRequest;
 use crate::native::sse::SseEventReader;
 use crate::native::sse::is_plain_event_stream;
@@ -29,6 +35,7 @@ use crate::upstream::ProxyPayload;
 use crate::upstream::ProxyRequest;
 use crate::upstream::ProxyResponse;
 use crate::upstream::ProxySurface;
+use crate::upstream::RetryHint;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -102,8 +109,9 @@ pub fn build_router(gateway: Arc<Gateway>, options: RouterOptions) -> Router {
     let router = if options.with_debug_ui {
         router
             .route("/debug", get(debug_index))
-            .route("/debug/app.js", get(debug_app_js))
+            .route("/debug/{asset}", get(debug_asset))
             .route("/debug/images/{hash}", get(debug_image))
+            .route("/debug/upstreams", get(debug_upstreams))
             .route("/debug/ws", get(debug_ws))
     } else {
         router
@@ -1023,13 +1031,156 @@ async fn native_plan(gateway: &Gateway, surface: ProxySurface, body: &Bytes) -> 
     })
 }
 
+/// The client's `User-Agent`, or an empty string.
+fn user_agent(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+}
+
+/// What the debug hub is told about a request that arrived on `protocol` and
+/// is not forwarded natively. `None` while the hub is disabled.
+fn client_capture(
+    gateway: &Gateway,
+    protocol: DebugProtocol,
+    user_agent: &str,
+    body: &Bytes,
+) -> Option<ClientCapture> {
+    gateway.monitor_hub().is_enabled().then(|| ClientCapture {
+        origin: DebugOrigin::new(protocol, DebugPath::Engine, user_agent, false),
+        body: body.clone(),
+    })
+}
+
+/// Report a request that was refused with `status` before any turn started.
+/// `capture` is `None` when the hub is disabled or the turn that did start
+/// reports itself.
+fn report_refused(
+    gateway: &Gateway,
+    capture: Option<ClientCapture>,
+    status: StatusCode,
+    message: &str,
+) {
+    let Some(capture) = capture else {
+        return;
+    };
+    let monitor = gateway.monitor_hub();
+    let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    monitor.emit(
+        &response_id,
+        crate::monitor::bytes_started_event(&capture.body, capture.origin),
+    );
+    monitor.emit(
+        &response_id,
+        crate::monitor::client_request_event(&capture.body),
+    );
+    monitor.emit(
+        &response_id,
+        MonitorEventKind::ResponseMeta {
+            http_status: Some(status.as_u16()),
+            finish_reason: None,
+        },
+    );
+    monitor.emit(
+        &response_id,
+        MonitorEventKind::Failed {
+            message: message.to_string(),
+        },
+    );
+}
+
+/// Longest rejection body quoted in the debug hub's report of it.
+const REJECTION_BODY_LIMIT: usize = 16 * 1024;
+
+/// [`report_refused`] for a request whose body the typed extractor rejected.
+/// Returns the rejection with its body intact.
+async fn report_rejection(
+    gateway: &Gateway,
+    capture: Option<ClientCapture>,
+    rejection: Response,
+) -> Response {
+    if capture.is_none() {
+        return rejection;
+    }
+    let (parts, body) = rejection.into_parts();
+    let bytes = to_bytes(body, REJECTION_BODY_LIMIT)
+        .await
+        .unwrap_or_default();
+    report_refused(
+        gateway,
+        capture,
+        parts.status,
+        &String::from_utf8_lossy(&bytes),
+    );
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+/// The debug-hub protocol of a request forwarded on `surface` over HTTP.
+fn debug_protocol(surface: ProxySurface) -> DebugProtocol {
+    match surface {
+        ProxySurface::Completions => DebugProtocol::Completions,
+        ProxySurface::Chat => DebugProtocol::Chat,
+        ProxySurface::Messages | ProxySurface::MessagesCountTokens => DebugProtocol::Messages,
+        ProxySurface::Responses => DebugProtocol::Responses,
+    }
+}
+
+/// Report the response to a forwarded request to the debug hub under
+/// `response_id`: a relayed response is observed as its body passes, and a
+/// request no upstream answered is reported as failed. Without a response id
+/// the result is returned as it is.
+fn observe_forwarded(
+    monitor: MonitorHub,
+    response_id: Option<String>,
+    surface: ProxySurface,
+    result: AppResult<ProxyResponse>,
+) -> AppResult<ProxyResponse> {
+    let Some(response_id) = response_id else {
+        return result;
+    };
+    match result {
+        Ok(mut response) => {
+            let body = std::mem::replace(&mut response.body, Box::pin(futures::stream::empty()));
+            response.body = crate::native::observe::observe_response(
+                monitor,
+                response_id,
+                surface,
+                response.status,
+                is_plain_event_stream(&response.headers),
+                body,
+            );
+            Ok(response)
+        }
+        Err(err) => {
+            monitor.emit(
+                &response_id,
+                MonitorEventKind::ResponseMeta {
+                    http_status: Some(err.status.as_u16()),
+                    finish_reason: None,
+                },
+            );
+            monitor.emit(
+                response_id,
+                MonitorEventKind::Failed {
+                    message: err.to_string(),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
 /// Forward a native request and return the upstream's response. With the
 /// debug UI on, the request and the relayed response are reported to it under
-/// a generated response id; a token count is not a generation and is not
-/// reported.
+/// a generated response id as arriving on `protocol` from `client_agent`, or
+/// from the `User-Agent` among `headers` when none is given; a token count is
+/// not a generation and is not reported.
 async fn forward_native(
     gateway: &Gateway,
     surface: ProxySurface,
+    protocol: DebugProtocol,
+    client_agent: Option<&HeaderValue>,
     headers: HeaderMap,
     plan: NativePlan,
 ) -> AppResult<ProxyResponse> {
@@ -1037,7 +1188,19 @@ async fn forward_native(
     let response_id = (monitor.is_enabled() && surface != ProxySurface::MessagesCountTokens)
         .then(|| format!("resp_{}", Uuid::new_v4().simple()));
     if let Some(response_id) = &response_id {
-        crate::native::observe::emit_request(&monitor, response_id, &plan.request.body);
+        crate::native::observe::emit_request(
+            &monitor,
+            response_id,
+            &plan.request.body,
+            DebugOrigin::new(
+                protocol,
+                DebugPath::Native,
+                client_agent
+                    .and_then(|agent| agent.to_str().ok())
+                    .unwrap_or_else(|| user_agent(&headers)),
+                plan.stream,
+            ),
+        );
     }
     tracing::info!(
         surface = ?surface,
@@ -1057,34 +1220,10 @@ async fn forward_native(
             request_timeout: gateway.config().request_timeout,
             response_id: response_id.clone(),
             further_candidate: false,
+            retry: RetryHint::default(),
         })
         .await;
-    let Some(response_id) = response_id else {
-        return result;
-    };
-    match result {
-        Ok(mut response) => {
-            let body = std::mem::replace(&mut response.body, Box::pin(futures::stream::empty()));
-            response.body = crate::native::observe::observe_response(
-                monitor,
-                response_id,
-                surface,
-                response.status,
-                is_plain_event_stream(&response.headers),
-                body,
-            );
-            Ok(response)
-        }
-        Err(err) => {
-            monitor.emit(
-                response_id,
-                MonitorEventKind::Failed {
-                    message: err.to_string(),
-                },
-            );
-            Err(err)
-        }
-    }
+    observe_forwarded(monitor, response_id, surface, result)
 }
 
 /// Forward a native request and relay the upstream's status, headers and body
@@ -1097,7 +1236,15 @@ async fn relay_native(
 ) -> AppResult<Response> {
     let requested = plan.requested.clone();
     let served = plan.served.clone();
-    let response = forward_native(gateway, surface, headers, plan).await?;
+    let response = forward_native(
+        gateway,
+        surface,
+        debug_protocol(surface),
+        None,
+        headers,
+        plan,
+    )
+    .await?;
     Ok(with_model_headers(
         proxy_upstream_response(response),
         &requested,
@@ -1117,17 +1264,36 @@ async fn post_responses(State(gateway): State<Arc<Gateway>>, request: Request) -
             .await
             .into_response();
     }
+    let mut capture = client_capture(
+        &gateway,
+        DebugProtocol::Responses,
+        user_agent(&parts.headers),
+        &body,
+    );
     match typed_json(parts, body).await {
-        Ok(request) => engine_responses(gateway, request).await.into_response(),
-        Err(rejection) => rejection,
+        Ok(request) => match engine_responses(gateway.clone(), request, &mut capture).await {
+            Ok(response) => response,
+            Err(err) => {
+                report_refused(&gateway, capture, err.status, &err.to_string());
+                err.into_response()
+            }
+        },
+        Err(rejection) => report_rejection(&gateway, capture, rejection).await,
     }
 }
 
-async fn engine_responses(gateway: Arc<Gateway>, request: ResponsesRequest) -> AppResult<Response> {
+async fn engine_responses(
+    gateway: Arc<Gateway>,
+    request: ResponsesRequest,
+    capture: &mut Option<ClientCapture>,
+) -> AppResult<Response> {
     let requested = request.model.clone();
-    let served = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
-    let stream = gateway.stream_responses(request).await?;
+    if let Some(capture) = capture {
+        capture.origin.stream = wants_stream;
+    }
+    let served = gateway.resolve_request_model(&request.model).await?;
+    let stream = gateway.stream_responses_from(request, capture).await?;
     let response = if wants_stream {
         stream_responses_response(stream)
     } else {
@@ -1157,16 +1323,24 @@ async fn engine_responses(gateway: Arc<Gateway>, request: ResponsesRequest) -> A
 /// failover, and the tool loop are identical.
 async fn get_responses(
     State(gateway): State<Arc<Gateway>>,
+    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     match upgrade {
         Ok(upgrade) => {
             // A request frame is bounded like a POST body.
             let max_request_body_bytes = gateway.config().max_request_body_bytes;
+            // The upgrade request's `User-Agent` identifies the client of the
+            // turn that follows on the socket to the debug hub.
+            let user_agent = gateway
+                .monitor_hub()
+                .is_enabled()
+                .then(|| headers.get(header::USER_AGENT).cloned())
+                .flatten();
             upgrade
                 .max_message_size(max_request_body_bytes)
                 .max_frame_size(max_request_body_bytes)
-                .on_upgrade(move |socket| responses_ws_serve(socket, gateway))
+                .on_upgrade(move |socket| responses_ws_serve(socket, gateway, user_agent))
                 .into_response()
         }
         Err(_) => {
@@ -1187,7 +1361,11 @@ async fn get_responses(
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// The Responses-WS socket loop. See [`get_responses`] for the protocol rationale.
-async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
+async fn responses_ws_serve(
+    socket: WebSocket,
+    gateway: Arc<Gateway>,
+    user_agent: Option<HeaderValue>,
+) {
     // `split` so the inbound `recv` and outbound `send` can be raced in the same
     // `select!` without a double-`&mut` borrow conflict.
     let (mut sink, mut ws_rx) = socket.split();
@@ -1234,8 +1412,20 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     // A request the upstream can take in the Responses protocol is forwarded
     // there, and the upstream's own events become the text frames.
     if let Some(plan) = native_plan(&gateway, ProxySurface::Responses, &request_bytes).await {
-        responses_ws_relay_native(sink, ws_rx, &gateway, plan).await;
+        responses_ws_relay_native(sink, ws_rx, &gateway, plan, user_agent).await;
         return;
+    }
+    let mut capture = client_capture(
+        &gateway,
+        DebugProtocol::ResponsesWs,
+        user_agent
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default(),
+        &request_bytes,
+    );
+    if let Some(capture) = &mut capture {
+        capture.origin.stream = true;
     }
 
     // 2. Parse + force streaming (WS is inherently streaming; a non-stream
@@ -1244,12 +1434,9 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     let mut request: ResponsesRequest = match serde_json::from_slice(&request_bytes) {
         Ok(r) => r,
         Err(err) => {
-            let _ = send_responses_ws_error(
-                &mut sink,
-                "invalid_request",
-                &format!("invalid request body: {err}"),
-            )
-            .await;
+            let message = format!("invalid request body: {err}");
+            report_refused(&gateway, capture, StatusCode::BAD_REQUEST, &message);
+            let _ = send_responses_ws_error(&mut sink, "invalid_request", &message).await;
             let _ = sink.send(Message::Close(None)).await;
             return;
         }
@@ -1257,10 +1444,15 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     request.stream = true;
 
     // 3. Run the turn through the same engine path as the HTTP POST.
-    let event_stream = match gateway.stream_responses(request).await {
+    let event_stream = match gateway
+        .clone()
+        .stream_responses_from(request, &mut capture)
+        .await
+    {
         Ok(s) => s,
         Err(err) => {
             tracing::error!(status = %err.status, detail = %err, "request error");
+            report_refused(&gateway, capture, err.status, &err.to_string());
             let _ = send_responses_ws_error(&mut sink, "internal_error", &err.client_message).await;
             let _ = sink.send(Message::Close(None)).await;
             return;
@@ -1330,6 +1522,7 @@ async fn responses_ws_relay_native(
     mut ws_rx: futures::stream::SplitStream<WebSocket>,
     gateway: &Gateway,
     mut plan: NativePlan,
+    user_agent: Option<HeaderValue>,
 ) {
     plan.stream = true;
     plan.request
@@ -1344,7 +1537,16 @@ async fn responses_ws_relay_native(
         header::ACCEPT,
         HeaderValue::from_static("text/event-stream"),
     );
-    let response = match forward_native(gateway, ProxySurface::Responses, headers, plan).await {
+    let response = match forward_native(
+        gateway,
+        ProxySurface::Responses,
+        DebugProtocol::ResponsesWs,
+        user_agent.as_ref(),
+        headers,
+        plan,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(err) => {
             tracing::error!(status = %err.status, detail = %err, "request error");
@@ -1471,13 +1673,22 @@ async fn post_messages(State(gateway): State<Arc<Gateway>>, request: Request) ->
             .await
             .unwrap_or_else(anthropic_error_response);
     }
+    let mut capture = client_capture(
+        &gateway,
+        DebugProtocol::Messages,
+        user_agent(&parts.headers),
+        &body,
+    );
     let request = match typed_json(parts, body).await {
         Ok(request) => request,
-        Err(rejection) => return rejection,
+        Err(rejection) => return report_rejection(&gateway, capture, rejection).await,
     };
-    match handle_post_messages(gateway, request).await {
+    match handle_post_messages(gateway.clone(), request, &mut capture).await {
         Ok(response) => response,
-        Err(err) => anthropic_error_response(err),
+        Err(err) => {
+            report_refused(&gateway, capture, err.status, &err.to_string());
+            anthropic_error_response(err)
+        }
     }
 }
 
@@ -1574,27 +1785,45 @@ async fn post_chat_completions(State(gateway): State<Arc<Gateway>>, request: Req
             .await
             .into_response();
     }
+    let mut capture = client_capture(
+        &gateway,
+        DebugProtocol::Chat,
+        user_agent(&parts.headers),
+        &body,
+    );
     match typed_json(parts, body).await {
-        Ok(request) => engine_chat_completions(gateway, request)
-            .await
-            .into_response(),
-        Err(rejection) => rejection,
+        Ok(request) => {
+            match engine_chat_completions(gateway.clone(), request, &mut capture).await {
+                Ok(response) => response,
+                Err(err) => {
+                    report_refused(&gateway, capture, err.status, &err.to_string());
+                    err.into_response()
+                }
+            }
+        }
+        Err(rejection) => report_rejection(&gateway, capture, rejection).await,
     }
 }
 
 async fn engine_chat_completions(
     gateway: Arc<Gateway>,
     request: ChatCompletionRequest,
+    capture: &mut Option<ClientCapture>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
-    let model = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
+    if let Some(capture) = capture {
+        capture.origin.stream = wants_stream;
+    }
+    let model = gateway.resolve_request_model(&request.model).await?;
     let include_usage = request
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
     let responses_request = chat_completions::convert_request(request)?;
-    let stream = gateway.stream_responses(responses_request).await?;
+    let stream = gateway
+        .stream_responses_from(responses_request, capture)
+        .await?;
 
     let response = if wants_stream {
         stream_chat_completions_response(model.clone(), include_usage, stream)
@@ -1643,7 +1872,24 @@ async fn post_completions(
         }
         _ => (String::new(), false),
     };
-    let response = gateway
+    let monitor = gateway.monitor_hub();
+    let response_id = monitor
+        .is_enabled()
+        .then(|| format!("resp_{}", Uuid::new_v4().simple()));
+    if let Some(response_id) = &response_id {
+        let origin = DebugOrigin::new(
+            DebugProtocol::Completions,
+            DebugPath::Native,
+            user_agent(&headers),
+            stream,
+        );
+        monitor.emit(
+            response_id,
+            crate::monitor::bytes_started_event(&body, origin),
+        );
+        monitor.emit(response_id, crate::monitor::client_request_event(&body));
+    }
+    let result = gateway
         .upstream_client()
         .proxy(ProxyRequest {
             surface: ProxySurface::Completions,
@@ -1652,26 +1898,34 @@ async fn post_completions(
             model,
             stream,
             request_timeout: gateway.config().request_timeout,
-            response_id: None,
+            response_id: response_id.clone(),
             further_candidate: false,
+            retry: RetryHint::default(),
         })
-        .await?;
+        .await;
+    let response = observe_forwarded(monitor, response_id, ProxySurface::Completions, result)?;
     Ok(proxy_upstream_response(response))
 }
 
 async fn handle_post_messages(
     gateway: Arc<Gateway>,
     request: AnthropicRequest,
+    capture: &mut Option<ClientCapture>,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
-    let model = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
+    if let Some(capture) = capture {
+        capture.origin.stream = wants_stream;
+    }
+    let model = gateway.resolve_request_model(&request.model).await?;
     let suppress_reasoning = !matches!(
         request.thinking.as_ref(),
         Some(AnthropicThinking::Enabled { .. } | AnthropicThinking::Adaptive { .. })
     );
     let responses_request = anthropic_to_responses::convert_request(request)?;
-    let stream = gateway.stream_responses(responses_request).await?;
+    let stream = gateway
+        .stream_responses_from(responses_request, capture)
+        .await?;
 
     let response = if wants_stream {
         stream_anthropic_response(model.clone(), suppress_reasoning, stream)?
