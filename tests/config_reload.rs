@@ -579,7 +579,20 @@ async fn cli_hot_reload_preserves_env_and_cli_route_precedence() {
             assert!(!body["messages"].to_string().contains("file-prefix"));
         }
     }
-    assert!(file_upstream.received_requests().await.unwrap().is_empty());
+    // Only requests under the API base count: other local processes may probe a
+    // freshly bound loopback port.
+    let gateway_requests: Vec<String> = file_upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_string())
+        .filter(|path| path.starts_with("/v1/"))
+        .collect();
+    assert!(
+        gateway_requests.is_empty(),
+        "the file upstream must receive nothing from the gateway: {gateway_requests:?}"
+    );
 }
 
 #[tokio::test]
