@@ -356,6 +356,7 @@ async fn preflight_multipart_text_budgets_like_flattened_string() {
 /// Non-streaming `/v1/responses` config pointed at a wiremock upstream.
 fn config_for(server_uri: &str) -> Config {
     Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{server_uri}/v1/").parse().expect("url"),
         upstream_api_key: None,
@@ -480,6 +481,7 @@ async fn preflight_routing_caps_against_provider_context_window() {
 
     let mut config = config_for(&server.uri());
     config.upstreams = vec![llmconduit::config::UpstreamConfig {
+        native_apis: Vec::new(),
         load_balance_group: None,
         name: "routed".to_string(),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
@@ -572,6 +574,7 @@ async fn preflight_top_level_failover_no_ops_without_candidate_limit() {
 
     let mut config = config_for(&server.uri());
     config.fallback_upstreams = vec![llmconduit::config::FallbackUpstreamConfig {
+        native_apis: Vec::new(),
         name: "fallback".to_string(),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: None,

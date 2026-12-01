@@ -665,6 +665,7 @@ async fn uses_configured_upstream_model_override() {
         upstream.clone(),
         MockSearch::default(),
         Config {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
             upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
             upstream_api_key: None,
@@ -746,6 +747,7 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
         upstream.clone(),
         MockSearch::default(),
         Config {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
             upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
             upstream_api_key: None,
@@ -902,6 +904,7 @@ async fn assert_model_catalog_follows_probes(routing: bool) {
     config.upstream_base_url = format!("{}/v1/", server.uri()).parse().unwrap();
     if routing {
         config.upstreams = vec![UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "swappable".to_string(),
             upstream_base_url: config.upstream_base_url.clone(),
@@ -1271,6 +1274,7 @@ async fn forwards_configured_upstream_chat_kwargs() {
         upstream.clone(),
         MockSearch::default(),
         Config {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
             upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
             upstream_api_key: None,
@@ -1328,6 +1332,7 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
         upstream.clone(),
         MockSearch::default(),
         Config {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
             upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
             upstream_api_key: None,
@@ -2399,6 +2404,7 @@ async fn fallback_models_endpoint_filters_to_provider_model_override() {
     let mut config = test_config();
     config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
     config.fallback_upstreams = vec![FallbackUpstreamConfig {
+        native_apis: Vec::new(),
         name: "fallback".to_string(),
         upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -2466,6 +2472,7 @@ async fn fallback_models_endpoint_without_provider_model_override_passes_list_th
     let mut config = test_config();
     config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
     config.fallback_upstreams = vec![FallbackUpstreamConfig {
+        native_apis: Vec::new(),
         name: "fallback".to_string(),
         upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -2517,6 +2524,7 @@ async fn proxies_models_endpoint_with_etag() {
         .await;
 
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -2587,6 +2595,7 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         .await;
 
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: Some("upstream-secret".to_string()),
@@ -2663,6 +2672,7 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         .await;
 
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -2742,6 +2752,7 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         .await;
 
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -2826,6 +2837,7 @@ async fn proxies_completions_endpoint_passthrough() {
         .await;
 
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: format!("{}/v1/", server.uri()).parse().expect("url"),
         upstream_api_key: Some("upstream-secret".to_string()),
@@ -4152,6 +4164,7 @@ fn test_gateway_with_config_and_raw_output(
 
 fn test_config() -> Config {
     Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
         upstream_api_key: None,
@@ -4542,6 +4555,7 @@ async fn explicit_upstreams_models_endpoint_returns_primary_union_and_hides_fall
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "first".to_string(),
             upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
@@ -4550,6 +4564,7 @@ async fn explicit_upstreams_models_endpoint_returns_primary_union_and_hides_fall
             upstream_chat_kwargs: JsonMap::new(),
             upstream_request_log_path: None,
             fallback_upstreams: vec![FallbackUpstreamConfig {
+                native_apis: Vec::new(),
                 name: "fallback".to_string(),
                 upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
                 upstream_api_key: None,
@@ -4560,6 +4575,7 @@ async fn explicit_upstreams_models_endpoint_returns_primary_union_and_hides_fall
             }],
         },
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "second".to_string(),
             upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
@@ -4638,6 +4654,7 @@ async fn chat_completions_routes_normalized_model_to_first_matching_upstream() {
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "first".to_string(),
             upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
@@ -4648,6 +4665,7 @@ async fn chat_completions_routes_normalized_model_to_first_matching_upstream() {
             fallback_upstreams: Vec::new(),
         },
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "second".to_string(),
             upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
@@ -4743,6 +4761,7 @@ async fn chat_completions_defaults_missing_and_unavailable_models_to_first_upstr
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "first".to_string(),
             upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
@@ -4753,6 +4772,7 @@ async fn chat_completions_defaults_missing_and_unavailable_models_to_first_upstr
             fallback_upstreams: Vec::new(),
         },
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "second".to_string(),
             upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
@@ -4866,6 +4886,7 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
     let mut config = test_config();
     config.upstreams = vec![
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "first".to_string(),
             upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
@@ -4874,6 +4895,7 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
             upstream_chat_kwargs: JsonMap::new(),
             upstream_request_log_path: None,
             fallback_upstreams: vec![FallbackUpstreamConfig {
+                native_apis: Vec::new(),
                 name: "fallback".to_string(),
                 upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
                 upstream_api_key: None,
@@ -4884,6 +4906,7 @@ async fn selected_upstream_failure_uses_nested_fallback_not_next_routing_upstrea
             }],
         },
         UpstreamConfig {
+            native_apis: Vec::new(),
             load_balance_group: None,
             name: "second".to_string(),
             upstream_base_url: format!("{}/v1/", second.uri()).parse().expect("url"),
@@ -4986,6 +5009,7 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
 
     let mut config = test_config();
     config.upstreams = vec![UpstreamConfig {
+        native_apis: Vec::new(),
         load_balance_group: None,
         name: "first".to_string(),
         upstream_base_url: format!("{}/v1/", first.uri()).parse().expect("url"),
@@ -4994,6 +5018,7 @@ async fn exposed_fallback_model_alias_is_listed_and_routes_to_declaring_fallback
         upstream_chat_kwargs: JsonMap::new(),
         upstream_request_log_path: None,
         fallback_upstreams: vec![FallbackUpstreamConfig {
+            native_apis: Vec::new(),
             name: "fallback".to_string(),
             upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
             upstream_api_key: None,
@@ -5126,6 +5151,7 @@ async fn chat_completions_fails_over_and_tries_a_repeatedly_failing_primary_last
     config.upstream_base_url = format!("{}/v1/", primary.uri()).parse().expect("url");
     config.upstream_model = Some("primary-model".to_string());
     config.fallback_upstreams = vec![FallbackUpstreamConfig {
+        native_apis: Vec::new(),
         name: "fallback".to_string(),
         upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
         upstream_api_key: None,
@@ -7249,6 +7275,7 @@ async fn cancels_mid_stream_when_client_disconnects() {
     let upstream = PendingChunkUpstream::new();
     let stream_polled = upstream.stream_polled.notified();
     let config = Config {
+        native_apis: Vec::new(),
         bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
         upstream_base_url: "http://127.0.0.1:8000/v1".parse().expect("url"),
         upstream_api_key: None,

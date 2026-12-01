@@ -175,6 +175,7 @@ pub fn run_configure_flow(path: PathBuf) -> Result<PersistedConfig, String> {
         upstream_request_log_path: (!upstream_request_log_path.trim().is_empty())
             .then_some(upstream_request_log_path),
         upstream_chat_kwargs,
+        native_apis: existing.native_apis.clone(),
         upstreams: existing.upstreams.clone(),
         fallback_upstreams: existing.fallback_upstreams.clone(),
         upstream_probe_interval_secs: existing.upstream_probe_interval_secs,

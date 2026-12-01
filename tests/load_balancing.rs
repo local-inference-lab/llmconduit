@@ -4,8 +4,9 @@ use futures::StreamExt;
 use http::{HeaderMap, Request};
 use llmconduit::config::{Config, PersistedConfig};
 use llmconduit::upstream::{
-    BackendChatRequest, FailoverUpstreamProvider, ReqwestUpstreamClient, RoutingUpstreamClient,
-    RoutingUpstreamProvider, UpstreamClient, UpstreamStream,
+    BackendChatRequest, FailoverUpstreamProvider, ProxyPayload, ProxyRequest, ProxyResponse,
+    ProxySurface, ReqwestUpstreamClient, RoutingUpstreamClient, RoutingUpstreamProvider,
+    UpstreamClient, UpstreamStream,
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -115,6 +116,32 @@ async fn pair(a: &MockServer, b: &MockServer) -> RoutingUpstreamClient {
         provider(b, "b", Some("replicas")),
     ])
     .await
+}
+
+/// Forward a legacy completions body for `model` through the proxy operation.
+async fn proxy_completions(client: &RoutingUpstreamClient) -> ProxyResponse {
+    client
+        .proxy(ProxyRequest {
+            surface: ProxySurface::Completions,
+            headers: HeaderMap::new(),
+            payload: ProxyPayload::Raw(Bytes::from_static(br#"{"model":"model","prompt":"hi"}"#)),
+            model: "model".to_string(),
+            stream: false,
+            request_timeout: Duration::from_secs(5),
+            response_id: None,
+            further_candidate: false,
+        })
+        .await
+        .unwrap()
+}
+
+async fn body_text(response: ProxyResponse) -> String {
+    let mut body = response.body;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    String::from_utf8(bytes).unwrap()
 }
 
 fn request(model: &str) -> BackendChatRequest {
@@ -333,12 +360,8 @@ async fn refused_connection_retries_a_sibling_and_skips_the_member_until_a_probe
     for _ in 0..3 {
         drain(open(&client, "model", "b").await).await;
     }
-    let body = Bytes::from_static(br#"{"model":"model","prompt":"hi"}"#);
-    let response = client
-        .proxy_completions(HeaderMap::new(), body)
-        .await
-        .unwrap();
-    assert_eq!(response.headers()["x-replica"], "b");
+    let response = proxy_completions(&client).await;
+    assert_eq!(response.headers["x-replica"], "b");
     assert_eq!(
         client
             .supported_model_catalog()
@@ -383,14 +406,10 @@ async fn legacy_proxy_retries_a_sibling_on_refused_connection_and_5xx() {
     ])
     .await;
     refused(a, address).await;
-    let body = Bytes::from_static(br#"{"model":"model","prompt":"hi"}"#);
     // `a` refuses, `b` answers 500, `c` serves: each member is tried once.
-    let response = client
-        .proxy_completions(HeaderMap::new(), body.clone())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.text().await.unwrap(), "c");
+    let response = proxy_completions(&client).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(body_text(response).await, "c");
     assert_eq!(hits(&b, "/v1/completions").await, 1);
     assert_eq!(hits(&c, "/v1/completions").await, 1);
 }
@@ -503,32 +522,16 @@ async fn legacy_response_bodies_hold_load_and_preserve_headers() {
     let a = server("a", &[("model", 8192)]).await;
     let b = server("b", &[("model", 8192)]).await;
     let client = pair(&a, &b).await;
-    let body = Bytes::from_static(br#"{"model":"model","prompt":"hi"}"#);
-    let a_response = client
-        .proxy_completions(HeaderMap::new(), body.clone())
-        .await
-        .unwrap();
-    assert_eq!(a_response.headers()["x-replica"], "a");
+    let a_response = proxy_completions(&client).await;
+    assert_eq!(a_response.headers["x-replica"], "a");
     for _ in 0..3 {
-        let response = client
-            .proxy_completions(HeaderMap::new(), body.clone())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["x-replica"], "b");
-        assert_eq!(response.text().await.unwrap(), "b");
+        let response = proxy_completions(&client).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers["x-replica"], "b");
+        assert_eq!(body_text(response).await, "b");
     }
     drop(a_response);
-    assert_eq!(
-        client
-            .proxy_completions(HeaderMap::new(), body)
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "a"
-    );
+    assert_eq!(body_text(proxy_completions(&client).await).await, "a");
 }
 
 #[tokio::test]

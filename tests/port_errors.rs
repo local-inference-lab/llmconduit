@@ -328,6 +328,7 @@ mod integration {
 
     fn config_for(server_uri: &str) -> Config {
         Config {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:0".parse().expect("socket addr"),
             upstream_base_url: format!("{server_uri}/v1/").parse().expect("url"),
             upstream_api_key: None,
@@ -631,6 +632,7 @@ mod integration {
         let mut config = config_for(&primary.uri());
         config.upstream_model = Some("primary-model".to_string());
         config.fallback_upstreams = vec![FallbackUpstreamConfig {
+            native_apis: Vec::new(),
             name: "fallback".to_string(),
             upstream_base_url: format!("{}/v1/", fallback.uri()).parse().expect("url"),
             upstream_api_key: None,

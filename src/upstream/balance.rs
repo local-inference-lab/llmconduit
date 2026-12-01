@@ -63,17 +63,6 @@ impl Reservation {
             }
         })
     }
-
-    pub(super) fn response(self, response: reqwest::Response) -> reqwest::Response {
-        use http_body_util::BodyExt;
-        let response: http::Response<reqwest::Body> = response.into();
-        let (parts, body) = response.into_parts();
-        http::Response::from_parts(
-            parts,
-            reqwest::Body::wrap_stream(self.stream(body.into_data_stream())),
-        )
-        .into()
-    }
 }
 
 impl Drop for Reservation {

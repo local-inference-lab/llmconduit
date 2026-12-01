@@ -540,6 +540,8 @@ pub struct Config {
     pub system_prompt_prefix: Option<String>,
     pub upstream_request_log_path: Option<PathBuf>,
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
+    /// Client protocols the top-level single upstream speaks natively.
+    pub native_apis: Vec<NativeApi>,
     pub upstreams: Vec<UpstreamConfig>,
     pub fallback_upstreams: Vec<FallbackUpstreamConfig>,
     /// Require exact model IDs or configured routes/aliases and disable failover.
@@ -592,6 +594,40 @@ pub struct Config {
     pub max_request_body_bytes: usize,
 }
 
+/// A client protocol an upstream serves itself. A request arriving on a listed
+/// protocol is forwarded to the same path on that upstream instead of being
+/// converted to chat completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeApi {
+    /// `/v1/chat/completions`.
+    Chat,
+    /// `/v1/responses`.
+    Responses,
+    /// `/v1/messages` and `/v1/messages/count_tokens`.
+    Messages,
+}
+
+/// Parse a `native_apis` list found at `path`. Duplicates collapse.
+fn parse_native_apis(values: &[String], path: &str) -> Result<Vec<NativeApi>, String> {
+    let mut apis = Vec::new();
+    for value in values {
+        let api = match value.trim().to_ascii_lowercase().as_str() {
+            "chat" => NativeApi::Chat,
+            "responses" => NativeApi::Responses,
+            "messages" => NativeApi::Messages,
+            _ => {
+                return Err(format!(
+                    "{path}: unknown native_apis value {value:?}; expected chat, responses or messages"
+                ));
+            }
+        };
+        if !apis.contains(&api) {
+            apis.push(api);
+        }
+    }
+    Ok(apis)
+}
+
 #[derive(Debug, Clone)]
 pub struct UpstreamConfig {
     pub name: String,
@@ -601,6 +637,7 @@ pub struct UpstreamConfig {
     pub upstream_model: Option<String>,
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     pub upstream_request_log_path: Option<PathBuf>,
+    pub native_apis: Vec<NativeApi>,
     pub fallback_upstreams: Vec<FallbackUpstreamConfig>,
 }
 
@@ -619,6 +656,8 @@ pub struct ModelRoute {
     /// Optional upstream model id to send to that upstream. When `None`, the
     /// request model flows through unchanged.
     pub upstream_model: Option<String>,
+    /// Client protocols the route's upstream speaks natively.
+    pub native_apis: Vec<NativeApi>,
 }
 
 impl PartialEq for ModelRoute {
@@ -627,6 +666,7 @@ impl PartialEq for ModelRoute {
             && self.glob.as_ref().map(Regex::as_str) == other.glob.as_ref().map(Regex::as_str)
             && self.upstream_base_url == other.upstream_base_url
             && self.upstream_model == other.upstream_model
+            && self.native_apis == other.native_apis
     }
 }
 
@@ -647,8 +687,9 @@ pub fn route_matches(routes: &[ModelRoute], model: &str) -> bool {
 }
 
 /// Persisted form of a model route. Accepts either a bare URL string
-/// (`name = "http://host:8000"`) or a table with `upstream_base_url`/`url` and
-/// `upstream_model`/`model`, mirroring claude-relay's str-or-table coercion.
+/// (`name = "http://host:8000"`) or a table with `upstream_base_url`/`url`,
+/// `upstream_model`/`model` and `native_apis`, mirroring claude-relay's
+/// str-or-table coercion.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(from = "RawPersistedModelRoute")]
 pub struct PersistedModelRoute {
@@ -656,6 +697,8 @@ pub struct PersistedModelRoute {
     pub upstream_base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_apis: Vec<String>,
 }
 
 /// Untagged input shape for `PersistedModelRoute`: either a bare string URL or a
@@ -673,6 +716,8 @@ enum RawPersistedModelRoute {
         upstream_model: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        native_apis: Vec<String>,
     },
 }
 
@@ -682,15 +727,18 @@ impl From<RawPersistedModelRoute> for PersistedModelRoute {
             RawPersistedModelRoute::Url(url) => Self {
                 upstream_base_url: Some(url),
                 upstream_model: None,
+                native_apis: Vec::new(),
             },
             RawPersistedModelRoute::Table {
                 upstream_base_url,
                 url,
                 upstream_model,
                 model,
+                native_apis,
             } => Self {
                 upstream_base_url: upstream_base_url.or(url),
                 upstream_model: upstream_model.or(model),
+                native_apis,
             },
         }
     }
@@ -924,6 +972,7 @@ pub struct FallbackUpstreamConfig {
     pub exposed_model: Option<String>,
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     pub upstream_request_log_path: Option<PathBuf>,
+    pub native_apis: Vec<NativeApi>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -941,6 +990,8 @@ pub struct PersistedFallbackUpstream {
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_request_log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_apis: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -959,6 +1010,10 @@ pub struct PersistedUpstream {
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_request_log_path: Option<String>,
+    /// Client protocols this upstream speaks natively: `chat`, `responses`,
+    /// `messages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_apis: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_upstreams: Vec<PersistedFallbackUpstream>,
 }
@@ -979,6 +1034,10 @@ pub struct PersistedConfig {
     pub upstream_request_log_path: Option<String>,
     #[serde(default, skip_serializing_if = "JsonMap::is_empty")]
     pub upstream_chat_kwargs: JsonMap<String, JsonValue>,
+    /// Client protocols the top-level single upstream speaks natively: `chat`,
+    /// `responses`, `messages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_apis: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<PersistedUpstream>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1090,6 +1149,7 @@ fn default_max_request_body_bytes() -> usize {
 impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
+            native_apis: Vec::new(),
             bind_addr: default_bind_addr(),
             upstream_base_url: default_upstream_base_url(),
             upstream_api_key: None,
@@ -1279,6 +1339,7 @@ impl Config {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             upstream_chat_kwargs: config.upstream_chat_kwargs.clone(),
+            native_apis: parse_native_apis(&config.native_apis, "native_apis")?,
             upstreams,
             fallback_upstreams,
             strict_routing: config.strict_routing,
@@ -1336,6 +1397,27 @@ impl Config {
     /// catalog id still beats a route.
     pub fn matches_model_route(&self, model: &str) -> bool {
         route_matches(&self.model_routes, model)
+    }
+
+    /// Whether any configured upstream lists `api` in `native_apis`. When none
+    /// does, no request on that protocol can be forwarded natively.
+    pub fn lists_native_api(&self, api: NativeApi) -> bool {
+        self.native_apis.contains(&api)
+            || self
+                .model_routes
+                .iter()
+                .any(|route| route.native_apis.contains(&api))
+            || self
+                .fallback_upstreams
+                .iter()
+                .any(|fallback| fallback.native_apis.contains(&api))
+            || self.upstreams.iter().any(|upstream| {
+                upstream.native_apis.contains(&api)
+                    || upstream
+                        .fallback_upstreams
+                        .iter()
+                        .any(|fallback| fallback.native_apis.contains(&api))
+            })
     }
 
     /// Plain single-provider mode: no `upstreams` (routing), no `model_routes`
@@ -1674,6 +1756,10 @@ fn resolve_model_routes(routes: &OrderedModelRoutes) -> Result<Vec<ModelRoute>, 
             glob,
             upstream_base_url,
             upstream_model: trim_nonempty(route.upstream_model.as_deref()),
+            native_apis: parse_native_apis(
+                &route.native_apis,
+                &format!("model_routes[{name}].native_apis"),
+            )?,
         });
     }
     Ok(resolved)
@@ -1705,6 +1791,7 @@ pub fn parse_model_route_spec(spec: &str) -> Result<(String, PersistedModelRoute
         PersistedModelRoute {
             upstream_base_url: Some(url.to_string()),
             upstream_model: (!upstream_model.is_empty()).then(|| upstream_model.to_string()),
+            native_apis: Vec::new(),
         },
     ))
 }
@@ -1912,6 +1999,10 @@ fn parse_upstream(
         upstream_chat_kwargs: provider.upstream_chat_kwargs.clone(),
         upstream_request_log_path: trim_nonempty(provider.upstream_request_log_path.as_deref())
             .map(PathBuf::from),
+        native_apis: parse_native_apis(
+            &provider.native_apis,
+            &format!("upstreams[{index}].native_apis"),
+        )?,
         fallback_upstreams,
     })
 }
@@ -1937,6 +2028,10 @@ fn parse_fallback_upstream(
         upstream_chat_kwargs: provider.upstream_chat_kwargs.clone(),
         upstream_request_log_path: trim_nonempty(provider.upstream_request_log_path.as_deref())
             .map(PathBuf::from),
+        native_apis: parse_native_apis(
+            &provider.native_apis,
+            &format!("{path}[{index}].native_apis"),
+        )?,
     })
 }
 
@@ -2489,6 +2584,7 @@ model_profiles:
         let config = PersistedConfig {
             fallback_upstreams: vec![
                 PersistedFallbackUpstream {
+                    native_apis: Vec::new(),
                     name: Some(" backup ".to_string()),
                     upstream_base_url: "  http://127.0.0.1:8001/v1  ".to_string(),
                     upstream_api_key: Some(" backup-secret ".to_string()),
@@ -2504,6 +2600,7 @@ model_profiles:
                     upstream_request_log_path: Some(" /tmp/llmconduit-fallback.jsonl ".to_string()),
                 },
                 PersistedFallbackUpstream {
+                    native_apis: Vec::new(),
                     name: Some("   ".to_string()),
                     upstream_base_url: "http://127.0.0.1:8002/v1".to_string(),
                     upstream_api_key: Some("   ".to_string()),
@@ -2561,6 +2658,7 @@ model_profiles:
     fn from_persisted_parses_explicit_upstreams_with_nested_fallbacks() {
         let config = PersistedConfig {
             upstreams: vec![PersistedUpstream {
+                native_apis: Vec::new(),
                 name: Some(" local ".to_string()),
                 load_balance_group: Some(" local-replicas ".to_string()),
                 upstream_base_url: " http://127.0.0.1:8000/v1 ".to_string(),
@@ -2572,6 +2670,7 @@ model_profiles:
                 )]),
                 upstream_request_log_path: Some(" /tmp/llmconduit-local.jsonl ".to_string()),
                 fallback_upstreams: vec![PersistedFallbackUpstream {
+                    native_apis: Vec::new(),
                     name: Some(" backup ".to_string()),
                     upstream_base_url: " https://openrouter.ai/api/v1 ".to_string(),
                     upstream_api_key: Some(" backup-secret ".to_string()),
@@ -2742,6 +2841,7 @@ model_profiles:
             uuid::Uuid::new_v4().simple()
         ));
         let config = PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: Some("upstream-secret".to_string()),
@@ -2810,6 +2910,7 @@ model_profiles:
     #[test]
     fn resolves_profile_specific_upstream_chat_kwargs() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -2986,6 +3087,7 @@ model_profiles:
     #[test]
     fn resolves_model_profiles_case_insensitively() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3056,6 +3158,7 @@ model_profiles:
     #[test]
     fn resolves_upstream_model_profile_after_global_model_remap() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "https://openrouter.ai/api/v1".to_string(),
             upstream_api_key: None,
@@ -3132,6 +3235,7 @@ model_profiles:
         // model ONLY (at-most-one per-model policy over the global base), so the
         // request-alias profile's kwargs do NOT bleed into the backend request.
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "https://openrouter.ai/api/v1".to_string(),
             upstream_api_key: None,
@@ -3232,6 +3336,7 @@ model_profiles:
     #[test]
     fn resolves_exact_model_profile_before_case_insensitive_fallback() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3641,6 +3746,7 @@ model_profiles:
     #[test]
     fn passes_prefixed_model_name_unmodified_when_no_profile() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,
@@ -3683,6 +3789,7 @@ model_profiles:
     #[test]
     fn resolves_exact_prefix_model_profile_when_present() {
         let config = Config::from_persisted(&PersistedConfig {
+            native_apis: Vec::new(),
             bind_addr: "127.0.0.1:4010".to_string(),
             upstream_base_url: "http://127.0.0.1:8000/v1".to_string(),
             upstream_api_key: None,

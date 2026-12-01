@@ -1,3 +1,4 @@
+use crate::config::NativeApi;
 use crate::config::merge_json_maps;
 use crate::error::AppError;
 use crate::error::AppResult;
@@ -5,6 +6,11 @@ use crate::error::UpstreamFailure;
 use crate::models::chat::ChatCompletionChunk;
 use crate::models::chat::ChatCompletionRequest;
 use crate::monitor::MonitorHub;
+use crate::native::NativeRequest;
+use crate::native::Shaping;
+use crate::native::sse::SseEventReader;
+use crate::native::sse::first_event_failure;
+use crate::native::sse::is_plain_event_stream;
 use crate::proxy_headers::header_name_eq;
 use crate::proxy_headers::is_hop_by_hop_header;
 use crate::sse_guard::bounded_sse_byte_stream;
@@ -85,6 +91,134 @@ pub struct BackendCandidatePlan {
     pub candidates: Vec<BackendCandidate>,
 }
 
+/// A request path the gateway can forward to an upstream without converting
+/// the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySurface {
+    /// `/v1/completions`.
+    Completions,
+    /// `/v1/chat/completions`.
+    Chat,
+    /// `/v1/messages`.
+    Messages,
+    /// `/v1/messages/count_tokens`.
+    MessagesCountTokens,
+    /// `/v1/responses`.
+    Responses,
+}
+
+impl ProxySurface {
+    /// The surface's path below an upstream base URL.
+    fn path(self) -> &'static str {
+        match self {
+            Self::Completions => "completions",
+            Self::Chat => "chat/completions",
+            Self::Messages => "messages",
+            Self::MessagesCountTokens => "messages/count_tokens",
+            Self::Responses => "responses",
+        }
+    }
+
+    /// The `native_apis` entry an upstream lists when it serves this surface.
+    /// The legacy completions route has none: it is forwarded to whichever
+    /// upstream the model resolves to.
+    pub fn native_api(self) -> Option<NativeApi> {
+        match self {
+            Self::Completions => None,
+            Self::Chat => Some(NativeApi::Chat),
+            Self::Messages | Self::MessagesCountTokens => Some(NativeApi::Messages),
+            Self::Responses => Some(NativeApi::Responses),
+        }
+    }
+}
+
+/// The body of a forwarded request.
+#[derive(Debug, Clone)]
+pub enum ProxyPayload {
+    /// Sent as received. Only `model` is rewritten, and only when the provider
+    /// is addressed by a different model id than the body names.
+    Raw(Bytes),
+    /// A parsed body that the provider's leaf client patches for the model it
+    /// sends the request with.
+    Native(Arc<NativeRequest>),
+}
+
+/// One request to forward to the same surface of an upstream.
+#[derive(Debug, Clone)]
+pub struct ProxyRequest {
+    pub surface: ProxySurface,
+    /// The client's request headers. Hop-by-hop headers and client credentials
+    /// are not forwarded.
+    pub headers: HeaderMap,
+    pub payload: ProxyPayload,
+    /// The model the upstream is selected for. The routing and failover layers
+    /// replace it with the id the selected provider is addressed by.
+    pub model: String,
+    /// The client asked for a streamed response, so response headers are
+    /// expected promptly and their wait is bounded by `request_timeout`.
+    pub stream: bool,
+    /// Bounds the wait for the headers of a streamed response, the wait for
+    /// the first event of a held stream, and each gap between chunks.
+    pub request_timeout: Duration,
+    /// Keys the debug-UI event for the forwarded body. Without one no event is
+    /// emitted.
+    pub response_id: Option<String>,
+    /// Another upstream would be tried if this attempt's event stream opened
+    /// with an error. Only then is the stream held until its first event has
+    /// arrived, so that an error event can still fail the attempt over. The
+    /// caller of [`UpstreamClient::proxy`] passes `false`; the failover and
+    /// routing layers set it for each attempt. With `false`, as for a
+    /// standalone upstream and for the last candidate of a chain, the response
+    /// is returned as soon as the upstream sends its headers and every body
+    /// byte, comment lines included, is relayed as it arrives.
+    pub further_candidate: bool,
+}
+
+/// Body bytes of a forwarded response in arrival order. An error item ends the
+/// stream.
+pub type ProxyBody = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send + 'static>>;
+
+/// An upstream's response to a forwarded request, relayed to the client as it
+/// is: status, headers and body bytes.
+pub struct ProxyResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: ProxyBody,
+    /// How the attempt failed when this response is not the upstream serving
+    /// the request: a non-2xx status, or a stream that opens with an error
+    /// event. Such a response reaches the client only when no other candidate
+    /// upstream is left to try.
+    failure: Option<UpstreamFailure>,
+    /// The body is an event stream whose first event has not been read: it was
+    /// not held, so whether it opens with an error is only known while it is
+    /// relayed.
+    first_event_unread: bool,
+}
+
+impl std::fmt::Debug for ProxyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyResponse")
+            .field("status", &self.status)
+            .field("failure", &self.failure)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyResponse {
+    /// The error recorded against the provider for a response that is a failed
+    /// attempt.
+    fn failure_error(&self, surface: ProxySurface) -> Option<AppError> {
+        let failure = self.failure?;
+        let message = match failure {
+            UpstreamFailure::Status(status) => {
+                format!("upstream {} failed with {status}", surface.path())
+            }
+            _ => format!("upstream {} stream opened with an error", surface.path()),
+        };
+        Some(AppError::upstream_failure(message, failure))
+    }
+}
+
 #[async_trait]
 pub trait UpstreamClient: Send + Sync {
     async fn stream_chat_completion(
@@ -102,14 +236,18 @@ pub trait UpstreamClient: Send + Sync {
     /// The model list this client serves. The network-backed clients answer
     /// from their endpoints' last probed `/v1/models` lists without network IO.
     async fn list_models(&self) -> AppResult<reqwest::Response>;
-    async fn proxy_completions(
-        &self,
-        _headers: HeaderMap,
-        _body: Bytes,
-    ) -> AppResult<reqwest::Response> {
-        Err(AppError::internal(
-            "upstream completions proxy is not implemented",
-        ))
+    /// Forward `request` to the same surface of the upstream its model
+    /// resolves to and return that upstream's response. Model resolution,
+    /// load-balance reservation, fallback chains and health rules are those of
+    /// chat dispatch. An `Err` means no upstream produced a response to relay.
+    async fn proxy(&self, _request: ProxyRequest) -> AppResult<ProxyResponse> {
+        Err(AppError::internal("upstream proxy is not implemented"))
+    }
+    /// Whether every upstream that may receive a request for `model` lists
+    /// `surface` in its `native_apis`: the selected upstream with its fallback
+    /// chain, every member of its load-balance group, or the route target.
+    fn serves_natively(&self, _model: &str, _surface: ProxySurface) -> bool {
+        false
     }
     /// Count the tokens for a fully lowered backend request. Routing and
     /// failover implementations rewrite the model through the same candidate
@@ -195,13 +333,16 @@ pub struct ReqwestUpstreamClient {
     /// leaves this `false`: it dispatches before the wrapper knows which
     /// provider served, and the first label recorded wins.
     tag_primary_provider: bool,
-    /// Debug-UI hub that receives one `UpstreamRequest` event per chat POST.
+    /// Debug-UI hub that receives one `UpstreamRequest` event per chat POST and
+    /// per forwarded native request.
     monitor: MonitorHub,
     /// Reachability and last good model list of this client's endpoint, shared
     /// with every other leaf that dispatches to the same endpoint.
     health: Arc<EndpointHealth>,
     /// Bound on one `/v1/models` probe of this endpoint.
     probe_timeout: Duration,
+    /// Client protocols this endpoint serves itself.
+    native_apis: Vec<NativeApi>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,7 +634,7 @@ impl UpstreamRequestLogger {
         }
     }
 
-    async fn log(&self, request: &ChatCompletionRequest) -> std::io::Result<()> {
+    async fn log<T: serde::Serialize>(&self, request: &T) -> std::io::Result<()> {
         // The JSONL request log is written to DISK and would otherwise
         // serialize raw `data:` image bytes / signed `image_url`s for image
         // requests, which are forwarded to the upstream as sent. The common
@@ -569,7 +710,15 @@ impl ReqwestUpstreamClient {
             monitor: MonitorHub::disabled(),
             health,
             probe_timeout: health::DEFAULT_PROBE_TIMEOUT,
+            native_apis: Vec::new(),
         }
+    }
+
+    /// Declare the client protocols this endpoint serves itself. Requests on a
+    /// listed protocol may be forwarded to it without conversion.
+    pub fn with_native_apis(mut self, native_apis: Vec<NativeApi>) -> Self {
+        self.native_apis = native_apis;
+        self
     }
 
     /// Share `health` as this client's endpoint state and bound each probe of
@@ -642,8 +791,9 @@ impl ReqwestUpstreamClient {
         self
     }
 
-    /// Attach the debug-UI hub. Every chat POST this client sends is reported
-    /// to it as an `UpstreamRequest` event. The default hub is disabled.
+    /// Attach the debug-UI hub. Every chat POST and every forwarded native
+    /// request this client sends is reported to it as an `UpstreamRequest`
+    /// event. The default hub is disabled.
     pub(crate) fn with_monitor(mut self, monitor: MonitorHub) -> Self {
         self.monitor = monitor;
         self
@@ -867,6 +1017,148 @@ impl ReqwestUpstreamClient {
         ))
     }
 
+    /// Forward one request to this endpoint. A native payload is patched for
+    /// `request.model`, appended to the JSONL request log and reported to the
+    /// debug-UI hub like a chat POST.
+    ///
+    /// Any HTTP response is returned for relaying. A non-2xx status is marked
+    /// as a failed attempt. A 2xx event stream is subject to the SSE frame cap
+    /// and to `request_timeout` between chunks; a violation ends the body with
+    /// an error. With `request.further_candidate` the stream is first held
+    /// until its first event arrives: when that event reports an error the
+    /// response is marked as a failed attempt, with every byte read so far
+    /// still in its body. Without it the response is returned as soon as its
+    /// headers arrive and nothing is held. The request does not get the chat
+    /// path's context-overflow shrink-and-retry.
+    async fn proxy_attempt(
+        &self,
+        request: &ProxyRequest,
+        provider_kwargs: &JsonMap<String, Value>,
+    ) -> AppResult<ProxyResponse> {
+        let surface = request.surface;
+        let url = self.endpoint_url(surface.path())?;
+        let body = match &request.payload {
+            ProxyPayload::Raw(body) => {
+                if proxy_body_model(body).unwrap_or_default() == request.model {
+                    body.clone()
+                } else {
+                    proxy_body_with_model(body.clone(), &request.model)
+                }
+            }
+            ProxyPayload::Native(native) => {
+                let body = Value::Object(native.patched_body(
+                    surface,
+                    &request.model,
+                    &Shaping {
+                        policies: &self.finalization_policies,
+                        provider_kwargs,
+                        flatten_content: self.flatten_content,
+                    },
+                ));
+                if let Some(ref logger) = self.request_logger
+                    && let Err(err) = logger.log(&body).await
+                {
+                    tracing::warn!(
+                        path = %logger.path.display(),
+                        error = %err,
+                        "failed to append upstream request log"
+                    );
+                }
+                if let Some(response_id) = &request.response_id {
+                    self.monitor.emit_with(response_id.as_str(), || {
+                        crate::monitor::forwarded_request_event(&body)
+                    });
+                }
+                Bytes::from(serde_json::to_vec(&body).map_err(|err| {
+                    AppError::internal(format!("failed to serialize forwarded request: {err}"))
+                })?)
+            }
+        };
+        let send = self
+            .with_auth(copy_proxy_request_headers(
+                self.client.post(url),
+                &request.headers,
+            ))
+            .body(body)
+            .send();
+        // A non-streamed response sends its headers only when generation is
+        // complete, so only a streamed request bounds the wait for them.
+        let result = if request.stream {
+            tokio::time::timeout(request.request_timeout, send)
+                .await
+                .map_err(|_| {
+                    AppError::upstream_failure(
+                        format!(
+                            "upstream {} request timed out waiting for response headers",
+                            surface.path()
+                        ),
+                        UpstreamFailure::HeaderTimeout,
+                    )
+                })?
+        } else {
+            send.await
+        };
+        let response = match result {
+            Ok(response) => {
+                self.health.mark_reachable();
+                response
+            }
+            Err(err) => return Err(self.send_failure(surface.path(), err)),
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        if !status.is_success() || !is_plain_event_stream(&headers) {
+            let body = response.bytes_stream().map(|chunk| {
+                chunk.map_err(|err| {
+                    AppError::upstream_failure(
+                        format!("failed to read upstream response body: {err}"),
+                        UpstreamFailure::StreamError,
+                    )
+                })
+            });
+            return Ok(ProxyResponse {
+                status,
+                headers,
+                body: Box::pin(body),
+                failure: (!status.is_success()).then_some(UpstreamFailure::Status(status)),
+                first_event_unread: false,
+            });
+        }
+        let mut body: ProxyBody = Box::pin(
+            bounded_sse_byte_stream(response.bytes_stream(), self.max_sse_frame_bytes).map(
+                |chunk| {
+                    chunk.map_err(|err| {
+                        AppError::upstream_failure(
+                            format!("failed to read upstream SSE: {err}"),
+                            UpstreamFailure::StreamError,
+                        )
+                    })
+                },
+            ),
+        );
+        if !request.further_candidate {
+            return Ok(ProxyResponse {
+                status,
+                headers,
+                body: timeout_proxy_body(body, request.request_timeout),
+                failure: None,
+                first_event_unread: true,
+            });
+        }
+        let (buffered, failure) =
+            peek_first_event(&mut body, surface, request.request_timeout).await?;
+        Ok(ProxyResponse {
+            status,
+            headers,
+            body: timeout_proxy_body(
+                futures::stream::iter(buffered.into_iter().map(Ok)).chain(body),
+                request.request_timeout,
+            ),
+            failure,
+            first_event_unread: false,
+        })
+    }
+
     /// Finalize and sanitize `backend` for this endpoint and open the chat
     /// stream.
     async fn open_chat_stream(
@@ -997,21 +1289,15 @@ impl UpstreamClient for ReqwestUpstreamClient {
         Ok(extract_supported_model_catalog(&self.model_list()?.body))
     }
 
-    async fn proxy_completions(
-        &self,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> AppResult<reqwest::Response> {
+    async fn proxy(&self, request: ProxyRequest) -> AppResult<ProxyResponse> {
         self.refuse_unreachable()?;
-        let url = self.endpoint_url("completions")?;
-        let request = copy_proxy_request_headers(self.client.post(url), &headers).body(body);
-        match self.with_auth(request).send().await {
-            Ok(response) => {
-                self.health.mark_reachable();
-                Ok(response)
-            }
-            Err(err) => Err(self.send_failure("completions", err)),
-        }
+        self.proxy_attempt(&request, &JsonMap::new()).await
+    }
+
+    fn serves_natively(&self, _model: &str, surface: ProxySurface) -> bool {
+        surface
+            .native_api()
+            .is_some_and(|api| self.native_apis.contains(&api))
     }
 
     fn endpoint_probers(&self) -> Vec<EndpointProber> {
@@ -1074,10 +1360,6 @@ impl FailoverUpstreamClient {
             return Err(unreachable_error(&self.providers[0].name));
         }
         Ok(())
-    }
-
-    fn record_success(&self, provider_index: usize) {
-        self.members[provider_index].record_success();
     }
 
     /// Count a failed attempt against a chain or group member. Nothing is
@@ -1305,68 +1587,154 @@ impl FailoverUpstreamClient {
         Ok(None)
     }
 
-    async fn proxy_completions_from_provider(
+    async fn proxy_from_provider(
         &self,
         provider_index: usize,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> AppResult<reqwest::Response> {
+        request: &ProxyRequest,
+    ) -> AppResult<ProxyResponse> {
         if provider_index >= self.providers.len() {
             return Err(AppError::internal(
                 "resolved fallback provider index was out of range",
             ));
         }
-        self.proxy_completions_with_provider_indices(vec![provider_index], headers, body)
+        self.proxy_with_provider_indices(vec![provider_index], request)
             .await
     }
 
-    /// Proxy a raw completions request through the providers in order. A 5xx,
-    /// 408 or 429 response and a request with no response move on to the next
-    /// provider; every other response is returned as received.
-    async fn proxy_completions_with_provider_indices(
+    /// Forward a request through the providers in order, under the rules of
+    /// chat dispatch: an attempt that yields no response, a non-2xx status, or
+    /// a stream that opens with an error event moves on to the next provider.
+    /// When every provider fails, the outcome of the last attempt is returned,
+    /// so the client receives that upstream's own response when there is one.
+    ///
+    /// Only an attempt with a later provider in line holds its event stream
+    /// for the first event. The last provider's stream is relayed as it
+    /// arrives, and an error event it opens with reaches the client.
+    async fn proxy_with_provider_indices(
         &self,
         provider_indices: Vec<usize>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> AppResult<reqwest::Response> {
+        request: &ProxyRequest,
+    ) -> AppResult<ProxyResponse> {
         self.refuse_unreachable_standalone()?;
-        let mut last_error = None;
-        for provider_index in provider_indices {
+        let mut last_outcome = None;
+        let last_position = provider_indices.len().saturating_sub(1);
+        for (position, provider_index) in provider_indices.into_iter().enumerate() {
             let provider = &self.providers[provider_index];
-            let provider_body = proxy_body_for_provider(provider, &body);
-            match provider
+            let mut provider_request = request.clone();
+            if let Some(model) = &provider.upstream_model {
+                provider_request.model = model.clone();
+            }
+            provider_request.further_candidate =
+                request.further_candidate || position < last_position;
+            let outcome = provider
                 .client
-                .proxy_completions(headers.clone(), provider_body)
-                .await
-            {
-                Ok(response) => {
-                    let status = response.status();
-                    if !status_is_failover_eligible(status) {
-                        if status.is_success() {
-                            self.record_success(provider_index);
-                        }
-                        return Ok(response);
+                .proxy_attempt(&provider_request, &provider.upstream_chat_kwargs)
+                .await;
+            let error = match &outcome {
+                Ok(response) => response.failure_error(request.surface),
+                Err(_) => None,
+            };
+            match (outcome, error) {
+                (Ok(response), None) => {
+                    if provider_index > 0 {
+                        tracing::info!(
+                            provider = %provider.name,
+                            "using fallback upstream provider"
+                        );
                     }
-                    let body = response.text().await.unwrap_or_default();
-                    let err = AppError::upstream_failure(
-                        format!(
-                            "upstream completions failed with {status}: {}",
-                            redact_and_truncate_error_body(&body, 500)
-                        ),
-                        UpstreamFailure::Status(status),
-                    );
-                    self.record_failure(provider_index, &err);
-                    last_error = Some(err);
+                    return Ok(self.proxy_response_for_member(
+                        provider_index,
+                        request.surface,
+                        response,
+                    ));
                 }
-                Err(err) => {
-                    self.record_failure(provider_index, &err);
-                    last_error = Some(err);
+                (Ok(response), Some(error)) => {
+                    self.record_failure(provider_index, &error);
+                    last_outcome = Some(Ok(response));
+                }
+                (Err(error), _) => {
+                    self.record_failure(provider_index, &error);
+                    last_outcome = Some(Err(error));
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| {
-            AppError::upstream("all upstream providers failed to proxy completions")
-        }))
+        last_outcome.unwrap_or_else(|| {
+            Err(AppError::upstream(
+                "all upstream providers failed before producing a response",
+            ))
+        })
+    }
+
+    /// Follow the body of a response a member serves: reaching its end is the
+    /// member's success, and an error that ends it counts against the member.
+    /// When the stream was not held for its first event, that event is read
+    /// from the bytes as they pass: an error event, or a stream that ends
+    /// without any event, counts against the member like the same outcome of a
+    /// held stream. No byte is withheld or changed. A standalone upstream's
+    /// response is returned as it is.
+    fn proxy_response_for_member(
+        &self,
+        provider_index: usize,
+        surface: ProxySurface,
+        response: ProxyResponse,
+    ) -> ProxyResponse {
+        if self.is_standalone() {
+            return response;
+        }
+        let member = Arc::clone(&self.members[provider_index]);
+        let provider_name = self.providers[provider_index].name.clone();
+        let ProxyResponse {
+            status,
+            headers,
+            mut body,
+            failure,
+            first_event_unread,
+        } = response;
+        ProxyResponse {
+            status,
+            headers,
+            failure,
+            first_event_unread,
+            body: Box::pin(async_stream::stream! {
+                let mut first_event_reader = first_event_unread.then(SseEventReader::default);
+                let mut opened_with_error = false;
+                loop {
+                    match body.next().await {
+                        Some(Ok(chunk)) => {
+                            if let Some(reader) = &mut first_event_reader {
+                                let mut first = None;
+                                reader.push(&chunk, |event| {
+                                    first.get_or_insert(event);
+                                });
+                                if let Some(event) = first {
+                                    first_event_reader = None;
+                                    if let Some(failure) = first_event_failure(surface, &event) {
+                                        member.record_failure(&provider_name, failure);
+                                        opened_with_error = true;
+                                    }
+                                }
+                            }
+                            yield Ok(chunk);
+                        }
+                        Some(Err(err)) => {
+                            if let Some(failure) = err.upstream_failure_kind() {
+                                member.record_failure(&provider_name, failure);
+                            }
+                            yield Err(err);
+                            break;
+                        }
+                        None => {
+                            if first_event_reader.is_some() {
+                                member.record_failure(&provider_name, UpstreamFailure::StreamError);
+                            } else if !opened_with_error {
+                                member.record_success();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }),
+        }
     }
 }
 
@@ -1912,13 +2280,15 @@ impl UpstreamClient for FailoverUpstreamClient {
         })
     }
 
-    async fn proxy_completions(
-        &self,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> AppResult<reqwest::Response> {
-        self.proxy_completions_with_provider_indices(self.provider_order(), headers, body)
+    async fn proxy(&self, request: ProxyRequest) -> AppResult<ProxyResponse> {
+        self.proxy_with_provider_indices(self.provider_order(), &request)
             .await
+    }
+
+    fn serves_natively(&self, model: &str, surface: ProxySurface) -> bool {
+        self.providers
+            .iter()
+            .all(|provider| provider.client.serves_natively(model, surface))
     }
 
     fn endpoint_probers(&self) -> Vec<EndpointProber> {
@@ -2147,13 +2517,9 @@ impl UpstreamClient for RoutingUpstreamClient {
         models_response(&self.catalog()?.union_body(), None)
     }
 
-    async fn proxy_completions(
-        &self,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> AppResult<reqwest::Response> {
+    async fn proxy(&self, mut request: ProxyRequest) -> AppResult<ProxyResponse> {
         let catalog = self.catalog()?;
-        let requested_model = proxy_body_model(&body).unwrap_or_default();
+        let requested_model = std::mem::take(&mut request.model);
         let (resolution, match_kind) = catalog
             .resolve(&requested_model)
             .ok_or_else(|| catalog.resolution_error(&requested_model))?;
@@ -2164,16 +2530,17 @@ impl UpstreamClient for RoutingUpstreamClient {
         {
             let provider = self.route_provider(*route_provider_index)?;
             log_model_resolution(&requested_model, model_id, &provider.name, match_kind);
-            let body = proxy_body_with_model(body, model_id);
-            return provider.client.proxy_completions(headers, body).await;
+            request.model = model_id.clone();
+            return provider.client.proxy(request).await;
         }
         let RoutingResolution::Catalog(resolution) = resolution else {
             unreachable!("route resolution handled above");
         };
-        // Same sibling retry as chat dispatch: the proxied response has not
-        // reached the client when an attempt fails.
+        // Same sibling retry as chat dispatch: no byte of the response has
+        // reached the client when an attempt fails. A failed response is kept
+        // so the last one can be relayed when every member fails.
         let mut tried = Vec::new();
-        let mut last_error = None;
+        let mut last_outcome = None;
         while let Some((candidate, reservation)) =
             self.reserve_provider(&catalog, &resolution, &tried)
         {
@@ -2189,49 +2556,98 @@ impl UpstreamClient for RoutingUpstreamClient {
                 &provider.name,
                 match_kind,
             );
-            let provider_body = proxy_body_with_model(body.clone(), &candidate.model_id);
-            let result = match candidate.target {
-                RoutingModelTarget::Primary => {
-                    provider
-                        .client
-                        .proxy_completions(headers.clone(), provider_body)
-                        .await
-                }
+            request.model = candidate.model_id.clone();
+            // A stream is held for its first event only when another group
+            // member would take over a stream that opens with an error. The
+            // sibling-retry rule decides that, as it decides the retry below.
+            request.further_candidate = reservation.is_some()
+                && UpstreamFailure::StreamError.retries_group_sibling()
+                && self
+                    .balanced_candidates(&catalog, &resolution)
+                    .iter()
+                    .any(|member| {
+                        member.provider_index != candidate.provider_index
+                            && !tried.contains(&member.provider_index)
+                    });
+            let outcome = match candidate.target {
+                RoutingModelTarget::Primary => provider.client.proxy(request.clone()).await,
                 RoutingModelTarget::Fallback {
                     failover_provider_index,
                 } => {
                     provider
                         .client
-                        .proxy_completions_from_provider(
-                            failover_provider_index,
-                            headers.clone(),
-                            provider_body,
-                        )
+                        .proxy_from_provider(failover_provider_index, &request)
                         .await
                 }
             };
-            match result {
-                Ok(response) => {
+            let failure = match &outcome {
+                Ok(response) => response.failure,
+                Err(error) => error.upstream_failure_kind(),
+            };
+            let outcome = match outcome {
+                Ok(response) if failure.is_none() => {
                     return Ok(match reservation {
-                        Some(reservation) => reservation.response(response),
+                        Some(reservation) => ProxyResponse {
+                            body: reservation.stream(response.body),
+                            ..response
+                        },
                         None => response,
                     });
                 }
-                Err(err) if Self::retries_group_sibling(&reservation, &err) => {
-                    tracing::warn!(
-                        provider = %provider.name,
-                        error = %err,
-                        "load-balanced upstream failed to proxy completions; trying another group member"
-                    );
-                    tried.push(candidate.provider_index);
-                    last_error = Some(err);
-                }
-                Err(err) => return Err(err),
+                outcome => outcome,
+            };
+            let retries_sibling = reservation.is_some()
+                && failure.is_some_and(UpstreamFailure::retries_group_sibling);
+            if !retries_sibling {
+                return outcome;
             }
+            tracing::warn!(
+                provider = %provider.name,
+                failure = ?failure,
+                "load-balanced upstream failed a forwarded request; trying another group member"
+            );
+            tried.push(candidate.provider_index);
+            last_outcome = Some(outcome);
         }
-        Err(last_error.unwrap_or_else(|| {
-            AppError::internal("no upstream provider was selected for dispatch")
-        }))
+        last_outcome.unwrap_or_else(|| {
+            Err(AppError::internal(
+                "no upstream provider was selected for dispatch",
+            ))
+        })
+    }
+
+    fn serves_natively(&self, model: &str, surface: ProxySurface) -> bool {
+        let Ok(catalog) = self.catalog() else {
+            return false;
+        };
+        match catalog.resolve(model) {
+            Some((
+                RoutingResolution::Route {
+                    route_provider_index,
+                    ..
+                },
+                _,
+            )) => self
+                .route_providers
+                .get(route_provider_index)
+                .is_some_and(|provider| provider.client.serves_natively(model, surface)),
+            Some((RoutingResolution::Catalog(candidate), _)) => {
+                self.balanced_candidates(&catalog, &candidate)
+                    .iter()
+                    .all(|candidate| {
+                        let chain = &self.providers[candidate.provider_index].client;
+                        match candidate.target {
+                            RoutingModelTarget::Primary => chain.serves_natively(model, surface),
+                            RoutingModelTarget::Fallback {
+                                failover_provider_index,
+                            } => chain.providers.get(failover_provider_index).is_some_and(
+                                |provider| provider.client.serves_natively(model, surface),
+                            ),
+                        }
+                    })
+            }
+            None => false,
+        }
     }
 
     async fn supported_model_catalog(&self) -> AppResult<Vec<UpstreamModelEntry>> {
@@ -2283,13 +2699,65 @@ fn timeout_upstream_stream(
     })
 }
 
-/// A status the raw `/v1/completions` proxy does not return to the client while
-/// another provider of the chain can be tried: a server error, a request
-/// timeout, or a rate limit.
-fn status_is_failover_eligible(status: StatusCode) -> bool {
-    status.is_server_error()
-        || status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
+/// Hold a forwarded event stream until its first event has arrived. Returns
+/// the chunks read so far and, when that event reports an error or the stream
+/// ended without one, how the attempt failed. The wait is bounded by
+/// `request_timeout`, like the wait for the first chunk of a chat stream.
+///
+/// Holding withholds the response headers and every byte before the first
+/// event, keep-alive comments included, from the client. It is done only for
+/// an attempt with `ProxyRequest::further_candidate`, where an error event can
+/// still move the request to another upstream.
+async fn peek_first_event(
+    body: &mut ProxyBody,
+    surface: ProxySurface,
+    request_timeout: Duration,
+) -> AppResult<(Vec<Bytes>, Option<UpstreamFailure>)> {
+    let deadline = tokio::time::Instant::now() + request_timeout;
+    let mut reader = SseEventReader::default();
+    let mut buffered = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, body.next()).await {
+            Err(_) => return Err(stream_timeout_error()),
+            Ok(None) => return Ok((buffered, Some(UpstreamFailure::StreamError))),
+            Ok(Some(Err(err))) => return Err(err),
+            Ok(Some(Ok(chunk))) => {
+                let mut first = None;
+                reader.push(&chunk, |event| {
+                    first.get_or_insert(event);
+                });
+                buffered.push(chunk);
+                if let Some(event) = first {
+                    return Ok((buffered, first_event_failure(surface, &event)));
+                }
+            }
+        }
+    }
+}
+
+/// End a forwarded event stream with a timeout error when no chunk arrives
+/// within `request_timeout`. Chunks pass through unchanged.
+fn timeout_proxy_body(
+    stream: impl Stream<Item = Result<Bytes, AppError>> + Send + 'static,
+    request_timeout: Duration,
+) -> ProxyBody {
+    Box::pin(async_stream::stream! {
+        let mut stream = std::pin::pin!(stream);
+        loop {
+            match tokio::time::timeout(request_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => yield Ok(chunk),
+                Ok(Some(Err(err))) => {
+                    yield Err(err);
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    yield Err(stream_timeout_error());
+                    break;
+                }
+            }
+        }
+    })
 }
 
 /// Resolved per-model finalization policies, built ONCE from config and shared
@@ -2339,7 +2807,7 @@ impl BackendFinalizationPolicies {
     /// the per-model policy wins (exact then canonical-key match, mirroring
     /// `Config::model_profile` / `reasoning_effort_fragment`), else the global
     /// fallback. `None` means sniff the model id instead.
-    fn resolve_family_override(&self, model: &str) -> Option<String> {
+    pub(crate) fn resolve_family_override(&self, model: &str) -> Option<String> {
         policy_for_model(&self.template_family, model)
             .cloned()
             .or_else(|| self.global_template_family.clone())
@@ -2348,7 +2816,7 @@ impl BackendFinalizationPolicies {
     /// The extends-merged `upstream_chat_kwargs` for the FINAL provider `model`:
     /// the per-model policy (exact then canonical-key match) layered over the
     /// global base (per-model wins on conflict). Empty when neither applies.
-    fn resolve_chat_kwargs(&self, model: &str) -> JsonMap<String, Value> {
+    pub(crate) fn resolve_chat_kwargs(&self, model: &str) -> JsonMap<String, Value> {
         let mut merged = (*self.global_upstream_chat_kwargs).clone();
         if let Some(per_model) = policy_for_model(&self.upstream_chat_kwargs, model) {
             merge_json_maps(&mut merged, per_model);
@@ -2363,7 +2831,7 @@ impl BackendFinalizationPolicies {
 /// shares that canonical key — two would make the pick order-dependent). `None`
 /// when no policy applies. Keeps the leaf's per-model policy lookup consistent
 /// with how profiles are matched everywhere else (T1).
-fn policy_for_model<'a, V>(
+pub(crate) fn policy_for_model<'a, V>(
     map: &'a std::collections::BTreeMap<String, V>,
     model: &str,
 ) -> Option<&'a V> {
@@ -2706,7 +3174,7 @@ fn clamp_reasoning_effort(effort: Option<&str>) -> Option<String> {
 /// raw client effort level, or `None` when the model has no policy or the level
 /// (after defaulting) is not mapped. Lookup is exact, then canonical-key
 /// (case/punctuation-insensitive), mirroring catalog/profile model matching.
-fn reasoning_effort_fragment(
+pub(crate) fn reasoning_effort_fragment(
     policies: &std::collections::BTreeMap<String, crate::config::ReasoningEffortPolicy>,
     model: &str,
     raw_effort: Option<&str>,
@@ -2816,7 +3284,7 @@ pub fn apply_family_chat_template_kwargs(
 /// client/request value) winning on conflicting leaves while sibling keys
 /// present only in `destination` are preserved. Mirror of
 /// `merge_json_value_preserve_destination` with the precedence flipped.
-fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
+pub(crate) fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
     if let Value::Object(destination_object) = destination
         && let Value::Object(source_object) = source
     {
@@ -2835,7 +3303,7 @@ fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
     *destination = source.clone();
 }
 
-fn write_family_kwargs(
+pub(crate) fn write_family_kwargs(
     kwargs: &mut JsonMap<String, Value>,
     family: ModelFamily,
     reasoning_effort: &Option<String>,
@@ -2908,7 +3376,7 @@ fn chat_request_field_is_set(request: &ChatCompletionRequest, key: &str) -> bool
 /// logical knob (`engine.rs` `remove_*` helpers); the leaf shrink-and-retry
 /// must strip all of them so a stale oversized alias cannot override the
 /// reduced typed `max_tokens` on the retried request.
-const MAX_TOKEN_ALIAS_KEYS: [&str; 3] =
+pub(crate) const MAX_TOKEN_ALIAS_KEYS: [&str; 3] =
     ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 
 /// Remove every max-token alias from `extra_body` so only the typed,
@@ -2919,7 +3387,7 @@ fn remove_max_token_aliases(extra_body: &mut std::collections::BTreeMap<String, 
     }
 }
 
-fn merge_json_value_preserve_destination(destination: &mut Value, source: &Value) {
+pub(crate) fn merge_json_value_preserve_destination(destination: &mut Value, source: &Value) {
     if let Value::Object(destination_object) = destination
         && let Value::Object(source_object) = source
     {
@@ -2933,13 +3401,6 @@ fn merge_json_value_preserve_destination(destination: &mut Value, source: &Value
                 }
             }
         }
-    }
-}
-
-fn proxy_body_for_provider(provider: &FailoverUpstreamProvider, body: &Bytes) -> Bytes {
-    match provider.upstream_model.as_deref() {
-        Some(model) => proxy_body_with_model(body.clone(), model),
-        None => body.clone(),
     }
 }
 
@@ -2985,11 +3446,22 @@ fn copy_proxy_request_headers(mut request: RequestBuilder, headers: &HeaderMap) 
     request
 }
 
+/// Whether a client request header is forwarded to an upstream. Hop-by-hop
+/// headers, the headers the HTTP client sets itself, and everything that
+/// carries a client credential stay behind: the upstream is addressed with its
+/// own configured key.
 fn should_proxy_request_header(name: &HeaderName) -> bool {
     !is_hop_by_hop_header(name)
-        && !header_name_eq(name, "authorization")
-        && !header_name_eq(name, "host")
-        && !header_name_eq(name, "content-length")
+        && ![
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "cookie",
+            "host",
+            "content-length",
+        ]
+        .iter()
+        .any(|blocked| header_name_eq(name, blocked))
 }
 
 /// Small fixed reserve subtracted from the context window when recomputing the
@@ -3534,7 +4006,7 @@ fn sanitize_message_content(content: Value, flatten_content: bool) -> Option<Val
     }
 }
 
-fn content_parts_are_text_only(parts: &[Value]) -> bool {
+pub(crate) fn content_parts_are_text_only(parts: &[Value]) -> bool {
     parts.iter().all(|part| {
         let has_text = part.get("text").and_then(Value::as_str).is_some();
         let text_kind = matches!(
@@ -3545,7 +4017,7 @@ fn content_parts_are_text_only(parts: &[Value]) -> bool {
     })
 }
 
-fn flatten_content_parts(parts: &[Value]) -> String {
+pub(crate) fn flatten_content_parts(parts: &[Value]) -> String {
     let mut text_parts = Vec::new();
     for part in parts {
         if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -3583,6 +4055,9 @@ fn stringify_json_value(value: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::ProxyPayload;
+    use super::ProxyRequest;
+    use super::ProxySurface;
     use super::ReqwestUpstreamClient;
     use super::UpstreamModelEntry;
     use super::UpstreamRequestLogger;
@@ -3625,8 +4100,15 @@ mod tests {
     }
 
     #[test]
-    fn request_direction_strips_authorization_host_content_length() {
-        for header in ["authorization", "host", "content-length"] {
+    fn request_direction_strips_client_credentials_host_and_content_length() {
+        for header in [
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "cookie",
+            "host",
+            "content-length",
+        ] {
             let name = HeaderName::from_bytes(header.as_bytes()).unwrap();
             assert!(
                 !should_proxy_request_header(&name),
@@ -3637,6 +4119,10 @@ mod tests {
 
     #[test]
     fn request_direction_passes_representative_passthrough_header() {
+        for header in ["anthropic-version", "anthropic-beta", "openai-beta"] {
+            let name = HeaderName::from_static(header);
+            assert!(should_proxy_request_header(&name), "{header}");
+        }
         let name = HeaderName::from_static("content-type");
         assert!(should_proxy_request_header(&name));
     }
@@ -5399,8 +5885,7 @@ mod tests {
         );
     }
 
-    /// The request-shaped status set and the set the completions proxy fails
-    /// over on are disjoint, and each has exactly the pinned members.
+    /// The request-shaped status set has exactly the pinned members.
     #[test]
     fn request_shaped_statuses_are_exactly_400_413_415_422() {
         let request_shaped =
@@ -5414,10 +5899,6 @@ mod tests {
             assert!(
                 request_shaped(status),
                 "{status} must be request-shaped (never counted against a provider)"
-            );
-            assert!(
-                !super::status_is_failover_eligible(status),
-                "{status} must NOT also be failover-eligible (the two sets are disjoint)"
             );
         }
         // 401/403/404/408/429 and a representative 5xx MUST NOT be
@@ -5435,30 +5916,6 @@ mod tests {
             assert!(
                 !request_shaped(status),
                 "{status} must NOT be request-shaped"
-            );
-        }
-        // The proxy failover set is exactly 5xx/408/429.
-        for status in [
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-            StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            assert!(
-                super::status_is_failover_eligible(status),
-                "{status} must stay failover-eligible"
-            );
-        }
-        for status in [
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND,
-        ] {
-            assert!(
-                !super::status_is_failover_eligible(status),
-                "{status} is a provider-config 4xx, not server-error/408/429 — it fails \
-                 over via the generic error path, not `status_is_failover_eligible`"
             );
         }
     }
@@ -5603,7 +6060,16 @@ mod tests {
             Some(UpstreamFailure::Unreachable)
         );
         let proxied = failover
-            .proxy_completions(HeaderMap::new(), Bytes::from_static(b"{}"))
+            .proxy(ProxyRequest {
+                surface: ProxySurface::Completions,
+                headers: HeaderMap::new(),
+                payload: ProxyPayload::Raw(Bytes::from_static(b"{}")),
+                model: String::new(),
+                stream: false,
+                request_timeout: std::time::Duration::from_secs(5),
+                response_id: None,
+                further_candidate: false,
+            })
             .await
             .expect_err("the completions proxy refuses the same way");
         assert_eq!(
@@ -5620,6 +6086,67 @@ mod tests {
                 .expect("served once reachable"),
         )
         .await;
+    }
+
+    /// The last provider of a chain is not held for its first event, so an
+    /// error event its stream opens with is read while the stream is relayed.
+    /// It counts against the member like the error event of a held stream, and
+    /// leaves no state on a standalone upstream.
+    #[tokio::test]
+    async fn an_unheld_stream_that_opens_with_an_error_counts_against_a_chain_member_only() {
+        let error_stream = "data: {\"error\":{\"type\":\"server_error\",\"message\":\"full\"}}\n\n";
+        let down = MockServer::start().await;
+        let erroring = MockServer::start().await;
+        for (server, response) in [
+            (&down, ResponseTemplate::new(503)),
+            (
+                &erroring,
+                ResponseTemplate::new(200).set_body_raw(error_stream, "text/event-stream"),
+            ),
+        ] {
+            Mock::given(wm_method("POST"))
+                .and(wm_path("/v1/completions"))
+                .respond_with(response)
+                .mount(server)
+                .await;
+        }
+        async fn relay(client: &FailoverUpstreamClient) -> String {
+            let response = client
+                .proxy(ProxyRequest {
+                    surface: ProxySurface::Completions,
+                    headers: HeaderMap::new(),
+                    payload: ProxyPayload::Raw(Bytes::from_static(b"{}")),
+                    model: String::new(),
+                    stream: true,
+                    request_timeout: std::time::Duration::from_secs(5),
+                    response_id: None,
+                    further_candidate: false,
+                })
+                .await
+                .expect("the last provider's response is relayed");
+            assert_eq!(response.status, StatusCode::OK);
+            let mut body = response.body;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                bytes.extend_from_slice(&chunk.expect("chunk"));
+            }
+            String::from_utf8(bytes).expect("utf-8")
+        }
+
+        let chain = FailoverUpstreamClient::new(vec![
+            chain_provider("down", &down.uri()),
+            chain_provider("erroring", &erroring.uri()),
+        ]);
+        for _ in 0..3 {
+            assert_eq!(relay(&chain).await, error_stream);
+        }
+        assert!(chain.members[1].is_backing_off());
+
+        let standalone = FailoverUpstreamClient::new(vec![chain_provider("solo", &erroring.uri())]);
+        for _ in 0..3 {
+            assert_eq!(relay(&standalone).await, error_stream);
+        }
+        assert!(!standalone.members[0].is_backing_off());
     }
 
     /// Statuses that are not request-shaped fail over to the next chain member.
@@ -5770,7 +6297,7 @@ mod tests {
         fail(2);
         assert_eq!(failover.provider_order(), vec![0, 1, 2]);
 
-        failover.record_success(1);
+        failover.members[1].record_success();
         assert_eq!(failover.provider_order(), vec![1, 2]);
 
         health(0).mark_reachable();

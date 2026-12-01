@@ -8,6 +8,7 @@ pub mod http;
 pub mod log_rotation;
 pub mod models;
 pub mod monitor;
+pub mod native;
 pub(crate) mod proxy_headers;
 pub mod raw;
 pub(crate) mod redaction;
@@ -162,7 +163,8 @@ pub(crate) fn build_app_generation(
                     provider.upstream_base_url.clone(),
                     provider.upstream_api_key.clone(),
                     provider.upstream_request_log_path.clone(),
-                );
+                )
+                .with_native_apis(provider.native_apis.clone());
                 let fallback_providers = provider
                     .fallback_upstreams
                     .iter()
@@ -174,7 +176,8 @@ pub(crate) fn build_app_generation(
                                 fallback.upstream_base_url.clone(),
                                 fallback.upstream_api_key.clone(),
                                 fallback.upstream_request_log_path.clone(),
-                            ),
+                            )
+                            .with_native_apis(fallback.native_apis.clone()),
                             fallback.upstream_model.clone(),
                             fallback.exposed_model.clone(),
                             fallback.upstream_chat_kwargs.clone(),
@@ -201,7 +204,8 @@ pub(crate) fn build_app_generation(
                 route.upstream_base_url.clone(),
                 config.upstream_api_key.clone(),
                 config.upstream_request_log_path.clone(),
-            );
+            )
+            .with_native_apis(route.native_apis.clone());
             route_providers.push(RouteUpstreamProvider::new(
                 format!("route-{}", route.name),
                 client,
@@ -222,7 +226,8 @@ pub(crate) fn build_app_generation(
             config.upstream_base_url.clone(),
             config.upstream_api_key.clone(),
             config.upstream_request_log_path.clone(),
-        );
+        )
+        .with_native_apis(config.native_apis.clone());
         if config.strict_routing || config.fallback_upstreams.is_empty() {
             // The bare leaf is the engine's upstream directly, with no routing or
             // failover layer to name the serving provider, so mark this leaf to
@@ -243,7 +248,8 @@ pub(crate) fn build_app_generation(
                         provider.upstream_base_url.clone(),
                         provider.upstream_api_key.clone(),
                         provider.upstream_request_log_path.clone(),
-                    ),
+                    )
+                    .with_native_apis(provider.native_apis.clone()),
                     provider.upstream_model.clone(),
                     provider.exposed_model.clone(),
                     provider.upstream_chat_kwargs.clone(),

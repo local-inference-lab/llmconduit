@@ -49,7 +49,8 @@ pub enum MonitorEventKind {
         payload_entry_count: usize,
         images: Vec<DebugEventImage>,
     },
-    /// One chat POST sent upstream. The hub numbers these per response, so the
+    /// One generation request sent upstream: a chat POST, or a request forwarded
+    /// in the client's protocol. The hub numbers these per response, so the
     /// event itself carries no index.
     UpstreamRequest {
         message_count: usize,
@@ -1560,6 +1561,33 @@ pub(crate) fn upstream_request_event(request: &ChatCompletionRequest) -> Monitor
                 .values()
                 .map(|value| value.to_string().chars().count())
                 .sum::<usize>(),
+        payload_preview: preview.text,
+        payload_truncated: preview.truncated,
+        payload_original_chars: preview.original_chars,
+        images: preview.images,
+    }
+}
+
+/// The [`MonitorEventKind::UpstreamRequest`] event for a request body that is
+/// forwarded to an upstream in the client's own protocol: a chat or Messages
+/// body with `messages`, or a Responses body with `input`.
+pub(crate) fn forwarded_request_event(body: &Value) -> MonitorEventKind {
+    let preview = preview_json_limited_with_images(body, PAYLOAD_PREVIEW_CHAR_LIMIT);
+    let chars = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(text)) => text.chars().count(),
+        Some(other) => other.to_string().chars().count(),
+    };
+    MonitorEventKind::UpstreamRequest {
+        message_count: body
+            .get("messages")
+            .or_else(|| body.get("input"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        prompt_chars: ["messages", "input", "system", "instructions", "tools"]
+            .into_iter()
+            .map(chars)
+            .sum(),
         payload_preview: preview.text,
         payload_truncated: preview.truncated,
         payload_original_chars: preview.original_chars,

@@ -471,6 +471,7 @@ fn model_routes_round_trip_through_write_and_reload_as_map() {
             (
                 "claude-opus-*".to_string(),
                 PersistedModelRoute {
+                    native_apis: Vec::new(),
                     upstream_base_url: Some("http://opus:8000/v1".to_string()),
                     upstream_model: Some("Kimi-K2.6".to_string()),
                 },
@@ -478,6 +479,7 @@ fn model_routes_round_trip_through_write_and_reload_as_map() {
             (
                 "claude-haiku".to_string(),
                 PersistedModelRoute {
+                    native_apis: Vec::new(),
                     upstream_base_url: Some("http://haiku:8000/v1".to_string()),
                     upstream_model: None,
                 },

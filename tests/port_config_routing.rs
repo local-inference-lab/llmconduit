@@ -142,6 +142,7 @@ fn strict_config(primary: &MockServer, secondary: Option<&MockServer>) -> Config
             .iter()
             .enumerate()
             .map(|(index, server)| llmconduit::config::UpstreamConfig {
+                native_apis: Vec::new(),
                 load_balance_group: None,
                 name: format!("provider-{index}"),
                 upstream_base_url: format!("{}/v1/", server.uri()).parse().unwrap(),
@@ -278,6 +279,7 @@ async fn strict_routing_disables_global_and_nested_fallbacks() {
         mount_chat_target(&fallback, "fallback").await;
         let mut config = strict_config(&primary, routing.then_some(&secondary));
         let fallbacks = vec![llmconduit::config::FallbackUpstreamConfig {
+            native_apis: Vec::new(),
             name: "fallback".into(),
             upstream_base_url: format!("{}/v1/", fallback.uri()).parse().unwrap(),
             upstream_api_key: None,

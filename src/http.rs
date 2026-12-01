@@ -16,15 +16,25 @@ use crate::models::anthropic::AnthropicThinking;
 use crate::models::chat::ChatCompletionRequest;
 use crate::models::chat::normalize_stop;
 use crate::models::responses::ResponsesRequest;
+use crate::monitor::MonitorEventKind;
+use crate::native::NativeRequest;
+use crate::native::sse::SseEventReader;
+use crate::native::sse::is_plain_event_stream;
 use crate::proxy_headers::header_name_eq;
 use crate::proxy_headers::is_hop_by_hop_header;
 use crate::upstream::BackendChatRequest;
+use crate::upstream::ProxyBody;
+use crate::upstream::ProxyPayload;
+use crate::upstream::ProxyRequest;
+use crate::upstream::ProxyResponse;
+use crate::upstream::ProxySurface;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::body::to_bytes;
 use axum::extract::DefaultBodyLimit;
+use axum::extract::FromRequest;
 use axum::extract::Query;
 use axum::extract::Request;
 use axum::extract::State;
@@ -49,6 +59,7 @@ use axum::routing::post;
 use futures::SinkExt;
 use futures::StreamExt;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -867,10 +878,223 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-async fn post_responses(
-    State(gateway): State<Arc<Gateway>>,
-    Json(request): Json<ResponsesRequest>,
+/// The buffered body of an inbound request with the rest of the request. The
+/// `log_api_call` middleware has already read and decoded the body, so this
+/// only takes the bytes back out.
+async fn split_request(request: Request) -> Result<(http::request::Parts, Bytes), Response> {
+    let (parts, body) = request.into_parts();
+    match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => Ok((parts, bytes)),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("failed to read request body: {err}"),
+        )
+            .into_response()),
+    }
+}
+
+/// Deserialize a request body through axum's `Json` extractor, so a request
+/// that is not forwarded natively is rejected with the extractor's own status
+/// codes and bodies.
+async fn typed_json<T: DeserializeOwned>(
+    parts: http::request::Parts,
+    body: Bytes,
+) -> Result<T, Response> {
+    Json::<T>::from_request(Request::from_parts(parts, Body::from(body)), &())
+        .await
+        .map(|Json(value)| value)
+        .map_err(IntoResponse::into_response)
+}
+
+/// Whether `headers` declare a JSON body, by the rule of axum's `Json`
+/// extractor: `application/json` or an `application/*+json` type.
+fn has_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|mime| {
+            mime == "application/json"
+                || (mime.starts_with("application/") && mime.ends_with("+json"))
+        })
+}
+
+/// A request that is forwarded to an upstream in the client's own protocol.
+struct NativePlan {
+    /// The model the client named.
+    requested: String,
+    /// The model the gateway resolved it to. The upstream is selected for it.
+    served: String,
+    /// The client asked for a streamed response.
+    stream: bool,
+    request: NativeRequest,
+}
+
+/// Decide whether a request on `surface` is forwarded natively, before any
+/// conversion. It is when all of these hold:
+/// - every upstream that may receive a request for the model lists the
+///   surface in `native_apis`;
+/// - the request carries no hosted web-search tool while a search backend is
+///   configured, because only the engine runs that tool (without a search
+///   backend the tool is stripped from the forwarded body);
+/// - the model's profile has no `roles` policy, which reshapes messages and
+///   exists only on the engine path.
+///
+/// `None` sends the request down the engine path, which also reports every
+/// problem with the request itself.
+///
+/// A natively forwarded request gets none of the engine's turn handling:
+/// context-overflow shrink-and-retry, unknown-tool repair, context budgeting,
+/// and reasoning suppression. The response is the upstream's own, including
+/// the model name in its body.
+async fn native_plan(gateway: &Gateway, surface: ProxySurface, body: &Bytes) -> Option<NativePlan> {
+    let config = gateway.config();
+    if !config.lists_native_api(surface.native_api()?) {
+        return None;
+    }
+    let Value::Object(body) = serde_json::from_slice::<Value>(body).ok()? else {
+        return None;
+    };
+    let requested = match body.get("model") {
+        None => String::new(),
+        Some(Value::String(model)) => model.clone(),
+        Some(_) => return None,
+    };
+    let served = gateway.resolve_request_model(&requested).await.ok()?;
+    if !gateway.upstream_client().serves_natively(&served, surface) {
+        return None;
+    }
+    if config
+        .resolve_roles_config_for_resolved_model(&requested, &served)
+        .is_some()
+    {
+        return None;
+    }
+    let hosted_search = crate::native::has_hosted_search(surface, &body);
+    if hosted_search && config.brave_api_key.is_some() {
+        return None;
+    }
+    Some(NativePlan {
+        stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        request: NativeRequest {
+            system_prompt_prefix: config
+                .resolve_system_prompt_prefix_for_resolved_model(&requested, &served),
+            strip_hosted_search: hosted_search,
+            body,
+        },
+        requested,
+        served,
+    })
+}
+
+/// Forward a native request and return the upstream's response. With the
+/// debug UI on, the request and the relayed response are reported to it under
+/// a generated response id; a token count is not a generation and is not
+/// reported.
+async fn forward_native(
+    gateway: &Gateway,
+    surface: ProxySurface,
+    headers: HeaderMap,
+    plan: NativePlan,
+) -> AppResult<ProxyResponse> {
+    let monitor = gateway.monitor_hub();
+    let response_id = (monitor.is_enabled() && surface != ProxySurface::MessagesCountTokens)
+        .then(|| format!("resp_{}", Uuid::new_v4().simple()));
+    if let Some(response_id) = &response_id {
+        crate::native::observe::emit_request(&monitor, response_id, &plan.request.body);
+    }
+    tracing::info!(
+        surface = ?surface,
+        requested_model = %plan.requested,
+        served_model = %plan.served,
+        stream = plan.stream,
+        "forwarding request to the upstream in the client's protocol"
+    );
+    let result = gateway
+        .upstream_client()
+        .proxy(ProxyRequest {
+            surface,
+            headers,
+            payload: ProxyPayload::Native(Arc::new(plan.request)),
+            model: plan.served,
+            stream: plan.stream,
+            request_timeout: gateway.config().request_timeout,
+            response_id: response_id.clone(),
+            further_candidate: false,
+        })
+        .await;
+    let Some(response_id) = response_id else {
+        return result;
+    };
+    match result {
+        Ok(mut response) => {
+            let body = std::mem::replace(&mut response.body, Box::pin(futures::stream::empty()));
+            response.body = crate::native::observe::observe_response(
+                monitor,
+                response_id,
+                surface,
+                response.status,
+                is_plain_event_stream(&response.headers),
+                body,
+            );
+            Ok(response)
+        }
+        Err(err) => {
+            monitor.emit(
+                response_id,
+                MonitorEventKind::Failed {
+                    message: err.to_string(),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Forward a native request and relay the upstream's status, headers and body
+/// bytes to the client.
+async fn relay_native(
+    gateway: &Gateway,
+    surface: ProxySurface,
+    headers: HeaderMap,
+    plan: NativePlan,
 ) -> AppResult<Response> {
+    let requested = plan.requested.clone();
+    let served = plan.served.clone();
+    let response = forward_native(gateway, surface, headers, plan).await?;
+    Ok(with_model_headers(
+        proxy_upstream_response(response),
+        &requested,
+        &served,
+    ))
+}
+
+async fn post_responses(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (parts, body) = match split_request(request).await {
+        Ok(split) => split,
+        Err(response) => return response,
+    };
+    if has_json_content_type(&parts.headers)
+        && let Some(plan) = native_plan(&gateway, ProxySurface::Responses, &body).await
+    {
+        return relay_native(&gateway, ProxySurface::Responses, parts.headers, plan)
+            .await
+            .into_response();
+    }
+    match typed_json(parts, body).await {
+        Ok(request) => engine_responses(gateway, request).await.into_response(),
+        Err(rejection) => rejection,
+    }
+}
+
+async fn engine_responses(gateway: Arc<Gateway>, request: ResponsesRequest) -> AppResult<Response> {
     let requested = request.model.clone();
     let served = gateway.resolve_request_model(&request.model).await?;
     let wants_stream = request.stream;
@@ -897,9 +1121,11 @@ async fn post_responses(
 /// `data:` payload of the HTTP path), terminating on `response.completed`/
 /// `failed`/`incomplete`/`error` and closing the socket.
 ///
-/// The stream reuses the SAME engine path as `post_responses`
-/// (`stream_responses`), so model resolution, failover, and the tool loop are
-/// unchanged.
+/// A request that qualifies for native forwarding is POSTed to the upstream's
+/// own `/v1/responses` and that stream's events become the frames
+/// (`responses_ws_relay_native`). Every other request reuses the SAME engine
+/// path as `post_responses` (`stream_responses`), so model resolution,
+/// failover, and the tool loop are unchanged.
 async fn get_responses(
     State(gateway): State<Arc<Gateway>>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -954,6 +1180,13 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
         }
     };
+
+    // A request the upstream can take in the Responses protocol is forwarded
+    // there, and the upstream's own events become the text frames.
+    if let Some(plan) = native_plan(&gateway, ProxySurface::Responses, &request_bytes).await {
+        responses_ws_relay_native(sink, ws_rx, &gateway, plan).await;
+        return;
+    }
 
     // 2. Parse + force streaming (WS is inherently streaming; a non-stream
     //    `ResponsesRequest` would make the engine emit only the terminal
@@ -1033,6 +1266,126 @@ async fn responses_ws_serve(socket: WebSocket, gateway: Arc<Gateway>) {
     }
 }
 
+/// Longest upstream error body quoted in a WebSocket `response.failed` frame.
+const WS_UPSTREAM_ERROR_BODY_LIMIT: usize = 16 * 1024;
+
+/// Serve one Responses WebSocket turn from an upstream that speaks the
+/// Responses protocol: POST the request there as a streamed request, send the
+/// `data` payload of each upstream event as one text frame, and close after a
+/// terminal event (`response.completed`, `response.failed`,
+/// `response.incomplete` or `error`).
+async fn responses_ws_relay_native(
+    mut sink: futures::stream::SplitSink<WebSocket, Message>,
+    mut ws_rx: futures::stream::SplitStream<WebSocket>,
+    gateway: &Gateway,
+    mut plan: NativePlan,
+) {
+    plan.stream = true;
+    plan.request
+        .body
+        .insert("stream".to_string(), Value::Bool(true));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    let response = match forward_native(gateway, ProxySurface::Responses, headers, plan).await {
+        Ok(response) => response,
+        Err(err) => {
+            let _ = send_responses_ws_error(&mut sink, "upstream_error", &err.to_string()).await;
+            let _ = sink.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let status = response.status;
+    let mut body = response.body;
+    if !status.is_success() {
+        let detail = read_body_prefix(&mut body, WS_UPSTREAM_ERROR_BODY_LIMIT).await;
+        let message = format!("upstream responses failed with {status}: {detail}");
+        let _ = send_responses_ws_error(&mut sink, "upstream_error", &message).await;
+        let _ = sink.send(Message::Close(None)).await;
+        return;
+    }
+    let mut reader = SseEventReader::default();
+    loop {
+        tokio::select! {
+            chunk = body.next() => {
+                let chunk = match chunk {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(err)) => {
+                        let _ = send_responses_ws_error(
+                            &mut sink,
+                            "upstream_error",
+                            &err.to_string(),
+                        )
+                        .await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                    None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                };
+                let mut events = Vec::new();
+                reader.push(&chunk, |event| events.push(event));
+                for event in events {
+                    if event.data.trim() == "[DONE]" {
+                        continue;
+                    }
+                    let kind = event.event.clone().or_else(|| {
+                        serde_json::from_str::<Value>(&event.data)
+                            .ok()?
+                            .get("type")?
+                            .as_str()
+                            .map(str::to_string)
+                    });
+                    if sink.send(Message::Text(event.data.into())).await.is_err() {
+                        return;
+                    }
+                    if matches!(
+                        kind.as_deref(),
+                        Some(
+                            "response.completed"
+                                | "response.failed"
+                                | "response.incomplete"
+                                | "error"
+                        )
+                    ) {
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                }
+            }
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = sink.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Up to `limit` bytes from the start of `body` as text.
+async fn read_body_prefix(body: &mut ProxyBody, limit: usize) -> String {
+    let mut prefix = Vec::new();
+    while prefix.len() < limit
+        && let Some(Ok(chunk)) = body.next().await
+    {
+        let take = chunk.len().min(limit - prefix.len());
+        prefix.extend_from_slice(&chunk[..take]);
+    }
+    String::from_utf8_lossy(&prefix).into_owned()
+}
+
 /// Emit a `response.failed` text frame on the WS socket. codex treats
 /// `response.failed` as terminal and stops, so a parse/engine-setup error
 /// surfaces as a normal failure rather than a silent socket close.
@@ -1053,17 +1406,39 @@ async fn send_responses_ws_error(
     sink.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn post_messages(
-    State(gateway): State<Arc<Gateway>>,
-    Json(request): Json<AnthropicRequest>,
-) -> Response {
+async fn post_messages(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (parts, body) = match split_request(request).await {
+        Ok(split) => split,
+        Err(response) => return response,
+    };
+    if has_json_content_type(&parts.headers)
+        && let Some(plan) = native_plan(&gateway, ProxySurface::Messages, &body).await
+    {
+        return relay_native(&gateway, ProxySurface::Messages, parts.headers, plan)
+            .await
+            .unwrap_or_else(anthropic_error_response);
+    }
+    let request = match typed_json(parts, body).await {
+        Ok(request) => request,
+        Err(rejection) => return rejection,
+    };
     match handle_post_messages(gateway, request).await {
         Ok(response) => response,
         Err(err) => anthropic_error_response(err),
     }
 }
 
-async fn post_count_tokens(State(gateway): State<Arc<Gateway>>, body: Bytes) -> Response {
+async fn post_count_tokens(
+    State(gateway): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // An upstream that speaks the Messages protocol counts the tokens itself.
+    if let Some(plan) = native_plan(&gateway, ProxySurface::MessagesCountTokens, &body).await {
+        return relay_native(&gateway, ProxySurface::MessagesCountTokens, headers, plan)
+            .await
+            .unwrap_or_else(anthropic_error_response);
+    }
     let request: AnthropicRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(err) => {
@@ -1143,9 +1518,29 @@ async fn handle_count_tokens(
     }
 }
 
-async fn post_chat_completions(
-    State(gateway): State<Arc<Gateway>>,
-    Json(request): Json<ChatCompletionRequest>,
+async fn post_chat_completions(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (parts, body) = match split_request(request).await {
+        Ok(split) => split,
+        Err(response) => return response,
+    };
+    if has_json_content_type(&parts.headers)
+        && let Some(plan) = native_plan(&gateway, ProxySurface::Chat, &body).await
+    {
+        return relay_native(&gateway, ProxySurface::Chat, parts.headers, plan)
+            .await
+            .into_response();
+    }
+    match typed_json(parts, body).await {
+        Ok(request) => engine_chat_completions(gateway, request)
+            .await
+            .into_response(),
+        Err(rejection) => rejection,
+    }
+}
+
+async fn engine_chat_completions(
+    gateway: Arc<Gateway>,
+    request: ChatCompletionRequest,
 ) -> AppResult<Response> {
     let requested = request.model.clone();
     let model = gateway.resolve_request_model(&request.model).await?;
@@ -1165,33 +1560,57 @@ async fn post_chat_completions(
     Ok(with_model_headers(response, &requested, &model))
 }
 
+/// `POST /v1/completions`: the body is forwarded to the upstream the model
+/// resolves to and the response is relayed unchanged. With `strict_routing`
+/// the body must be a JSON object whose `model` resolves under the strict
+/// rules; otherwise any body is forwarded and an unreadable one selects the
+/// default upstream.
 async fn post_completions(
     State(gateway): State<Arc<Gateway>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
-    let body = if gateway.config().strict_routing {
-        let mut request: Value = serde_json::from_slice(&body)
-            .map_err(|err| AppError::bad_request(format!("invalid request body: {err}")))?;
-        let object = request
-            .as_object_mut()
-            .ok_or_else(|| AppError::bad_request("request body must be a JSON object"))?;
-        let requested = match object.get("model") {
-            None => "",
-            Some(Value::String(model)) => model.as_str(),
-            Some(_) => return Err(AppError::bad_request("model must be a string")),
-        };
-        let model = gateway.resolve_request_model(requested).await?;
-        object.insert("model".into(), Value::String(model));
-        Bytes::from(
-            serde_json::to_vec(&request).map_err(|err| AppError::internal(err.to_string()))?,
-        )
-    } else {
-        body
+    let strict = gateway.config().strict_routing;
+    let (model, stream) = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(object)) => {
+            let requested = match object.get("model") {
+                Some(Value::String(model)) => model.as_str(),
+                Some(_) if strict => return Err(AppError::bad_request("model must be a string")),
+                _ => "",
+            };
+            let model = if strict {
+                gateway.resolve_request_model(requested).await?
+            } else {
+                requested.trim().to_string()
+            };
+            let stream = object
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (model, stream)
+        }
+        Ok(_) if strict => {
+            return Err(AppError::bad_request("request body must be a JSON object"));
+        }
+        Err(err) if strict => {
+            return Err(AppError::bad_request(format!(
+                "invalid request body: {err}"
+            )));
+        }
+        _ => (String::new(), false),
     };
     let response = gateway
         .upstream_client()
-        .proxy_completions(headers, body)
+        .proxy(ProxyRequest {
+            surface: ProxySurface::Completions,
+            headers,
+            payload: ProxyPayload::Raw(body),
+            model,
+            stream,
+            request_timeout: gateway.config().request_timeout,
+            response_id: None,
+            further_candidate: false,
+        })
         .await?;
     Ok(proxy_upstream_response(response))
 }
@@ -1337,15 +1756,16 @@ fn stream_anthropic_response(
     Ok(response)
 }
 
-fn proxy_upstream_response(response: reqwest::Response) -> Response {
-    let status = response.status();
-    let upstream_headers = response.headers().clone();
-    let mut builder = Response::builder().status(status);
+/// The client response for a forwarded request: the upstream's status, its
+/// headers without the hop-by-hop set and `Content-Length`, and its body bytes
+/// as they arrive. An error in the body stream ends the response.
+fn proxy_upstream_response(response: ProxyResponse) -> Response {
+    let mut builder = Response::builder().status(response.status);
     if let Some(headers) = builder.headers_mut() {
-        copy_proxy_response_headers(&upstream_headers, headers);
+        copy_proxy_response_headers(&response.headers, headers);
     }
     builder
-        .body(Body::from_stream(response.bytes_stream()))
+        .body(Body::from_stream(response.body))
         .expect("valid upstream proxy response")
 }
 

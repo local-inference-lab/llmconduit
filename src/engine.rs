@@ -2461,7 +2461,7 @@ fn push_shaped(
     Ok(())
 }
 
-fn relax_tool_choice_after_stripping_tool(
+pub(crate) fn relax_tool_choice_after_stripping_tool(
     tool_choice: &mut Value,
     stripped_name: &str,
     no_tools_remaining: bool,
