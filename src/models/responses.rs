@@ -48,6 +48,8 @@ pub struct ResponsesRequest {
     /// control backend-specific thinking kwargs through their normal fields.
     #[serde(skip)]
     pub thinking: Option<bool>,
+    /// Accepted from clients and not acted on. Declaring it keeps the client's
+    /// value out of `extra_body`, which is merged into the upstream request.
     #[serde(default = "default_store_true")]
     pub store: bool,
     #[serde(default)]

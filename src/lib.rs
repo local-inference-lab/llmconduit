@@ -12,7 +12,6 @@ pub(crate) mod proxy_headers;
 pub mod raw;
 pub(crate) mod redaction;
 pub mod reload;
-pub mod replay;
 pub mod request_log;
 pub mod search;
 pub(crate) mod sse_guard;
@@ -48,7 +47,6 @@ use crate::http::RouterOptions;
 use crate::http::build_router;
 use crate::monitor::MonitorHub;
 use crate::raw::RawOutput;
-use crate::replay::ReplayStore;
 use crate::search::BraveSearchClient;
 use crate::upstream::FailoverUpstreamClient;
 use crate::upstream::FailoverUpstreamProvider;
@@ -98,7 +96,6 @@ pub(crate) fn build_app_generation(
         .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
         .build()
         .expect("reqwest client");
-    let replay_store = ReplayStore::new(config.max_replay_entries);
     let monitor = if let Some(previous) = previous {
         previous.monitor_hub()
     } else if options.with_debug_ui {
@@ -243,7 +240,7 @@ pub(crate) fn build_app_generation(
     };
     let search = Arc::new(BraveSearchClient::new(http_client, config.clone()));
 
-    let gateway = Gateway::new(config, replay_store, upstream, search, monitor, raw_output);
+    let gateway = Gateway::new(config, upstream, search, monitor, raw_output);
     let gateway = Arc::new(match previous {
         Some(previous) => gateway.with_runtime_state_from(previous),
         None => gateway,

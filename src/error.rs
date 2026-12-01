@@ -150,10 +150,6 @@ impl AppError {
         }
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        self.status == StatusCode::from_u16(499).expect("valid status code")
-    }
-
     pub fn status_code(&self) -> StatusCode {
         self.status
     }

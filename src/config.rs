@@ -567,7 +567,6 @@ pub struct Config {
     pub connect_timeout_secs: u64,
     pub max_web_search_rounds: usize,
     pub flatten_content: bool,
-    pub max_replay_entries: usize,
     pub debug_log_max_age_hours: Option<u64>,
     /// Floor for the reduced completion budget when retrying a context-window
     /// overflow (G1). A shrink-and-retry never pushes `max_completion_tokens`
@@ -1012,8 +1011,6 @@ pub struct PersistedConfig {
     pub max_web_search_rounds: usize,
     #[serde(default = "default_flatten_content")]
     pub flatten_content: bool,
-    #[serde(default = "default_max_replay_entries")]
-    pub max_replay_entries: usize,
     /// Opt-in age-based cleanup of debug/request-log dump files. `None` (the
     /// default) disables rotation entirely so behavior is opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1061,10 +1058,6 @@ fn default_max_web_search_rounds() -> usize {
 
 fn default_flatten_content() -> bool {
     true
-}
-
-fn default_max_replay_entries() -> usize {
-    1000
 }
 
 fn default_upstream_failure_cooldown_secs() -> u64 {
@@ -1116,7 +1109,6 @@ impl Default for PersistedConfig {
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: default_min_completion_tokens(),
             max_sse_frame_bytes: default_max_sse_frame_bytes(),
@@ -1302,7 +1294,6 @@ impl Config {
             connect_timeout_secs: config.connect_timeout_secs,
             max_web_search_rounds: config.max_web_search_rounds,
             flatten_content: config.flatten_content,
-            max_replay_entries: config.max_replay_entries,
             debug_log_max_age_hours: config.debug_log_max_age_hours,
             min_completion_tokens: config.min_completion_tokens.max(1),
             // Floor at 1 KiB so a misconfigured tiny/zero cap cannot reject every
@@ -2173,11 +2164,6 @@ fn apply_env_overrides(config: &mut PersistedConfig) {
     {
         config.flatten_content = parsed;
     }
-    if let Ok(value) = env::var("LLMCONDUIT_MAX_REPLAY_ENTRIES")
-        && let Ok(parsed) = value.parse()
-    {
-        config.max_replay_entries = parsed;
-    }
     if let Ok(value) = env::var("LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS")
         && let Ok(parsed) = value.trim().parse()
     {
@@ -2805,7 +2791,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 10,
             flatten_content: false,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: Some(48),
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -2868,7 +2853,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3038,7 +3022,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3105,7 +3088,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3201,7 +3183,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3297,7 +3278,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3678,7 +3658,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3731,7 +3710,6 @@ model_profiles:
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,

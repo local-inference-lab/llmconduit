@@ -103,25 +103,18 @@ impl PendingReasoning {
     }
 }
 
-pub fn lower_request(
-    request: &ResponsesRequest,
-    baseline_messages: Vec<ChatMessage>,
-) -> AppResult<LoweredTurn> {
-    lower_request_with_roles(request, baseline_messages, None)
+pub fn lower_request(request: &ResponsesRequest) -> AppResult<LoweredTurn> {
+    lower_request_with_roles(request, None)
 }
 
-/// Lower a turn while applying an optional model-profile role policy. Role
-/// rules apply only to the new tail, never replayed baseline messages, so tags
-/// and rewrites are not applied twice on follow-up turns.
+/// Lower a turn while applying an optional model-profile role policy.
 pub fn lower_request_with_roles(
     request: &ResponsesRequest,
-    baseline_messages: Vec<ChatMessage>,
     roles: Option<&RolesConfig>,
 ) -> AppResult<LoweredTurn> {
     validate_request(request)?;
-    let mut messages = baseline_messages;
-    let baseline_len = messages.len();
-    if messages.is_empty() && !request.instructions.is_empty() {
+    let mut messages = Vec::new();
+    if !request.instructions.is_empty() {
         messages.push(ChatMessage {
             role: "system".to_string(),
             content: Some(Value::String(request.instructions.clone())),
@@ -307,7 +300,7 @@ pub fn lower_request_with_roles(
             ResponseItem::WebSearchCall { id, action, .. } => {
                 let call_id = id
                     .clone()
-                    .unwrap_or_else(|| format!("web_search_missing_replay_{}", messages.len()));
+                    .unwrap_or_else(|| format!("web_search_missing_id_{}", messages.len()));
                 append_tool_call(
                     &mut messages,
                     call_id.clone(),
@@ -330,9 +323,7 @@ pub fn lower_request_with_roles(
     }
     flush_pending_reasoning(&mut messages, &mut pending_reasoning);
     if roles.is_some() {
-        let mut new_messages = messages.split_off(baseline_len);
-        apply_role_rules(&mut new_messages, roles)?;
-        messages.append(&mut new_messages);
+        apply_role_rules(&mut messages, roles)?;
     } else {
         // Preserve the fork's historical compatibility behavior unless a
         // profile explicitly opts into the more general role-policy system.
@@ -997,7 +988,7 @@ fn web_search_placeholder_result(
     };
 
     let mut result = format!(
-        "Previous web_search{action_label} completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+        "Previous web_search{action_label} completed in an earlier turn, but the original tool result is unavailable."
     );
     if !fragments.is_empty() {
         result.push_str(&format!(" {}", fragments.join(". ")));
@@ -1248,7 +1239,7 @@ mod tests {
                 encrypted_content: None,
             },
         ];
-        let result = lower_request(&req, vec![]).unwrap();
+        let result = lower_request(&req).unwrap();
         let last = result.messages.last().unwrap();
         assert_eq!(last.role, "assistant");
         assert!(last.reasoning_content.is_some());
@@ -1278,7 +1269,7 @@ mod tests {
             },
         ];
 
-        let result = lower_request(&req, vec![]).unwrap();
+        let result = lower_request(&req).unwrap();
         let assistant = result
             .messages
             .iter()
@@ -1303,7 +1294,7 @@ mod tests {
                 effort: Some(raw.to_string()),
                 summary: None,
             });
-            let result = lower_request(&req, vec![]).expect("lower_request");
+            let result = lower_request(&req).expect("lower_request");
             assert_eq!(
                 result.reasoning_effort.as_deref(),
                 Some(raw),
@@ -1319,12 +1310,12 @@ mod tests {
             effort: Some("  XHigh  ".to_string()),
             summary: None,
         });
-        let result = lower_request(&req, vec![]).expect("lower_request");
+        let result = lower_request(&req).expect("lower_request");
         assert_eq!(result.reasoning_effort.as_deref(), Some("xhigh"));
     }
 
     #[test]
-    fn role_rules_shape_only_new_tail_then_merge_adjacent() {
+    fn role_rules_rewrite_and_tag_then_merge_adjacent() {
         let roles: RolesConfig = serde_json::from_value(json!({
             "merge_adjacent": ["user"],
             "developer": {
@@ -1337,15 +1328,6 @@ mod tests {
             "*": {"action": "reject"}
         }))
         .expect("roles config");
-        let baseline = vec![ChatMessage {
-            role: "developer".to_string(),
-            content: Some(json!("already shaped history")),
-            tool_call_id: None,
-            name: None,
-            reasoning_content: None,
-            thinking: None,
-            tool_calls: None,
-        }];
         let mut request = base_test_request();
         request.input = vec![
             ResponseItem::Message {
@@ -1359,19 +1341,12 @@ mod tests {
             user_msg("question"),
         ];
 
-        let lowered =
-            lower_request_with_roles(&request, baseline, Some(&roles)).expect("lower request");
+        let lowered = lower_request_with_roles(&request, Some(&roles)).expect("lower request");
 
-        assert_eq!(lowered.messages.len(), 2);
-        assert_eq!(lowered.messages[0].role, "developer");
+        assert_eq!(lowered.messages.len(), 1);
+        assert_eq!(lowered.messages[0].role, "user");
         assert_eq!(
-            lowered.messages[0].content,
-            Some(json!("already shaped history")),
-            "replay baseline must not be rewritten or tagged again"
-        );
-        assert_eq!(lowered.messages[1].role, "user");
-        assert_eq!(
-            lowered.messages[1].content.as_ref().and_then(Value::as_str),
+            lowered.messages[0].content.as_ref().and_then(Value::as_str),
             Some(
                 "<instruction priority=\"high &amp; urgent\">new policy</instruction>\n\nquestion"
             )
@@ -1510,7 +1485,7 @@ mod tests {
                 parameters: json!({}),
             },
         ];
-        let err = lower_request(&req, vec![]).expect_err("duplicate name must be rejected");
+        let err = lower_request(&req).expect_err("duplicate name must be rejected");
         assert!(
             err.to_string()
                 .contains("duplicate tool name is not supported: "),
@@ -1537,7 +1512,7 @@ mod tests {
                 parameters: json!({}),
             },
         ];
-        let err = lower_request(&req, vec![]).expect_err("case-insensitive duplicate must reject");
+        let err = lower_request(&req).expect_err("case-insensitive duplicate must reject");
         assert!(
             err.to_string()
                 .contains("duplicate tool name is not supported: "),
@@ -1647,15 +1622,17 @@ mod tests {
 
         assert!(
             web_search_placeholder_result(&Some(WebSearchAction::Other))
-                .contains("replay state was missing")
+                .contains("original tool result is unavailable")
         );
-        assert!(web_search_placeholder_result(&None).contains("replay state was missing"));
+        assert!(
+            web_search_placeholder_result(&None).contains("original tool result is unavailable")
+        );
     }
 
     #[test]
     fn web_search_placeholder_result_byte_exact() {
         // Full-string equality guards against wording/spacing/punctuation drift.
-        const BASE: &str = "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing.";
+        const BASE: &str = "Previous web_search completed in an earlier turn, but the original tool result is unavailable.";
 
         // Search: with `query`, with only `queries`, with neither.
         assert_eq!(
@@ -1685,11 +1662,11 @@ mod tests {
             web_search_placeholder_result(&Some(WebSearchAction::OpenPage {
                 url: Some("http://x.com".to_string()),
             })),
-            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com"
+            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable. URL: http://x.com"
         );
         assert_eq!(
             web_search_placeholder_result(&Some(WebSearchAction::OpenPage { url: None })),
-            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+            "Previous web_search open_page completed in an earlier turn, but the original tool result is unavailable."
         );
 
         // FindInPage: url+pattern, url-only, pattern-only, neither.
@@ -1698,28 +1675,28 @@ mod tests {
                 url: Some("http://x.com".to_string()),
                 pattern: Some("foo".to_string()),
             })),
-            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com. Pattern: foo"
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable. URL: http://x.com. Pattern: foo"
         );
         assert_eq!(
             web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
                 url: Some("http://x.com".to_string()),
                 pattern: None,
             })),
-            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. URL: http://x.com"
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable. URL: http://x.com"
         );
         assert_eq!(
             web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
                 url: None,
                 pattern: Some("foo".to_string()),
             })),
-            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing. Pattern: foo"
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable. Pattern: foo"
         );
         assert_eq!(
             web_search_placeholder_result(&Some(WebSearchAction::FindInPage {
                 url: None,
                 pattern: None,
             })),
-            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable because replay state was missing."
+            "Previous web_search find_in_page completed in an earlier turn, but the original tool result is unavailable."
         );
 
         // Other and None: bare base.
@@ -1742,7 +1719,7 @@ mod tests {
                 arguments: json!({}),
             },
         ];
-        let result = lower_request(&req, vec![]);
+        let result = lower_request(&req);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("execution=client"));
     }

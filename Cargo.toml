@@ -5,9 +5,9 @@ edition = "2024"
 
 [dependencies]
 async-stream = "0.3"
-chrono = { version = "0.4", features = ["clock"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 async-trait = "0.1"
-axum = { version = "0.8", features = ["json", "macros", "ws"] }
+axum = { version = "0.8", features = ["json", "ws"] }
 clap = { version = "4.5", features = ["derive"] }
 dialoguer = "0.12"
 dirs = "6"
@@ -32,7 +32,7 @@ serde_yaml = "0.9"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "preserve_order"] }
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"
 tower = { version = "0.5", features = ["util"] }
 # `tokio_util::task::AbortOnDropHandle` (the `rt` feature) stops the config watcher
@@ -51,7 +51,7 @@ url = "2"
 zstd = "0.13"
 flate2 = "1"
 brotli = "8"
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 pretty_assertions = "1"

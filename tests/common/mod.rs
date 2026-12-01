@@ -31,7 +31,6 @@ use llmconduit::models::responses::ReasoningRequest;
 use llmconduit::models::responses::ResponseItem;
 use llmconduit::models::responses::ResponsesRequest;
 use llmconduit::monitor::MonitorHub;
-use llmconduit::replay::ReplayStore;
 use llmconduit::search::SearchClient;
 use llmconduit::search::SearchOutcome;
 use llmconduit::search::SearchSource;
@@ -231,7 +230,6 @@ pub fn test_gateway_with_config(
     );
     Arc::new(Gateway::new(
         config,
-        ReplayStore::new(1000),
         Arc::new(upstream),
         Arc::new(search),
         MonitorHub::new(128),
@@ -285,7 +283,6 @@ pub fn test_config() -> Config {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,

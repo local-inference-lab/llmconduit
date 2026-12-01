@@ -24,7 +24,6 @@ use llmconduit::models::responses::ResponsesRequest;
 use llmconduit::models::responses::ToolSpec;
 use llmconduit::monitor::MonitorHub;
 use llmconduit::raw::RawOutput;
-use llmconduit::replay::ReplayStore;
 use llmconduit::search::SearchClient;
 use llmconduit::upstream::UpstreamClient;
 use llmconduit::upstream::UpstreamModelEntry;
@@ -687,7 +686,6 @@ async fn uses_configured_upstream_model_override() {
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -769,7 +767,6 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -1290,7 +1287,6 @@ async fn forwards_configured_upstream_chat_kwargs() {
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -1359,7 +1355,6 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
             connect_timeout_secs: 10,
             max_web_search_rounds: 5,
             flatten_content: true,
-            max_replay_entries: 1000,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -1529,7 +1524,7 @@ async fn web_search_preserves_parallel_tool_calls_across_rounds() {
 }
 
 #[tokio::test]
-async fn hides_web_search_loop_but_replays_internal_tool_result() {
+async fn hides_web_search_loop_and_sends_tool_result_to_next_round() {
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![Ok(tool_call_chunk(
@@ -1837,7 +1832,7 @@ async fn web_search_round_ceiling_caps_configured_limit() {
 }
 
 #[tokio::test]
-async fn degrades_gracefully_when_web_search_replay_baseline_is_missing() {
+async fn web_search_call_in_history_lowers_to_placeholder_tool_result() {
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![Ok(content_chunk("chat-1", "Recovered follow up."))])
@@ -1896,7 +1891,7 @@ async fn degrades_gracefully_when_web_search_replay_baseline_is_missing() {
             .as_ref()
             .and_then(|value| value.as_str()),
         Some(
-            "Previous web_search completed in an earlier turn, but the original tool result is unavailable because replay state was missing. Query: weather seattle"
+            "Previous web_search completed in an earlier turn, but the original tool result is unavailable. Query: weather seattle"
         )
     );
 }
@@ -2169,10 +2164,8 @@ async fn responses_ws_connect(
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router.into_make_service()).await;
     });
-    let request = format!(
-        "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-    );
+    let request = "GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut head = Vec::new();
@@ -2535,7 +2528,6 @@ async fn proxies_models_endpoint_with_etag() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -2606,7 +2598,6 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -2683,7 +2674,6 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -2763,7 +2753,6 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -2848,7 +2837,6 @@ async fn proxies_completions_endpoint_passthrough() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3859,7 +3847,6 @@ fn test_gateway_with_upstream_client(upstream: Arc<dyn UpstreamClient>) -> Arc<G
     let config = test_config();
     Arc::new(Gateway::new(
         config,
-        ReplayStore::new(1000),
         upstream,
         Arc::new(MockSearch::default()),
         MonitorHub::new(128),
@@ -4146,7 +4133,6 @@ fn test_gateway_with_config_and_raw_output(
     );
     Arc::new(Gateway::new(
         config,
-        ReplayStore::new(1000),
         Arc::new(upstream),
         Arc::new(search),
         MonitorHub::new(128),
@@ -4177,7 +4163,6 @@ fn test_config() -> Config {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -7271,7 +7256,6 @@ async fn cancels_mid_stream_when_client_disconnects() {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -7279,7 +7263,6 @@ async fn cancels_mid_stream_when_client_disconnects() {
     };
     let gateway = Arc::new(Gateway::new(
         config,
-        ReplayStore::new(1000),
         Arc::new(upstream.clone()),
         Arc::new(MockSearch::default()),
         MonitorHub::new(128),

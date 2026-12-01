@@ -61,7 +61,6 @@ use llmconduit::models::anthropic::AnthropicContentBlockStart;
 use llmconduit::models::anthropic::AnthropicDelta;
 use llmconduit::models::anthropic::AnthropicStreamEvent;
 use llmconduit::monitor::MonitorHub;
-use llmconduit::replay::ReplayStore;
 use llmconduit::upstream::UpstreamClient;
 use llmconduit::upstream::UpstreamModelEntry;
 use llmconduit::upstream::UpstreamStream;
@@ -77,7 +76,6 @@ fn gateway_with_upstream<U: UpstreamClient + 'static>(upstream: U) -> Arc<Gatewa
     let config = common::test_config();
     Arc::new(Gateway::new(
         config,
-        ReplayStore::new(1000),
         Arc::new(upstream),
         Arc::new(MockSearch::default()),
         MonitorHub::disabled(),

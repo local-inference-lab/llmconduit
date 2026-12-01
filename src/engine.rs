@@ -38,8 +38,6 @@ use crate::monitor::MonitorHub;
 use crate::monitor::PAYLOAD_PREVIEW_CHAR_LIMIT;
 use crate::monitor::preview_json_limited_with_images;
 use crate::raw::RawOutput;
-use crate::replay::ReplayRecord;
-use crate::replay::ReplayStore;
 use crate::search::SearchClient;
 use crate::search::SearchOutcome;
 use crate::tool_delta_gate::DeltaDecision;
@@ -131,7 +129,6 @@ type UnknownToolCounterKey = (String, String, UnknownToolOutcome);
 #[derive(Clone)]
 pub struct Gateway {
     config: Config,
-    replay_store: ReplayStore,
     upstream: Arc<dyn UpstreamClient>,
     search: Arc<dyn SearchClient>,
     monitor: MonitorHub,
@@ -587,7 +584,6 @@ fn merge_json_value_prefer_source(destination: &mut Value, source: &Value) {
 impl Gateway {
     pub fn new(
         config: Config,
-        replay_store: ReplayStore,
         upstream: Arc<dyn UpstreamClient>,
         search: Arc<dyn SearchClient>,
         monitor: MonitorHub,
@@ -595,7 +591,6 @@ impl Gateway {
     ) -> Self {
         Self {
             config,
-            replay_store,
             upstream,
             search,
             monitor,
@@ -817,24 +812,17 @@ impl Gateway {
         let resolved_model = self.resolve_request_model(&request.model).await?;
         let mut request = self.apply_system_prompt_prefix(request, &resolved_model);
 
-        let (baseline_record, prefix_len) = self.find_replay_baseline(&request).await?;
-        let mut tail_request = request.clone();
-        tail_request.input = request.input[prefix_len..].to_vec();
         if self.config.brave_api_key.is_none() {
-            let original_tool_count = tail_request.tools.len();
-            tail_request
+            let original_tool_count = request.tools.len();
+            request
                 .tools
                 .retain(|t| !matches!(t, crate::models::responses::ToolSpec::WebSearch { .. }));
-            if tail_request.tools.len() != original_tool_count {
-                relax_tool_choice_after_stripping_tool(
-                    &mut tail_request.tool_choice,
-                    "web_search",
-                    tail_request.tools.is_empty(),
-                );
+            if request.tools.len() != original_tool_count {
+                let no_tools_remain = request.tools.is_empty();
                 relax_tool_choice_after_stripping_tool(
                     &mut request.tool_choice,
                     "web_search",
-                    tail_request.tools.is_empty(),
+                    no_tools_remain,
                 );
             }
         }
@@ -843,19 +831,12 @@ impl Gateway {
         // tool_choice, unsupported `previous_response_id`, duplicate tools, …)
         // exactly as before, so the client sees the same canonical error;
         // budgeting only runs on a successful lowering (never a new error path).
-        // `lower_request` is a pure transform and `find_replay_baseline` above is
-        // a side-effect-free read, so computing them here is safe.
+        // `lower_request_with_roles` is a pure transform, so computing it here is
+        // safe.
         let roles = self
             .config
             .resolve_roles_config_for_resolved_model(&request.model, &resolved_model);
-        let lowered = lower_request_with_roles(
-            &tail_request,
-            baseline_record
-                .as_ref()
-                .map(|record| record.internal_messages.clone())
-                .unwrap_or_default(),
-            roles,
-        )?;
+        let lowered = lower_request_with_roles(&request, roles)?;
 
         // G3 pre-flight context budgeting (T9: candidate-set seam). Estimate
         // over the LOWERED upstream payload (`lowered.messages`/`tools`/scalars)
@@ -939,13 +920,6 @@ impl Gateway {
             }
         }
 
-        // Chat-message length of the replayed prefix (the baseline handed to
-        // lowering above). Threaded into `run_turn` so its pre-send adjacency
-        // merge is tail-scoped and never rewrites the cache-stable prefix.
-        let replay_prefix_len = baseline_record
-            .as_ref()
-            .map(|record| record.internal_messages.len())
-            .unwrap_or(0);
         let response_id = format!("resp_{}", Uuid::new_v4().simple());
         let (tx, rx) = mpsc::channel(128);
         let gateway = Arc::clone(&self);
@@ -955,7 +929,6 @@ impl Gateway {
                     response_id.clone(),
                     request,
                     lowered.messages,
-                    replay_prefix_len,
                     lowered.tools,
                     lowered.tool_registry,
                     lowered.response_format,
@@ -1006,36 +979,12 @@ impl Gateway {
         request
     }
 
-    async fn find_replay_baseline(
-        &self,
-        request: &ResponsesRequest,
-    ) -> AppResult<(Option<ReplayRecord>, usize)> {
-        if !request.store {
-            return Ok((None, 0));
-        }
-        let record = self
-            .replay_store
-            .longest_prefix_match(&request.model, &request.instructions, &request.input)
-            .await;
-        if let Some(record) = record {
-            let prefix_len = record.visible_history.len();
-            return Ok((Some(record), prefix_len));
-        }
-        Ok((None, 0))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
         response_id: String,
         request: ResponsesRequest,
         mut current_messages: Vec<ChatMessage>,
-        // Length of the replayed prefix carried over from a prior turn. Role
-        // shaping + adjacency merges apply ONLY to the tail
-        // `current_messages[replay_prefix_len..]`, never the replayed prefix, so
-        // the vLLM prefix cache stays byte-identical (mirrors the tail split in
-        // `lower_request_with_roles`).
-        replay_prefix_len: usize,
         tools: Vec<crate::models::chat::ChatTool>,
         tool_registry: crate::adapters::responses_to_chat::ToolRegistry,
         response_format: Option<Value>,
@@ -1321,7 +1270,6 @@ impl Gateway {
         self.send_event(&tx, in_progress_event(&response_id))
             .await?;
 
-        let mut public_history = request.input.clone();
         let mut response_output = Vec::new();
         let mut event_state = ResponseEventState::default();
 
@@ -1387,17 +1335,11 @@ impl Gateway {
             if tx.is_closed() {
                 return Err(AppError::cancelled());
             }
-            // Idempotent, tail-scoped role-adjacency normalization before EVERY
-            // upstream send: fold any repair-injected same-role run (e.g. a
-            // rewritten `developer` note) into its neighbor. Scoped to the tail
-            // (`replay_prefix_len..`) so the replayed prefix stays byte-identical
-            // and the vLLM prefix cache is preserved. A no-op on the first round
-            // (the lowering already merged the tail); merge is idempotent.
-            if roles.is_some() && replay_prefix_len < current_messages.len() {
-                let mut tail = current_messages.split_off(replay_prefix_len);
-                merge_adjacent_if_configured(&mut tail, roles);
-                current_messages.append(&mut tail);
-            }
+            // Idempotent role-adjacency normalization before EVERY upstream
+            // send: fold any repair-injected same-role run (e.g. a rewritten
+            // `developer` note) into its neighbor. A no-op on the first round
+            // (the lowering already merged the list); merge is idempotent.
+            merge_adjacent_if_configured(&mut current_messages, roles);
             let taken_messages = std::mem::take(&mut current_messages);
             // T9: the ONE first-upstream-request builder, shared with the G3
             // estimate. The common base is identical; the additives carry the
@@ -1667,7 +1609,6 @@ impl Gateway {
                 &response_id,
                 &tx,
                 &finalized,
-                &mut public_history,
                 &mut response_output,
                 &mut event_state,
             )
@@ -1809,7 +1750,6 @@ impl Gateway {
                 &tx,
                 &mut current_messages,
                 roles,
-                &mut public_history,
                 &mut response_output,
                 &mut event_state,
             )
@@ -1860,17 +1800,6 @@ impl Gateway {
         let model_name = upstream_model.clone();
         let completed_output = response_output.clone();
         let metadata = request.metadata.clone();
-        if request.store {
-            self.replay_store
-                .insert(ReplayRecord {
-                    model: model_name.clone(),
-                    instructions: request.instructions,
-                    visible_history: public_history,
-                    internal_messages: current_messages,
-                })
-                .await;
-        }
-
         let usage = accumulated_usage.into_response_usage();
         // T7: typed terminal reason from the upstream finish_reason. `length` ⇒
         // incomplete; everything else ⇒ completed. The typed reason is carried
@@ -2110,19 +2039,16 @@ impl Gateway {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn emit_completed_public_items(
         &self,
         response_id: &str,
         tx: &mpsc::Sender<SseEvent>,
         finalized: &FinalizedAssistantTurn,
-        public_history: &mut Vec<ResponseItem>,
         response_output: &mut Vec<ResponseItem>,
         event_state: &mut ResponseEventState,
     ) -> AppResult<()> {
         if let Some(reasoning) = finalized.reasoning_item.clone() {
             let target = event_state.target_for_item(&reasoning);
-            public_history.push(reasoning.clone());
             response_output.push(reasoning.clone());
             if finalized.reasoning_part_emitted
                 && let ResponseItem::Reasoning { ref content, .. } = reasoning
@@ -2192,7 +2118,6 @@ impl Gateway {
                     }
                 }
             }
-            public_history.push(message.clone());
             response_output.push(message.clone());
             self.monitor
                 .emit_with(response_id, || MonitorEventKind::ResponseItem {
@@ -2226,7 +2151,6 @@ impl Gateway {
         tx: &mpsc::Sender<SseEvent>,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
-        public_history: &mut Vec<ResponseItem>,
         response_output: &mut Vec<ResponseItem>,
         event_state: &mut ResponseEventState,
     ) -> AppResult<()> {
@@ -2276,7 +2200,6 @@ impl Gateway {
                         detail: summarize_response_item(&tool_call.public_item),
                     });
                 let target = event_state.target_for_item(&tool_call.public_item);
-                public_history.push(tool_call.public_item.clone());
                 response_output.push(tool_call.public_item.clone());
                 self.monitor
                     .emit_with(response_id, || MonitorEventKind::ResponseItem {
@@ -2300,7 +2223,6 @@ impl Gateway {
                 tx,
                 current_messages,
                 roles,
-                public_history,
                 response_output,
                 event_state,
             )
@@ -2317,7 +2239,6 @@ impl Gateway {
         tx: &mpsc::Sender<SseEvent>,
         current_messages: &mut Vec<ChatMessage>,
         roles: Option<&crate::config::RolesConfig>,
-        public_history: &mut Vec<ResponseItem>,
         response_output: &mut Vec<ResponseItem>,
         event_state: &mut ResponseEventState,
     ) -> AppResult<()> {
@@ -2387,7 +2308,6 @@ impl Gateway {
             action: action.clone(),
         };
         let completed_target = event_state.target_for_item(&completed);
-        public_history.push(completed.clone());
         response_output.push(completed.clone());
         self.monitor
             .emit_with(response_id, || MonitorEventKind::ResponseItem {

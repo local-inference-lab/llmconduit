@@ -498,7 +498,7 @@ fn chat_reasoning_only_turns_round_trip_in_order() {
         prefix.messages.truncate(end);
         let expected = prefix.messages.clone();
         let canonical = chat_completions::convert_request(prefix).expect("convert");
-        let lowered = lower_request(&canonical, vec![]).expect("lower");
+        let lowered = lower_request(&canonical).expect("lower");
         assert_eq!(lowered.messages, expected, "prefix length {end}");
     }
 }
@@ -519,7 +519,7 @@ fn chat_consecutive_reasoning_only_turns_keep_their_boundaries() {
     }));
     let expected = request.messages.clone();
     let canonical = chat_completions::convert_request(request).expect("convert");
-    let lowered = lower_request(&canonical, vec![]).expect("lower");
+    let lowered = lower_request(&canonical).expect("lower");
     assert_eq!(lowered.messages, expected);
 }
 
@@ -544,7 +544,7 @@ fn chat_reasoning_only_turn_before_tool_calls_is_not_merged() {
     }));
     let expected = request.messages.clone();
     let canonical = chat_completions::convert_request(request).expect("convert");
-    let lowered = lower_request(&canonical, vec![]).expect("lower");
+    let lowered = lower_request(&canonical).expect("lower");
     assert_eq!(lowered.messages, expected);
 }
 
@@ -573,7 +573,7 @@ fn chat_assistant_text_reasoning_and_calls_round_trip_in_one_message() {
             prefix.messages.truncate(end);
             let expected = prefix.messages.clone();
             let canonical = chat_completions::convert_request(prefix).unwrap();
-            let lowered = lower_request(&canonical, vec![]).unwrap();
+            let lowered = lower_request(&canonical).unwrap();
             assert_eq!(lowered.messages, expected, "prefix length {end}");
         }
     }
@@ -605,8 +605,7 @@ fn responses_reasoning_flushes_before_non_assistant_messages_and_tool_outputs() 
         })).expect("Responses request");
         let accepting_roles: RolesConfig = serde_json::from_value(json!({"*": {}})).unwrap();
         for roles in [None, Some(accepting_roles)] {
-            let lowered =
-                lower_request_with_roles(&request, vec![], roles.as_ref()).expect("lower");
+            let lowered = lower_request_with_roles(&request, roles.as_ref()).expect("lower");
             assert_eq!(lowered.messages.len(), 4, "boundary {boundary}");
             assert_eq!(lowered.messages[1].role, "assistant");
             assert_eq!(lowered.messages[1].content, None);

@@ -301,7 +301,7 @@ async fn log_api_call(
     // `Content-Encoding` (already decoded) and fix `Content-Length` so the
     // axum extractors and any downstream reader see the true decoded size.
     parts.headers.remove(header::CONTENT_ENCODING);
-    if let Some(len) = HeaderValue::from_str(&body_bytes.len().to_string()).ok() {
+    if let Ok(len) = HeaderValue::from_str(&body_bytes.len().to_string()) {
         parts.headers.insert(header::CONTENT_LENGTH, len);
     }
 
@@ -1095,8 +1095,7 @@ async fn handle_count_tokens(
     let roles = gateway
         .config()
         .resolve_roles_config_for_resolved_model(&original_model, &resolved_model);
-    let lowered =
-        responses_to_chat::lower_request_with_roles(&responses_request, Vec::new(), roles)?;
+    let lowered = responses_to_chat::lower_request_with_roles(&responses_request, roles)?;
     let client_chat_template_kwargs = responses_request
         .extra_body
         .get("chat_template_kwargs")

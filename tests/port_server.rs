@@ -377,7 +377,6 @@ fn config_for(server_uri: &str) -> Config {
         connect_timeout_secs: 10,
         max_web_search_rounds: 5,
         flatten_content: true,
-        max_replay_entries: 1000,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
