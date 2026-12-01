@@ -1,184 +1,199 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in this repo.
+Guidance for coding agents working in this repository.
 
 ## What this is
 
-Rust LLM API gateway. Accepts OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages on the front; forwards to OpenAI-compatible `/v1/chat/completions` upstream, and proxies legacy `/v1/completions`. Adds server-side Brave web search, per-model defaults, nested failover/model routing across upstreams, replay caching, request-log analysis, and an optional debug UI.
+llmconduit is a personal LLM API gateway written in Rust. It runs in front of self-hosted model servers (Flare, vLLM, SGLang, any OpenAI-compatible `/v1/chat/completions` server) and serves three client protocols: Anthropic Messages (`/v1/messages`, used by Claude Code), OpenAI Responses (`/v1/responses` over HTTP and WebSocket, used by codex) and OpenAI Chat Completions (`/v1/chat/completions`). It adds model routing across upstreams, fallback chains, load-balance groups, per-model request shaping, server-side Brave web search, configuration reload, mDNS discovery of Flare servers, and a live inspection page at `/debug`.
 
-Use the code layout below as the architecture map when touching unfamiliar areas.
+No route authenticates clients, `/debug` included. Access control is the bind address and network placement. Do not add client authentication, persistence, or multi-tenant features without asking.
 
 ## Commands
 
 ```bash
 cargo build --release          # build
 cargo test                     # run all tests
-cargo test <name>              # run single test by substring
+cargo test <name>              # run tests whose name contains <name>
 cargo clippy --all-targets     # lint
 cargo fmt                      # format
 ```
 
-Run locally:
-
 ```bash
-./target/release/llmconduit configure     # interactive YAML config
-./target/release/llmconduit start         # serve
-./target/release/llmconduit start --raw   # also write delta text to stdout
-./target/release/llmconduit start --with-debug-ui   # exposes /debug + /debug/ws (and, when built, /dashboard)
-./target/release/llmconduit analyze-log   # prefix-stability diff of upstream JSONL
+./target/release/llmconduit configure               # interactive prompts; writes the YAML config
+./target/release/llmconduit start                   # serve; running with no subcommand does the same
+./target/release/llmconduit start --raw             # also write model delta text to stdout (log output is discarded)
+./target/release/llmconduit start --with-debug-ui   # also serve /debug
+./target/release/llmconduit start --model-route 'claude-*=http://host:8000/v1,model-id'
+./target/release/llmconduit analyze-log             # prefix-stability diff of the upstream request log
 ```
-
-Dashboard (Topic 13 — optional, opt-in embed):
-
-```bash
-LLMCONDUIT_BUILD_DASHBOARD=1 cargo build --release   # build the React SPA + embed via include_dir
-cd dashboard-frontend && npm install && npm run dev  # frontend dev against an in-browser mock
-cargo build --release                                 # node-less host: embeds a stub, still compiles
-```
-`/dashboard` + `/dashboard/api/*` + `/dashboard/ws` are registered only when `--with-debug-ui` is on.
-Dashboard auth (env-only, never a persisted `Config` field): `LLMCONDUIT_DASHBOARD_TOKEN`,
-`LLMCONDUIT_DASHBOARD_SESSION_KEY`, `LLMCONDUIT_DASHBOARD_PUBLIC_ORIGIN` (must be `https://` on
-non-loopback by default). `LLMCONDUIT_ALLOW_INSECURE_DASHBOARD=1` explicitly permits plaintext;
-when no token is configured it also permits fully unauthenticated non-loopback dev-open access and
-uses same-origin `Origin`/`Host` validation for dashboard WebSockets. Kill requires `LLMCONDUIT_DASHBOARD_ALLOW_MUTATIONS=1`
-+ a CSRF token.
 
 ## Code layout
 
 | Path | Role |
 |-|-|
-| `src/main.rs` | Binary entry, tokio + tracing |
-| `src/lib.rs` | DI root: `build_app_with_gateway_and_options` |
-| `src/cli.rs` | clap CLI + interactive configure |
-| `src/config.rs` | `Config`/`PersistedConfig`, profile resolution, env overrides |
-| `src/http.rs` | axum router, body-logging middleware, secret redaction, `/v1/models` transform |
-| `src/engine.rs` | `Gateway`, `run_turn` -- streaming + replay + tool-loop orchestration |
-| `src/upstream.rs` | `Reqwest`/`Failover`/`Routing` upstream clients, `/v1/completions` proxy |
-| `src/replay.rs` | SHA256-keyed LRU replay cache, longest-prefix match |
-| `src/search.rs` | Brave Search client, `SearchClient` trait |
-| `src/monitor.rs` | Debug-UI broadcast hub |
-| `src/debug_ui.rs` | `/debug` HTML + WS handler |
-| `src/dashboard_flow.rs` | (T13) DashboardFlowStore — authoritative per-flow records + capture seams |
-| `src/metrics.rs` | (T13) MetricsLayer — ring buffers, histograms, 5 s body-free snapshots |
-| `src/dashboard_api.rs` | (T13) `/dashboard/api/*` REST handlers |
-| `src/dashboard_auth.rs` / `src/dashboard_ws.rs` | (T13) dashboard session-cookie auth + batched WS envelope |
-| `src/dashboard_ui.rs` | (T13) `include_dir!`-embedded SPA shell + static assets |
-| `dashboard-frontend/` | (T13) React + TS + Vite SPA (Vite build → `dist`, embedded when `LLMCONDUIT_BUILD_DASHBOARD=1`) |
+| `src/main.rs` | Binary entry: CLI dispatch, tracing setup, bind, graceful shutdown on SIGINT/SIGTERM (`serve_until_shutdown`) |
+| `src/lib.rs` | Composition root: `build_app_generation` turns a `Config` into upstream clients, a `Gateway` and a router |
+| `src/cli.rs` | clap CLI and the interactive `configure` flow |
+| `src/config.rs` | `PersistedConfig` (file form), `Config` (resolved form), profile resolution, environment overrides |
+| `src/reload.rs` | `ReloadableApp`: config file watcher, discovery overlay, generation swap |
+| `src/http.rs` | axum router, `log_api_call` middleware, the path decision (`native_plan`), handlers, the Responses WebSocket, `/v1/models` shaping |
+| `src/native/` | Patches for forwarded request bodies (`chat.rs`, `messages.rs`, `responses.rs`), SSE event reader (`sse.rs`), `/debug` observer (`observe.rs`) |
+| `src/engine.rs` | `Gateway`: model resolution, `stream_responses`, the `run_turn` tool loop, web search, unknown-tool repair |
+| `src/adapters/` | Pure conversions between the wire formats and the internal form |
+| `src/models/` | Wire types: `responses.rs`, `chat.rs`, `anthropic.rs` |
+| `src/upstream.rs` | `UpstreamClient` trait and its three clients (leaf, fallback chain, routing), request finalization, context-overflow retry, forwarding (`proxy`) |
+| `src/upstream/health.rs` | Endpoint reachability, last good model list, background probers, member backoff |
+| `src/upstream/balance.rs` | Least-outstanding-requests reservation for load-balance groups |
+| `src/discovery.rs` | mDNS browser for Flare servers and the overlay that turns them into upstreams |
+| `src/search.rs` | `SearchClient` trait and the Brave client |
+| `src/monitor.rs`, `src/monitor/payload.rs` | Event hub behind `/debug`: retention budgets, snapshots, image store |
+| `src/debug_ui.rs`, `src/debug.html`, `src/debug_app.js` | `/debug` page, script, image and WebSocket handlers |
+| `src/sse_guard/` | Per-frame byte cap for upstream SSE streams |
+| `src/tool_delta_gate.rs` | Buffers streamed tool-argument deltas until the tool name is classified |
+| `src/redaction.rs` | Secret-key and image-URI redaction for log output |
+| `src/log_rotation.rs` | Startup age-based cleanup of dump files |
+| `src/request_log.rs` | `analyze-log` implementation |
 | `src/raw.rs` | `--raw` stdout delta writer |
-| `src/request_log.rs` | `analyze-log` impl |
-| `src/error.rs` | `AppError` (client vs internal message split) |
-| `src/adapters/` | Pure conversion layer between wire formats |
-| `src/models/` | `responses.rs`, `chat.rs`, `anthropic.rs` wire types |
-| `tests/gateway.rs` | Integration tests with `MockUpstream`, `MockSearch`, `PendingChunkUpstream` + wiremock |
+| `src/error.rs` | `AppError` and the `UpstreamFailure` classification |
+| `tests/` | Integration tests; shared fixtures in `tests/common/` |
+| `profiles/` | Reference model-profile fragments, loaded by a test in `src/config.rs` |
 
-## Canonical protocol
+## Request paths
 
-OpenAI Responses is the **single canonical internal protocol**. All inbound shapes convert in via adapters; all outbound shapes convert out via streaming converters. Do not add direct adapters between non-canonical shapes — go through Responses.
+Every request first passes the `log_api_call` middleware. The POST handlers of the three surfaces and the WebSocket handler then call `native_plan` in `src/http.rs` on the raw body, before any typed parsing, to assign the request to one of two paths.
 
-Adapter direction map:
+**Native pass-through.** The body is forwarded to the same path on an upstream that speaks the client's protocol, and the upstream's status, headers and body bytes are relayed unchanged. A request takes this path only when all of the following hold; `native_plan` returns `None` otherwise:
+
+1. The body is a JSON object whose `model` is absent or a string. HTTP POSTs to the three surfaces must also declare a JSON `Content-Type`; `/v1/messages/count_tokens` and WebSocket frames are not checked for one.
+2. At least one configured upstream lists the surface in `native_apis` (`Config::lists_native_api`), and model resolution succeeds.
+3. Every upstream that could receive a request for the resolved model lists the surface (`UpstreamClient::serves_natively`): the selected upstream with its whole fallback chain, every member of its load-balance group, or the model-route target.
+4. No profile matched for the model has a `roles` policy.
+5. The request carries no hosted web-search tool while `brave_api_key` is set. Without a key the hosted tool is removed from the forwarded body instead.
+
+`NativeRequest::patched_body` in `src/native/mod.rs` applies a fixed set of patches for the provider model the body is sent with: model id, system prompt prefix, sampling defaults gap-filled from `upstream_chat_kwargs`, reasoning effort, hosted-search removal, and Responses `store: true` rewritten to `false`. Chat bodies also get template-family kwargs (only when a `template_family` is configured) and `flatten_content`. Client credentials (`authorization`, `x-api-key`, `api-key`, `cookie`) are not forwarded; the upstream's configured key is sent. A forwarded request gets none of the engine's turn handling: no context-overflow shrink-and-retry, unknown-tool repair, context budgeting, stop-sequence validation, Anthropic reasoning suppression or `--raw` output, and the response carries the upstream's own model name.
+
+**Engine path.** Everything else, including every malformed request, so the engine path owns request error reporting. The inbound request is converted to the internal form, `Gateway::stream_responses` lowers it to a chat request, the upstream `/v1/chat/completions` is always called with `stream: true`, and the resulting chunk stream is converted back to the client's protocol. Non-streaming clients get a collected response.
+
+`/v1/completions` is a third, raw route: the body is forwarded to the upstream the model resolves to with only `model` rewritten, and `native_apis` does not apply to it.
+
+## Internal form and adapters
+
+The internal form on the engine path is the OpenAI Responses request and event shape (`ResponsesRequest`, `SseEvent` carrying `response.*` events). All inbound shapes convert into it and all outbound shapes convert out of it. Do not add a converter directly between two client-facing shapes.
 
 | Module | Direction |
 |-|-|
-| `adapters/anthropic_to_responses.rs` | Anthropic request → canonical |
-| `adapters/chat_completions.rs` | Chat request → canonical; canonical SSE → Chat SSE/non-stream; hides server-side `web_search` |
-| `adapters/responses_to_chat.rs` | Canonical → `LoweredTurn` (chat messages + `ToolRegistry`) |
-| `adapters/chat_to_responses.rs` | Upstream chunk stream → canonical SSE |
-| `adapters/responses_to_anthropic.rs` | Canonical SSE → Anthropic SSE/non-stream |
+| `adapters/anthropic_to_responses.rs` | Anthropic Messages request → internal request |
+| `adapters/chat_completions.rs` | Chat request → internal request; internal events → Chat SSE or JSON |
+| `adapters/responses_to_chat.rs` | Internal request → `LoweredTurn` (chat messages, tools, `ToolRegistry`); applies `roles` |
+| `adapters/chat_to_responses.rs` | Upstream chat chunks → internal events (`StreamState`) |
+| `adapters/responses_to_anthropic/` | Internal events → Anthropic SSE or JSON; `conformance.rs` asserts stream-shape invariants |
+
+## Upstream topology and model resolution
+
+`build_app_generation` in `src/lib.rs` picks the client from the configuration:
+
+- **Single upstream** (`upstream_base_url`, no `upstreams`, no `model_routes`): a bare `ReqwestUpstreamClient`, or a `FailoverUpstreamClient` when top-level `fallback_upstreams` exist.
+- **Routing** (`upstreams` or `model_routes` present): a `RoutingUpstreamClient`. Each `upstreams` entry is a provider with its own nested `fallback_upstreams` chain and optional `load_balance_group`. With `model_routes` but no `upstreams`, the top-level upstream and its fallbacks serve as a provider named `primary`. Any `upstreams` entry, configured or discovered, takes the top-level upstream and top-level `fallback_upstreams` out of service (`Config::serves_top_level_upstream`).
+- **Fallback chain**: providers are tried in order when an attempt fails before the first chunk. A persisting context overflow is returned without trying the next provider.
+- **Load-balance group**: among group members whose catalogs list the resolved model id, the member with the fewest outstanding requests is reserved (`balance.rs`); a member that fails before the first chunk with a dial failure, transport error, header timeout, 5xx or 429 is replaced by a sibling, each member at most once.
+- **Model routes**: a request-model name or glob mapped to its own upstream. Routes are not listed in `/v1/models`, never inherit `upstream_api_key`, and keep declaration order (first matching glob wins).
+- **Strict routing** (`strict_routing: true`): drops all fallback providers and their `exposed_model` aliases, canonical-key matching and unknown-model defaulting; an unresolvable nonblank model is a 400, including on `/v1/completions`.
+
+Resolution order for a request model:
+
+1. `Config::resolve_upstream_model`: a profile named after the request model with `upstream_model`, else the global `upstream_model`, else the name as sent. Strict routing honors only the exactly named profile.
+2. `Gateway::normalize_upstream_model` against the catalog: exact id; a matching model route (name passes through unchanged); a unique canonical-key match (`canonical_model_key`: lowercase alphanumerics only); the first catalog model. A blank name selects the first catalog model. An unavailable catalog passes the name through, or is an error under strict routing.
+3. In routing mode `RoutingModelCatalog::resolve` repeats the same ladder at dispatch to pick the provider: exact id, exact route name, route glob, canonical key, default.
+4. The selected provider's `upstream_model` (and a fallback's) rewrites the id that is sent.
+
+## Upstream health and probing
+
+State lives in `src/upstream/health.rs`, one `EndpointHealth` per base URL plus API key, shared by every leaf client of that endpoint and carried across reloads by `HealthRegistry`.
+
+- Only a failed dial on a request or a probe that gets no HTTP response marks an endpoint unreachable. Any HTTP response, to a request or a probe, marks it reachable.
+- One background task per endpoint fetches `<base>/models` every `upstream_probe_interval_secs` (minimum 1), bounded by `connect_timeout_secs` plus 3 s. `ReloadableApp::load` completes one probe round before serving, and a reloaded generation probes its not-yet-probed endpoints before the swap.
+- The request path performs no catalog network IO: `GET /v1/models`, model resolution and routing read the last good model lists. An unreachable endpoint keeps contributing its last good list.
+- A standalone upstream (a one-provider chain outside any group) records nothing for the responses it gives; while unreachable, its requests fail with a 502 naming it, without dialing.
+- Chain and group members: unreachable members are skipped; three consecutive counted failures put a member last in attempt order for 15 s; when every member is marked, all are tried in configured order. Request-shaped failures (400, 413, 415, 422, an in-stream `invalid_request_error`) and context overflows are never counted. A stream that runs to its end clears the count.
+
+## Discovery
+
+With `discovery.flare: true`, `src/discovery.rs` browses mDNS for `_flare._tcp.local.` behind the `DiscoverySource` trait. Each valid advertisement (TXT `v=1`, a 16-hex-digit `id`, optional `api`, `auth`, `path`) becomes one `upstreams` entry appended by `overlay`: named after the instance, in the load-balance group `flare-discovery`, with `native_apis` from TXT `api` and `discovery.api_key` when the server advertises `auth=1`. A server at the host and port of a configured upstream in service is left out. Discovery never contacts a server; models and reachability come from the probers. A discovered upstream leaves the catalog once unreachable for 30 s (`UNREACHABLE_CATALOG_LIMIT`). `Watcher` in `src/reload.rs` rebuilds the generation when the published server set changes.
+
+## `/debug` and the event hub
+
+`--with-debug-ui` registers `/debug`, `/debug/app.js`, `/debug/images/{hash}` and `/debug/ws` and creates an enabled `MonitorHub`; otherwise the hub is `MonitorHub::disabled()`. Both request paths report `MonitorEventKind` events: the engine directly, the native path through `native::observe`, and the leaf client for each on-wire upstream request. The hub serializes each event once, broadcasts it, and retains it per request under fixed budgets (see the constants at the top of `src/monitor.rs`). Payloads are shown as sent, without redaction; base64 images are stored once by SHA-256 and served by `/debug/images/{hash}`.
+
+The disabled hub must stay zero-cost: emit through `emit_with` so the event is built only when enabled, and gate any loop or allocation that exists only for the hub on `is_enabled()`. An observer failure must never change, delay or fail the relayed response.
 
 ## Conventions
 
-- **`extra_body: BTreeMap<String, Value>` flattened** on `ResponsesRequest` and `ChatCompletionRequest`. Vendor-specific kwargs round-trip without schema changes. Prefer this over adding typed fields for provider-specific knobs.
-- **Explicit request fields win over configured upstream defaults.** When building upstream chat requests, typed fields remove conflicting default keys (`temperature`, `top_p`, max-token aliases, penalties, `response_format`, `reasoning_effort`); request `extra_body.chat_template_kwargs` deep-merges over configured defaults.
-- **No new wire fields without round-trip tests.** If you add a field, add a deserialize-then-serialize test that proves it survives.
-- **`#[serde(deny_unknown_fields)]` is NOT used** on request types so unknown fields can flow into `extra_body`. Be careful adding it.
-- **`tracing` for server logs, not `println!`.** CLI/reporting stdout is allowed for `configure`, `analyze-log`, and `RawOutput`.
-- **Errors via `AppError`.** Use `AppError::internal(...)` when the detail must not reach the client — internal logs full message, client gets `"internal server error"`. Use `AppError::cancelled()` (HTTP 499) when the client hung up mid-stream.
-- **Trait objects (`Arc<dyn UpstreamClient>`, `Arc<dyn SearchClient>`) on seams.** Tests inject mocks; don't reach for concrete types in `Gateway`.
-- **Comments explain WHY**, not what. See clusters around `engine.rs:684`, `engine.rs:1027`, `engine.rs:1480` for examples.
+- `extra_body: BTreeMap<String, Value>` is flattened on `ResponsesRequest` and `ChatCompletionRequest`, so vendor-specific keys round-trip without schema changes. Prefer it to a typed field for a provider-specific knob. Request types do not use `deny_unknown_fields`; configuration types do. A wire field that is added gets a deserialize-then-serialize test.
+- Explicit request values win over configured defaults (`merge_chat_kwargs_gap_fill`, `native::gap_fill`). The max-token aliases (`max_tokens`, `max_output_tokens`, `max_completion_tokens`) are one setting: a request that sets any suppresses every configured alias.
+- Per-model request shaping is applied at the leaf (`finalize_request_for_backend`), keyed by the model id actually sent to the provider, so a routed or fallback target gets its own model's settings.
+- Errors are `AppError`. `AppError::internal` logs the detail and returns `internal server error`; `with_client_message` separates logged and client text; `AppError::cancelled()` (499) is for a client that hung up; upstream attempt failures carry an `UpstreamFailure` kind that the failover and routing layers read.
+- Seams are trait objects (`Arc<dyn UpstreamClient>`, `Arc<dyn SearchClient>`, `Arc<dyn DiscoverySource>`); tests inject mocks through them.
+- Server logs use `tracing`. Stdout is for `configure`, `analyze-log` and `RawOutput` only.
+- Long-running work on the request path selects on `tx.closed()` so a client hang-up cancels upstream work.
+- No blocking IO on the tokio runtime: file reads, the request log append and log cleanup use `spawn_blocking`.
+- Health and discovery timing uses `tokio::time::Instant`, so paused-clock tests can advance it.
+- In-memory state is bounded: hub budgets, the unknown-tool counter key cap, the model-fallback warning map.
 
-## Hard rules in the engine
+## Hard rules enforced in code
 
-These are intentional and load-bearing. Do not change without strong reason + matching test.
+Do not change these without a strong reason and a matching test.
 
-- **Preserve `parallel_tool_calls` for every tool type.** Explicit client values win over configured upstream defaults, including Brave Search and image-analysis turns. The gateway executes returned server-tool batches sequentially without forcing an upstream call-count limit.
-- **`WEB_SEARCH_ROUNDS_HARD_CEILING = 25`** in `engine.rs:1032`, enforced regardless of config. Defense against infinite tool loops.
-- **`OPENAI_MAX_STOP_SEQUENCES = 4`** in `chat.rs:81`. Returns 400 — do not silently truncate.
-- **`API_LOG_BODY_LIMIT_BYTES` / `API_LOG_PAYLOAD_DUMP_LIMIT_BYTES`** in `http.rs:51-52`. Don't bypass.
-- **Failover only pre-first-chunk** (`upstream.rs:407-419`). Mid-stream provider failure surfaces as error — never retry, never duplicate tokens.
-- **Routing providers are not failure fallbacks.** With explicit `upstreams`, only the selected upstream's nested `fallback_upstreams` are failover candidates. Never fail over to the next routing upstream just because the selected provider failed.
-- **Hosted `web_search` tools are stripped when `brave_api_key` is unset.** Engine also relaxes `tool_choice` to `"auto"` when the only tool was stripped. Client function tools named `web_search` retain their schemas and are returned to the client regardless of Brave configuration.
-- **Provider-side `web_search` is single-purpose.** Runtime execution supports search/query actions only; `open_page`, `find_in_page`, and unknown actions are rejected. Failed/timed-out Brave calls are injected as model-visible text so the turn can complete.
-- **Mixed provider-side and client-side tool calls are rejected.** A turn cannot hand off client tools and run Brave search in the same upstream tool-call batch (`engine.rs:1290-1357`).
-- **`response.web_search_results`** is a non-standard additive SSE event consumed only by the Anthropic converter. OpenAI clients ignore unknown events, so this stays compatible. See `engine.rs:1480-1485`.
-- **`previous_response_id` is unsupported** and must continue to return 400 from canonical lowering. Replay is internal SHA256-prefix state, not OpenAI hosted response retrieval.
-- **Inbound `Content-Encoding` is decoded in `log_api_call`.** `zstd`/`gzip`/`deflate`/`br` request bodies are decompressed BEFORE the `Json`/`Bytes` extractors run (codex-tui 0.145+ ships `Content-Encoding: zstd` via `enable_request_compression`). The `Content-Encoding` header is stripped and `Content-Length` is corrected on the rebuilt request so the upstream (which builds its own request from the parsed body) never sees a stale encoding. Unknown encodings return `415`, not a misleading 400 JSON-parse error. Bodies are fully buffered, so decode is synchronous in place (`zstd`/`flate2`/`brotli` crates) — do not add `async-compression`.
-- **`/v1/responses` also serves a WebSocket upgrade (GET).** codex-tui's `openai-beta: responses_websockets=2026-02-06` beta attempts a WS upgrade FIRST and falls back to HTTPS POST on any non-101. The handler accepts one inbound frame (text=JSON or binary=zstd-compressed JSON, the codex `enable_request_compression` path) and streams `response.*` events as text frames — the SAME `SseEvent` data the HTTP SSE path emits (via `responses_wire_event_data`), terminating on `response.completed`/`failed`/`incomplete`/`error` and closing the socket. It reuses `stream_responses_with_api_call_id` with `api_call_id=None`. A plain (non-upgrade) GET returns `426 Upgrade Required`. The WS protocol is reverse-engineered from the codex binary (the beta is undocumented) — codex's `Option<WebSocketUpgrade>`-style fallback means a wrong-but-upgrading server stops codex's fallback, so validate against a real codex session before changing the frame shape. WS turns are NOT in the FlowStore/turn-capture (those gate on POST).
-- **Image generation tools are stripped before upstream.** They remain accepted in Responses wire types but are not sent as chat tools.
-- **Request-intrinsic 4xx `{400,413,415,422}` never cools/fails over a provider.** The leaf tags these `FailoverDisposition::Terminal` (`upstream.rs` `dispatch_chat_stream`); `401/403/404/408/429`/5xx/connect/timeout keep failover + cooldown unchanged. Limitation: a request-intrinsic 400 is therefore NOT retried on a differently-capable provider — acceptable because E2b removes images before dispatch, and a non-image request-intrinsic 400 would reject identically elsewhere.
-- **No raw image reaches a non-native-vision backend.** A role-agnostic residual-image pass (`engine.rs`, after `activate_image_agent`, gated on `!backend_is_native_vision`) sweeps every `ResponseItem` (not just `role=="user"`) for `ContentItem::InputImage` (`image_url` or `file_id`) the active G4 agent left behind and either degrades it to a text placeholder (`unsupported_image_policy: placeholder`, default) or rejects the turn pre-dispatch with a 4xx (`reject`) — never forwarded raw. A degraded turn forces `request.store = false` to bypass the replay cache both ways (lookup + store), since two different images collapse to byte-identical placeholder text at the same position.
+- **Failover only before the first chunk.** A mid-stream error or timeout ends the stream with that error; nothing is retried and no token is duplicated (`FailoverUpstreamClient::stream_after_prefetch`).
+- **Routing providers are not failure fallbacks.** Only the selected provider's nested chain and its load-balance siblings are candidates.
+- **Context overflow.** The leaf shrinks `max_tokens` and retries once (`dispatch_chat_stream`, floor `min_completion_tokens`); a second overflow is `UpstreamFailure::ContextOverflow` and never fails over.
+- **Web-search round ceiling.** `WEB_SEARCH_ROUNDS_HARD_CEILING = 25` in `run_turn` caps `max_web_search_rounds`, and `0` means 25. At the limit the search tool is withdrawn and the model is asked once more to answer from the results it has; a further `web_search` call then takes the unknown-tool repair path.
+- **Unknown-tool repair.** A tool call naming a tool that was not offered is hidden from the client, the whole batch is discarded, and one repair round runs (`UNKNOWN_TOOL_REPAIR_CEILING = 1`); a repeat ends the turn with `response.failed`, code `invalid_tool_call`.
+- **Stop sequences.** More than `OPENAI_MAX_STOP_SEQUENCES = 4` is a 400 before the stream starts (`normalize_stop`); never truncate.
+- **Hosted web search.** Without `brave_api_key` the hosted tool is stripped and a `tool_choice` it left unsatisfiable is relaxed to `auto`. On Messages the hosted tool is identified by a `web_search_*` tool `type`, never by name; a client function named `web_search` stays a client tool. Chat Completions has no hosted search.
+- **Search actions.** Only search queries run; `open_page`, `find_in_page` and unknown actions fail the turn (`extract_web_search_query`). A failed or timed-out Brave call is injected as tool-result text so the turn can finish.
+- **Mixed tool batches.** A batch that mixes a server-run search with client tools fails the turn (`handle_tool_calls`). Server tool batches run sequentially in model order; `parallel_tool_calls` is passed through, never forced.
+- **Truncated tool call.** A `length` finish in the middle of a tool call drops the round's tool calls and ends the turn as incomplete.
+- **`previous_response_id`** is a 400 from lowering (`validate_request`). There is no response store, and `store: true` is never forwarded.
+- **Image generation tools** are accepted on the Responses surface and never sent upstream.
+- **Request body limits.** `log_api_call` enforces `max_request_body_bytes` on every route: on the declared `Content-Length`, on the buffered read, and on the decoded size. `Content-Encoding` `zstd`, `gzip`, `deflate` and `br` are decoded before any handler runs; an unknown coding is a 415, corrupt data a 400, oversize a 413. WebSocket request frames have the same cap.
+- **Upstream stream limits.** `max_sse_frame_bytes` caps one SSE frame on both paths. `ToolDeltaGate` caps tool-argument bytes buffered before a tool name at 256 KiB per call and 1 MiB per round.
+- **Log redaction.** Logged request bodies pass `redact_payload_secrets` and the image-URI redactor; the upstream request log redacts URIs. Any logged surface that is added must do the same. `/debug` is not a log and is not redacted.
+- **Responses WebSocket.** `GET /v1/responses` accepts one request frame (text JSON, or binary zstd JSON) and streams `response.*` events as text frames, closing after a terminal event; a GET without an upgrade is a 426. The protocol is undocumented upstream, so validate against a real codex session before changing the frame shape.
 
-## Config resolution order
+## Profile resolution
 
-Global → matched model profile templates (`extends:` in order) → matched model profile → explicit request fields. Profile-root shorthand keys merge into `upstream_chat_kwargs` via custom `Deserialize` (`config.rs:60-89`); explicit `upstream_chat_kwargs:` wrapper overrides shorthand on conflict.
+A profile is its `extends` templates merged in list order, then its own fields. Later values override earlier ones; `upstream_chat_kwargs` deep-merge; `system_prompt_prefix` values concatenate; `roles`, `capabilities` and `reasoning_effort` replace wholesale. Any key that names no typed profile field is shorthand for an `upstream_chat_kwargs` entry; an explicit `upstream_chat_kwargs` entry wins over the shorthand, and a key within edit distance 2 of a typed field is a parse error.
 
-Profiles are considered against the resolved catalog model, the configured upstream-model remap target, and the original request model, de-duplicated in that order. For kwargs, later matches override earlier matches, so request-model profile settings beat backend-model profile settings on conflict. For `system_prompt_prefix`, global prefix is prepended and the most specific matched profile prefix is appended before request `instructions`.
+Which profile applies depends on the attribute:
 
-`upstreams: [...]` switches the app to model-routing mode. `/v1/models` exposes the ordered union of primary upstream model catalogs plus fallback `exposed_model` aliases. Exact model id wins; normalized alias routing uses `canonical_model_key` and only succeeds when it maps to one unique id. Blank/missing/unavailable/ambiguous models default to the first model in the first non-empty provider catalog.
+- `upstream_model`: the profile named after the request model (`Config::resolve_upstream_model`).
+- `system_prompt_prefix`, `roles`: the profiles matching the request model, the configured rewrite target and the resolved model; the request-model profile wins (`model_profiles_for_resolved_model`). The global prefix precedes the profile prefix.
+- `upstream_chat_kwargs`, `template_family`, `reasoning_effort`, `reasoning_effort_map`: the profile for the model id sent to the provider (`policy_for_model`): exact name, else the one profile with the same canonical key.
+- `capabilities`: the profile named after the listed model id, else the first profile whose `upstream_model` is that id.
 
-`strict_routing: true` disables global and nested fallback providers (including
-their exposed aliases), canonical-key model guessing, and unknown-model defaulting.
-Nonblank names require exact catalog IDs, exact named profile aliases, or configured
-model routes; invalid names return 400. Blank/missing names still select the first
-model in the first non-empty primary catalog. Global and `"*"` profile model rewrites
-are ignored in strict mode; named profile aliases, model routes, and per-provider
-model rewrites remain available. Strict validation also covers `/v1/completions`.
+The `*` profile applies only when no named profile matches; a matching profile that leaves an attribute unset falls through to the global value, not to `*`. Chat kwargs layer as request over provider `upstream_chat_kwargs` over profile over global.
 
 ## Testing
 
-- Integration tests: `tests/gateway.rs` (one file, ~5700 lines, 79 `#[tokio::test]` functions). Use `MockUpstream` (`tests/gateway.rs:51-99`) for in-process gateway tests, `MockSearch` for Brave behavior, `PendingChunkUpstream` for cancellation, or wiremock for HTTP-level routing/failover/proxy behavior.
-- Prefer adding to `tests/gateway.rs` over creating new test files unless the new file is a focused topic suite.
-- Streaming tests: collect SSE events into a `Vec<SseEvent>` and assert on the sequence, not on timing.
-- Replay tests must hash the same `(model, instructions, items)` tuple as `replay::hash_visible_history` — keep them in sync.
-- Adapter tests should include both streaming and non-streaming collectors when converter behavior changes.
+- Unit tests sit next to the code in `#[cfg(test)]` modules. Integration tests are topic-focused files under `tests/`; each compiles as its own crate and shares mocks, chunk builders and SSE collectors from `tests/common/`. Add a test to the file for its topic, and add shared helpers to `tests/common/` instead of copying them.
+- Two styles of upstream double exist. In-process mocks implementing `UpstreamClient` and `SearchClient` drive a `Gateway` directly and suit engine, adapter and tool-loop behavior. `wiremock` servers behind the real `ReqwestUpstreamClient` suit anything about the wire: routing, fallback, health, native forwarding, headers, timeouts.
+- Mock streams should end the way real upstreams do, with a final chunk carrying a `finish_reason`; a test of a stream that ends without one should say so.
+- Streaming tests collect events and assert on the sequence, never on timing. Health, probing and keep-alive tests use tokio's paused clock.
+- Converter changes need both the streaming and the collected (non-streaming) path covered. Anthropic stream shape is checked with `adapters::responses_to_anthropic::conformance::{assert_stream_conformant, assert_sse_conformant}`.
+- Tests must not read the developer's real configuration: build a `Config` in code or load an explicit temporary path.
 
-## Don'ts
+## Gotchas
 
-- Don't add direct converter between two non-canonical shapes — go through Responses.
-- Don't add a typed field for a provider-specific knob if `extra_body` works.
-- Don't bypass `redact_payload_secrets` in `http.rs` when adding new logged surfaces.
-- Don't introduce blocking IO on the tokio runtime. Upstream request log uses `spawn_blocking` for a reason.
-- Don't silence cancellation. Every long-running task in `run_turn` selects on `tx.closed()` so client hang-up cancels upstream work — preserve that pattern.
-- Don't lower the hard ceilings listed above.
-- Don't leak server-side Brave search internals into Chat Completions output. Chat hides `web_search_call`; Anthropic gets `server_tool_use` + `web_search_tool_result` from `response.web_search_results`.
-- Don't add CI/CD or new top-level files without checking with the user first.
-- Don't store the dashboard auth TOKEN/SESSION_KEY in the persisted `Config` struct (it's `#[derive(Debug, Clone)]` — secrets would leak) — read them env-only in the dashboard auth layer.
-- Don't retain `Bytes` slices of the 256 MiB middleware body buffer in the dashboard FlowStore — copy via the capped/redacting streaming serializer (a slice keeps the whole backing allocation alive).
-- Don't put dashboard snapshot bodies on historical snapshots — snapshots hold body-free `SnapshotFlowSummary` only (body retention on snapshots recreates a 135 GiB worst case).
-- Don't drive a single global `seq` watermark across monitor/flow/metrics/topology — use per-domain `{domain, seq}` cursors (a global watermark discards valid lower-numbered sibling frames).
-
-## Quick gotchas
-
-- `flatten_content` defaults to `true` — multimodal text-only content gets flattened to bare string before going upstream. Some providers expect arrays; the option is configurable.
-- `OPENAI_API_KEY` is a fallback upstream key when `upstream_api_key` is unset.
-- Chat and Anthropic ingress set canonical `store=false`; raw Responses defaults to `store=true`, enabling replay unless the caller disables it.
-- `/v1/messages` has HEAD/OPTIONS probe routes returning `204` with `Allow: POST, HEAD, OPTIONS`.
-- `/v1/models` is reshaped to Anthropic-style pagination when `anthropic-version` or `anthropic-beta` is present; OpenAI-style responses can preserve upstream `ETag`, Anthropic-shaped responses do not.
-- `/health` returns `{"status":"healthy"}` and `/` returns `{"status":"ok"}`. There is no `/healthz` route.
-- `/v1/completions` is a raw upstream proxy with header filtering. In routing mode it resolves the request body `model`, including exposed fallback aliases.
-- `MonitorHub::disabled()` is a no-op used when `--with-debug-ui` is off — production has zero monitor overhead, don't add unconditional broadcast sends.
-- Model catalogs used for inference have a one-second TTL (`upstream::MODEL_CATALOG_TTL`). In routing mode, `Gateway` reads the routing client's catalog without a second TTL; single/failover mode caches in `Gateway`. `GET /v1/models` always fetches fresh data and updates inference's catalog. Refresh is on access, and upstream request latency is additional. Cache timestamps use `tokio::time::Instant` so tests can advance time deterministically.
-- `RawOutput` writes every SSE event whose name ends with `.delta` and has a string `delta`, including reasoning/refusal/tool-argument deltas; raw mode suppresses tracing output to keep stdout clean.
-- Anthropic `/v1/messages` stream-shape invariants (one terminal `message_delta`, signed `thinking` blocks, etc.) are asserted by `src/adapters/responses_to_anthropic/conformance.rs` — `pub`, not `#[cfg(test)]`, so integration crates reach it at `llmconduit::adapters::responses_to_anthropic::conformance::{assert_stream_conformant, assert_sse_conformant, Surface}`. A `thinking` block's `signature_delta` is the real upstream one when present, else a synthetic `llmconduit-synthetic-v1:<sha256>` marker (`SYNTHETIC_SIGNATURE_PREFIX`, `models/anthropic.rs`) — stripped on Anthropic ingress (`anthropic_to_responses.rs`) so a client echo-back is never replayed upstream as a genuine signature.
-- Dashboard (T13): `/v1/completions` is a raw passthrough and is NOT instrumented by the FlowStore on purpose (it bypasses the engine); the FlowStore whitelist is `/v1/responses`,`/v1/messages`,`/v1/chat/completions` only.
-- Dashboard (gap 04): the flow `client_label`/`client_source` (key-hash `key-<hex>` / configured-id / UA fallback) is derived in `log_api_call` at the PRE-redaction seam — the only point the raw key is readable; it is SHA-256-hashed in-place and never stored. The optional caller-id header NAME is read env-only via `LLMCONDUIT_DASHBOARD_CLIENT_HEADER` (e.g. `x-client-id`), never on the persisted `Config` (the header name is non-secret; only the key VALUE is). If that configured header NAME is itself a sensitive key carrier (per `redaction::is_sensitive_payload_key`, e.g. `api-key`/`authorization`), its value is HASHED like any key — never emitted verbatim — and suppressed if it carries no usable key; the key-candidate order is bearer → `x-api-key` → sensitive-configured-header, each trimmed/skipped-if-blank before fallback.
-- `LLMCONDUIT_BUILD_DASHBOARD` is a BUILD-time env var (build.rs runs `npm run build` + embeds via `include_dir!`); without it `cargo build` still succeeds on a node-less host (a stub shell is embedded). Docker builds the frontend in a separate Node stage and passes its output through the mutually exclusive `LLMCONDUIT_DASHBOARD_DIST` build-time path, keeping Node out of the final image. Runtime gating is the existing `--with-debug-ui`.
-- The dashboard WS envelope is BATCHED `DashboardFrame{domain,seq,batch:Vec<payload>}` (one per `DebugUpdate`, seq = `DebugUpdate.sequence`) — `/debug/ws` keeps the BARE `DebugWsMessage` contract untouched. Don't add per-frame seq to `DebugWsMessage`.
-- Durable turn capture (F1): `turn_capture_dir` arms an opt-in, on-disk, per-turn diagnostic on its OWN gate — INDEPENDENT of `--with-debug-ui` — over the SAME `/v1/responses`,`/v1/messages`,`/v1/chat/completions` whitelist. It is a REDACTED, BOUNDED-MEMORY surface: request bodies route through the SAME secret + image-URI redactors as the `body_payload` log (a new logged surface must not bypass `redact_payload_secrets` — line 137), and each section (`inbound_request`/`upstream_request`/`upstream_response`/`served_response`) STREAMS to a per-turn temp file under `<turn_capture_dir>/.work/<api_call_id>/` (never a full body in RAM, never a `Bytes` slice of the 256 MiB middleware buffer — line 144). At the both-`done` barrier (engine terminal + served-body tee) the sections assemble by streaming-escape into an ATOMIC single JSON `<turn_capture_dir>/<api_call_id>.json` (tmp → fsync → rename), keyed by `api_call_id`, then the `.work/<id>/` dir is best-effort deleted. Age-rotated via `debug_log_max_age_hours` — `debug_log_dirs()` includes `turn_capture_dir`, so `log_rotation::cleanup_dump_files` prunes the `<id>.json` and `cleanup_orphan_work_dirs` sweeps crash-orphaned `.work/<id>/` in the same startup pass. `served_response`/`upstream_response` are raw model OUTPUT (streamed, not secret-scanned beyond image-URI redaction on the failed-body path). The disabled sink (no `turn_capture_dir`) is a zero-op — no thread, no allocation, no fs.
-- Dashboard (gap 05): upstream RESPONSE/ERROR-body capture is a SEPARATE opt-in gate from the debug UI — `LLMCONDUIT_DASHBOARD_CAPTURE_UPSTREAM_RESPONSE=1/true/yes` (env-only, never on `Config`); `--with-debug-ui` alone arms only REQUEST capture. The body lands on the LIVE `FlowRecord.upstream_response` only (`UpstreamResponseBody{bytes,truncated}`), NEVER on `SnapshotFlowSummary` (body-free invariant). It reflects the TURN's FINAL ATTEMPT's outcome: the failover loop (and the bare-leaf dispatch) CLEARS the staged body at the START of EACH attempt (`clear_pending_response_body`, the SAME per-attempt reset seam as `arm_attempt_header_byte`); an HTTP-status failure then STAGES its body on the shared `ServingToken` (`set_pending_response_body`, last-writer-wins within one attempt) at `dispatch_chat_stream`'s terminal-error sites via `capture_response_body` (the SAME capped/redacting `capture_capped_redacted` path — copies the already-read error `String`, never slices the 256 MiB buffer; `truncated = raw.len() > BODY_CAP`); a provider that SERVES the turn also clears it (serve-success seam); and the L1 `TelemetryGuard` commits the token's pending body to the record at finalize. So whatever sits on the token at finalize is the FINAL attempt's: A 500 → B 200 ⇒ `None`; A 500 → B 503 ⇒ B's body; A 500 → B connect/timeout/no-first-chunk (a body-less failure that never re-stages) ⇒ `None`. An empty/non-JSON upstream body is recorded as the `[redacted: unparseable body N bytes]` marker (`Some`), distinct from `None` (capture off / no body / a final body-less failure / a later provider served). Projected onto the LIVE `/dashboard/api/flows/:id` detail as the optional `FlowDetailBody.upstream_response = {body, truncated}` (parsed; absent when the record field is `None`) — kept OFF `FlowRow` list rows + snapshot summaries. `/v1/completions` still uninstrumented.
-- Dashboard metrics tiles are built by ONE function: the live WS `metric_tick`/initial-snapshot AND the REST `/metrics` all go through `dashboard_api::metrics_body` (pass the live `active_stream_count` + `gateway.price_table()`). Don't add a second tile builder. Each `MetricWindow` carries `samples` (terminal-flow count) — the don't-lie-with-zeros signal: `samples == 0` ⇒ frontend renders latency/tok-s/cost/err% as `—` (unavailable), while `req/s`/`active_streams` stay numeric.
-- Dashboard (gap 10b): the gap-02/03 spine fields (`PhaseTimings` flattened siblings + `attempts[]` + `first_upstream_byte_ms`) are projected onto the frontend-CONSUMED wire DTOs — `FlowRow` (`/flows` + `/snapshot`, via `from_record`/`from_summary`), `FlowDetailBody` (`/flows/:id`), and the live WS `DashboardPayload::FlowStatus` (`flow_status_payload`) — additive, `skip_serializing_if` so an unmeasured phase/attempt is ABSENT (never `0`). When adding a field to the internal `FlowRecord`/`SnapshotFlowSummary`, remember it does NOT reach the React app until you also project it onto these three consumed DTOs.
-- Dashboard (gap 12): per-provider latency (p50/p95/p99) + error distribution is aggregated in `MetricsLayer` off the EVICT-SAFE terminal `attempts[]` (`TerminalMetricsInputs.attempts`, fed at `MetricsLayer::record_terminal`'s trailing `attempts` arg) — NOT a `FlowStore` read — so a FAILED PRIMARY is counted toward its provider even if the record was evicted before finalize. It REUSES the global 30-bucket `Histogram` + window-ring/slot/eviction (no second percentile impl); per-provider memory is bounded BOTH at `MAX_TRACKED_PROVIDERS=64` per slot AND at the aggregate-union (rotating-alias defense), overflow folding into the fixed `__other__` key; error keys are the bounded gap-03 `AttemptErrorClass` taxonomy. Exposed additively as `TopologyNode.per_provider: Option<ProviderLatency>` on the REST `/topology` + `/snapshot` node ONLY (built by `from_health_with_metrics` off the m1 window) — the LIVE WS `topology_frame`/`topology_snapshot` carry `None` (they don't join metrics, like their `0.0` edges), so a per-provider tile that must refresh live reads the REST/snapshot path, not the WS topology frame. Absent ⇒ zero in-window samples (don't-lie-with-zeros, renders `—`); a present tile is always `data_quality:"derived"` with `samples>=1`.
-- Dashboard (gap 14): the FRONTEND failure taxonomy is PURE (`components/FlowTable/failureTaxonomy.ts` DOM-free model + `FailureTaxonomy.tsx` aggregate panel mounted above `FlowTable` in `FlowsView`; the enriched `FlowDetail` `ErrorTab`). `failureTaxonomy(rows)` groups OBSERVED flows by `<provider>|<model>` × failure REASON — ALWAYS a BOUNDED key (the LAST failed attempt's gap-03 `error_class` FIRST → a WHITELISTED `TerminalReason` code (`stop`/`length`/`tool_calls`/`content_filter`/`other`) → `__unclassified__`; a FREE-FORM `terminal_reason` is NEVER a group key — the `finalize` seam stamps arbitrary capped-but-unbounded strings, so keying on them blows up cardinality + breaks gap-03's bounded taxonomy) — with a DERIVED error rate. It reads the SAME `useFlowRows(filters)` population as the table (no extra fetch — reuse it for gap-16 control-room failure tiles directly). The panel ALWAYS renders: a zero-sample window is an EXPLICIT `unavailable` `—` (NOT hidden, NOT `0%`). The captured upstream error BODY shown in the `ErrorTab` is the gap-05 `FlowDetailBody.upstream_response` (LIVE `/flows/:id` ONLY — read via `frozenDetail`, live-detail only). The ErrorTab's "No error." empty state depends ONLY on `!isError` (`isError = status==='failed' || monitor joinError`): a GENUINE error/failed flow NEVER reads "No error." — independent of `seeking`/capture suppression — it ALWAYS renders an explicit capture state (captured body `measured`; live capture-disabled `unavailable`; or, while SEEKING a historical flow where the live body is suppressed, a DISTINCT historical `unavailable` state "capture unavailable on historical view — live-only"). A benign completed `terminal_reason` shows the reason but no capture block; a clean success reads "No error.". The TS `FlowDetail.upstream_response` + `isFlowUpstreamResponse` guard mirror the existing Rust DTO — no backend change was needed (the projection already existed). `ui/Panel.tsx` now forwards arbitrary `<div>` props (`data-testid`/`data-*`/`aria-*`) to its root (were silently dropped) — tag panel surfaces directly, don't wrap.
-- Dashboard (gap 13): the FRONTEND per-provider tile (`components/viz/providerLatency.ts` pure model + `ProviderLatencyTile.tsx`, mounted in `CooldownTooltip` replacing the old global p99; `RadialTopology` node sizing/error-ring via `providerNodeEmphasis`) reads the gap-12 `TopologyNode.per_provider` from the REST `/topology` (live) / `/snapshot`-node (seek) path — NEVER the live WS `topology_update` frame (which carries `per_provider` ABSENT). `useTopologyQuery` returns a `perProviderById` map derived off the LIVE REST `data` (the stable source — a WS `topology_update` re-seeds `topologyNodes` via `setTopology` with `per_provider` ABSENT, clobbering the store node's copy); `TopologyView` resolves a node's metrics as `perProviderById[id] ?? storeNode.per_provider` (REST live → frozen-snapshot node while seeking, which the `/snapshot` reshape populates). When a future surface (e.g. gap 16 control-room provider tiles) needs per-provider data, reuse THIS read pattern — adding `per_provider` to the WS frame would be a NEW backend gap. The mock attaches `per_provider` on the REST/snapshot nodes but STRIPS it on the WS `topologyFrame` (mirrors Rust `from_health`), so e2e/tests prove the REST-path read.
-- Dashboard (gap 16): the control-room OVERVIEW is the 5th hash route `#/overview` (`views/overview/OverviewView.tsx`) — a THIN composer that COMPOSES the gap-01–15 surfaces; it adds NO backend seam and re-fetches nothing. Routing slots in via `router/useHashRoute.ts` (`RouteName`/`ROUTES`), `views/registry.ts`, `NavTabs.tsx` LABELS, and the e2e `harness.ts` `VIEWS` (so the per-view screenshot loop covers it — its `overview-chromium-linux.png` baseline is a real view baseline). NEW pure model `views/overview/overviewModel.ts` (DOM-free, sibling of `failureTaxonomy.ts`): `topByVolume`/`topByCost(rows, 'model'|'provider')` (cost inherits the WEAKEST `cost_confidence` of contributing PRICED flows — mixed confident+estimated ⇒ estimated, never upgraded; no priced flow ⇒ `—`, never `$0.00`; `topByCost` ranks only priced groups) + `tokenMix(rows)` (unreported optional cached/reasoning ⇒ `—`, never a fabricated `0`). WIRE SOURCE (the recurring trap — honored): per-provider latency/error tiles read the gap-12 `ProviderLatency` from the REST `/topology`+`/snapshot` node via the gap-13 pattern `useTopologyQuery().perProviderById ?? storeNode.per_provider` (NEVER the WS `topology_update` frame, which carries `per_provider` absent — deriving from flows would hide failed primaries); all flow-row tiles (volume/cost/failures via gap-14 `failureTaxonomy`, clients via gap-15 `clientRollup`, context via gap-09 `aggregateContextPressure`, token-mix) read the `useFlowRows(filters)` FLOW-LIST population (NOT the live `flow_status` frame); the headline echoes the live `metrics` store (gap-01 tile) + a LIVE-only `$/min` `useMetricStream` trend. The flow filter applies, so a topology/sankey/client cross-link re-scopes the WHOLE overview. Every tile is DQ-tagged + don't-lie-with-zeros (empty window ⇒ `—` empty-state, not an all-`0` board). When a future overview tile needs per-provider data, REUSE the gap-13 REST-path read — adding `per_provider` to the WS frame would be a NEW backend gap.
-- Dashboard (gap 15): the FRONTEND client/key attribution is PURE (`components/FlowTable/clientAttribution.ts` DOM-free model — `clientCell(flow)` + `clientRollup(rows)`; `ClientRollup.tsx` collapsible "by client" panel under `FlowTable`; the CLIENT column cell in `FlowTable.tsx`). It consumes the gap-04 `client_label`/`client_source` which are on the wire-facing `FlowRow` (`/flows` + `/snapshot`, projected by `dashboard_api::from_record`/`from_summary`) ONLY — NOT on the live WS `FlowStatus` (`flow_status_payload`) or `FlowDetailBody`. So a surface needing client attribution must read the FLOW-LIST population (the store seeds it from the WS snapshot + the REST `/flows` query via `useFlowRows`), NOT the live `flow_status` frame; the gap-16 control-room "top clients" tiles can reuse `clientRollup(rows)` directly off `useFlowRows(filters)` (no fetch). Source-STRENGTH is the DQ rule: `key_hash`/`configured_header` ⇒ strong/`measured`; `user_agent` ⇒ weak/`derived` (rendered visibly weaker + an amber `ua` badge — NEVER a confirmed identity); ABSENT ⇒ `—`/`unavailable` (don't-lie-with-zeros). The shown label is the gap-04 one-way `key-<hex>` HASH (or configured-id / UA) — NEVER a raw key (gap 04 hashes it in place pre-redaction); showing the hash to the auth-gated operator is the INTENDED diagnostic purpose, not a leak. `patchFlowStatus` (dashboardStore) now CARRIES `client_label`/`client_source` from the prior row — the live `flow_status` frame omits them (gate-F field), and rebuilding the row fresh would otherwise DROP the snapshot-seeded attribution. A `client` facet was added to `FlowFilters`/`flowFilterStore` (`setClient`) + the `FilterBar` (a client chip group); `useFlowRows` exposes distinct `clients[]`. The mock seeds attribution on the flows (api_006 deliberately ABSENT ⇒ the `—`/unattributed path).
+- `flatten_content` defaults to `true`: a message whose content array holds only text parts is sent upstream as one string.
+- The engine clamps an unmapped reasoning effort to `none`, `low` or `high` (`clamp_reasoning_effort`); a profile with a typed `reasoning_effort` block passes unmapped levels through instead.
+- The paths differ in small ways: template-family kwargs (`kimi`, `deepseek`) are detected from the model id on the engine path but applied on the native chat path only when `template_family` is configured, and Anthropic `top_k` is a 400 on the engine path but forwarded on the native path.
+- `OPENAI_API_KEY` is a fallback for `upstream_api_key` only when neither the file nor `LLMCONDUIT_UPSTREAM_API_KEY` sets one.
+- Environment overrides and `--model-route` specs are re-applied on every reload. A reload that changes `bind_addr` or `debug_log_max_age_hours` is rejected as a whole. `.toml` config files are read-only; `configure` writes YAML and refuses a `.toml` path.
+- `/v1/models` is reshaped to the Anthropic list format when the request carries `anthropic-version` or `anthropic-beta`. The upstream `ETag` is returned only when the body is one upstream's list, unreshaped and unfiltered.
+- `/health` returns `{"status":"healthy"}` and `/` returns `{"status":"ok"}`; there is no `/healthz`. `/v1/messages` answers `HEAD` and `OPTIONS` with `204` and `Allow: POST, HEAD, OPTIONS`.
+- Responses on the three surfaces carry `x-llmconduit-model` (the served model) and, when it differs, `x-llmconduit-requested`; error responses the gateway generates itself carry neither.
+- Model routes and discovered upstreams write the top-level `upstream_request_log_path`. Log cleanup runs once at startup and removes only top-level `*.json` and `*.ndjson` files in the request-log directories.
+- `count_tokens` on the engine path calls the upstream's `/tokenize` at the server root; an endpoint that answers 404 or 405 is remembered as having none until it next becomes unreachable.
+- A `thinking` block without an upstream signature gets a synthetic `llmconduit-synthetic-v1:` signature (`SYNTHETIC_SIGNATURE_PREFIX`), which is stripped again on Anthropic ingress.
+- `response.web_search_results` is a non-standard internal event read only by the Anthropic converter; `estimated_input_tokens` on `response.created` is internal too and is stripped by `responses_wire_event_data`.
+- Don't add CI or new top-level files without checking with the user.

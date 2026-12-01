@@ -1,289 +1,492 @@
 # llmconduit
 
-LLM API gateway for local and OpenAI-compatible chat-completions backends.
+llmconduit is a personal gateway in front of self-hosted model servers. One process serves three
+client protocols and dispatches each request to the model server that has the requested model:
 
-It accepts OpenAI Responses, OpenAI Chat Completions, and Anthropic Messages
-requests, normalizes them, and forwards them to an upstream
-`/v1/chat/completions` server. It can also run server-side tools such as Brave
-Search.
+- **Anthropic Messages** (`/v1/messages`), the protocol Claude Code speaks.
+- **OpenAI Responses** (`/v1/responses`, over HTTP and WebSocket), the protocol codex speaks.
+- **OpenAI Chat Completions** (`/v1/chat/completions`).
 
-Chat Completions function tools are executed by the client, including a function
-named `web_search`. Hosted Brave Search uses the Responses `web_search` tool or
-Anthropic's typed web-search tool.
+A model server that implements the client's protocol itself, such as Flare, can be declared as
+such (`native_apis`) and then receives the request unchanged apart from a few gateway-owned
+fields. Any other OpenAI-compatible `/v1/chat/completions` server (vLLM, SGLang) is served by
+converting the request to chat completions and the response back.
 
-![Architecture: clients (Claude Code via Anthropic Messages, Codex/OpenAI via Responses, OpenAI chat clients) route through the HTTP router and adapters into the gateway engine, which applies per-profile shaping (roles, reasoning_effort, capabilities, parallel_tool_calls) and runs server-side tools, then forwards to OpenAI-compatible upstreams (vLLM, OpenRouter) via the upstream client with routing, failover, and cooldown; config.yaml supplies profiles and upstreams.](architecture.svg)
+The gateway also provides model routing across several servers, fallback chains, load balancing,
+per-model request defaults, server-side web search through Brave, configuration reload without a
+restart, automatic discovery of Flare servers on the local network, and a live request inspector
+at `/debug`.
 
-## Build
+**The gateway has no authentication on any route, including `/debug`, and does not terminate
+TLS.** It is built for one person on a trusted network. Access control is the bind address and
+network placement: the default bind address is loopback, and binding anything wider exposes every
+route to every host that can reach the port.
+
+![llmconduit architecture: clients reach the three protocol surfaces through a middleware; a path decision sends each request to native forwarding or to the engine path; both dispatch through the upstream layer, which holds routing, endpoint health and discovery, to the model servers; the engine also calls Brave Search; both paths report to the debug hub.](architecture.svg)
+
+## Quick start
 
 ```bash
 cargo build --release
+./target/release/llmconduit configure     # asks for the bind address, the upstream URL and keys
+./target/release/llmconduit start
 ```
 
-## Configure
+With no configuration file the gateway listens on `127.0.0.1:4000` and uses
+`http://127.0.0.1:8000/v1` as its upstream. Check it:
 
 ```bash
-./target/release/llmconduit configure
+curl http://127.0.0.1:4000/v1/models
+curl http://127.0.0.1:4000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hello"}]}'
 ```
 
-The default config path is:
+A request without a `model` is served by the first model the upstream lists.
+
+Point clients at the gateway instead of the model server. OpenAI-style clients take the base URL
+`http://127.0.0.1:4000/v1`. Anthropic-style clients take `http://127.0.0.1:4000` and append
+`/v1/messages` themselves. Any API key the client sends is ignored and never forwarded.
+
+## Command line
 
 ```text
-~/.config/llmconduit/config.yaml
+llmconduit [--with-debug-ui] [COMMAND]
 ```
 
-Configuration is loaded at startup. Restart llmconduit after editing the file.
+Running without a command is `start` with the default configuration path.
 
-Minimal config:
+| Command | Purpose |
+|-|-|
+| `start` | Serve. |
+| `configure` | Prompt for the common settings and write them to the configuration file. |
+| `analyze-log` | Report how stable the prefix of consecutive upstream requests is. See [Logging](#logging). |
+
+| Flag | Applies to | Meaning |
+|-|-|-|
+| `--with-debug-ui` | all | Serve the request inspector at `/debug`. See [`/debug`](#debug). |
+| `--config <PATH>` | all commands | Configuration file to use instead of the default path. |
+| `--raw` | `start` | Write model output text to stdout as it streams, for requests on the engine path. Log output is discarded in this mode. |
+| `--model-route <NAME=URL[,UPSTREAM_MODEL]>` | `start` | Add a model route; repeatable. `NAME` may be a glob. A route given here replaces a file route of the same name. |
+| `--path <PATH>` | `analyze-log` | Request log to read instead of `upstream_request_log_path`. |
+| `--pairs <N>` | `analyze-log` | Number of consecutive request pairs to report. Default `10`. |
+| `--version` | | Print the version, the git commit it was built from and the build time. |
+
+`configure` asks for the bind address, the upstream URL and key, an upstream model override, the
+request log path, extra upstream chat kwargs, and the Brave settings and request timeout. It keeps
+every other setting of an existing file, writes YAML with mode `0600`, and refuses a `.toml`
+path. The file is rewritten from the parsed values, so comments in it are not preserved.
+
+On SIGINT or SIGTERM the gateway stops accepting connections and lets requests in flight finish
+for up to 30 seconds before it exits.
+
+## Configuration
+
+The configuration file is `llmconduit/config.yaml` in the platform configuration directory:
+`~/.config/llmconduit/config.yaml` on Linux, or under `$XDG_CONFIG_HOME` when that is set. A
+missing file means all defaults. A path ending in `.toml` is parsed as TOML with the same keys;
+every other path is parsed as YAML.
+
+**Unknown keys are rejected.** A key that names no setting, at the top level or inside an
+upstream, a fallback upstream, a model-route table or the `discovery` table, is a startup error
+that names the key. A model profile is the one place where other keys are accepted (see
+[Model profiles](#model-profiles)).
+
+Settings are resolved in this order, later sources winning: built-in defaults, the file,
+environment variables, `--model-route` flags.
+
+### Reload
+
+The file is read every 500 ms. New contents are applied once two consecutive reads agree, so a
+half-written save is never applied. Each request runs entirely on the configuration that was
+active when it arrived; requests in flight finish on it. A successful reload logs
+`configuration reloaded`.
+
+- An empty, unreadable, deleted or invalid file leaves the active configuration in place and logs
+  a warning. Fixing the file applies it.
+- A reload that changes `bind_addr` or `debug_log_max_age_hours` is rejected as a whole; those two
+  need a restart. Command-line flags are fixed for the life of the process.
+- Environment variables and `--model-route` flags are applied again on every reload.
+- Upstream health state and the `/debug` history survive a reload.
+
+### Server
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `bind_addr` | socket address | `127.0.0.1:4000` | Address and port to listen on. |
+| `max_request_body_bytes` | integer | `10485760` (10 MiB) | Largest accepted request body, after decompression. Larger bodies get HTTP 413. Also bounds one WebSocket request frame. Minimum 1024. |
+| `request_timeout_secs` | integer | `60` | Longest wait for an upstream's response headers, for its first chunk, and between two chunks of a stream. Also bounds one Brave search. A forwarded non-streaming request is not bounded by it. |
+| `connect_timeout_secs` | integer | `10` | Longest wait to establish a connection to an upstream or to Brave. |
+
+### Upstream
+
+These keys describe the single top-level upstream. It serves requests when `upstreams` is empty.
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `upstream_base_url` | URL | `http://127.0.0.1:8000/v1` | Base URL of the model server's OpenAI-compatible API. |
+| `upstream_api_key` | string | unset | Sent to the upstream as a bearer token. |
+| `upstream_model` | string | unset | Model id sent upstream in place of whatever the client names, unless a profile named after the client's model sets its own. Ignored under `strict_routing`. |
+| `native_apis` | list of `chat`, `responses`, `messages` | `[]` | Client protocols this upstream serves itself. See [Native forwarding](#native-forwarding). |
+| `fallback_upstreams` | list | `[]` | Upstreams tried, in order, when the top-level upstream fails before its first chunk. See [Fallback upstream entries](#fallback-upstream-entries). |
+| `upstream_request_log_path` | path | unset | Append every request body sent upstream to this JSONL file. See [Logging](#logging). |
+
+### Topology
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `upstreams` | list | `[]` | Model servers to route between by model id. See [Upstream entries](#upstream-entries). When the list is non-empty, the top-level upstream and the top-level `fallback_upstreams` are not used. |
+| `model_routes` | map | `{}` | Request-model names or globs that go to their own upstream. See [Model route entries](#model-route-entries) and [Model routes](#model-routes). |
+| `strict_routing` | boolean | `false` | Require exact model ids and disable every fallback. See [Strict routing](#strict-routing). |
+| `upstream_probe_interval_secs` | integer | `5` | Seconds between background `/models` probes of each upstream. Values below 1 are treated as 1. See [Upstream health](#upstream-health). |
+| `discovery` | table | off | Discovery of Flare servers. See [Discovery](#discovery-of-flare-servers). |
+
+#### Upstream entries
+
+Each entry of `upstreams` accepts:
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `upstream_base_url` | URL | required | Base URL of the server. |
+| `name` | string | `upstream-N` | Name used in logs and error messages. `N` is the 1-based position. |
+| `upstream_api_key` | string | unset | Bearer token for this server. |
+| `upstream_model` | string | unset | Pin the entry to one model: it lists only that model and every request sent to it carries that id. |
+| `load_balance_group` | string | unset | Entries with the same group name share requests for the model ids they have in common. |
+| `native_apis` | list | `[]` | Client protocols this server serves itself. |
+| `upstream_chat_kwargs` | map | `{}` | Request defaults applied only when this entry serves the request. |
+| `upstream_request_log_path` | path | unset | Request log for this entry. |
+| `fallback_upstreams` | list | `[]` | Fallbacks of this entry only. |
+
+#### Fallback upstream entries
+
+Each entry of a `fallback_upstreams` list, top-level or nested in an upstream, accepts:
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `upstream_base_url` | URL | required | Base URL of the fallback server. |
+| `name` | string | `fallback-N` | Name used in logs and error messages. |
+| `upstream_api_key` | string | unset | Bearer token for this server. |
+| `upstream_model` | string | unset | Model id sent to the fallback. Unset keeps the id the request was routed with. |
+| `exposed_model` | string | unset | Lists this fallback in `/v1/models` under an alias and sends requests for the alias straight to it. Takes effect only in a configuration with `upstreams` or `model_routes`. |
+| `native_apis` | list | `[]` | Client protocols this server serves itself. |
+| `upstream_chat_kwargs` | map | `{}` | Request defaults applied only when this fallback serves the request. |
+| `upstream_request_log_path` | path | unset | Request log for this fallback. |
+
+#### Model route entries
+
+`model_routes` maps a request-model name to an upstream. The value is a URL, or a table:
+
+| Key | Alias | Meaning |
+|-|-|-|
+| `upstream_base_url` | `url` | Base URL of the route's upstream. Required. |
+| `upstream_model` | `model` | Model id sent to it. Unset sends the client's name. |
+| `api_key` | | Bearer token for it. A route never uses `upstream_api_key`. |
+| `native_apis` | | Client protocols it serves itself. |
+
+### Request shaping
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `system_prompt_prefix` | string | unset | Text placed before the system prompt of every request. |
+| `upstream_chat_kwargs` | map | `{}` | Default request fields for every upstream request, for example `temperature` or `chat_template_kwargs`. A value the client sends wins. |
+| `model_profiles` | map | `{}` | Per-model settings, keyed by model name. See [Model profiles](#model-profiles). |
+| `model_profile_templates` | map | `{}` | Named groups of profile settings that profiles pull in with `extends`. |
+| `template_family` | `kimi` or `deepseek` | unset | Chat-template family to assume for every model. Any other value is ignored. See [Template family](#template-family). |
+| `flatten_content` | boolean | `true` | Send a message whose content is a list of text parts as one string. |
+| `min_completion_tokens` | integer | `4096` | Lowest output-token budget the gateway will reduce a request to when it retries after a context-window overflow. Minimum 1. |
+
+### Web search
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `brave_api_key` | string | unset | Brave Search API key. Setting it enables server-side web search. |
+| `brave_base_url` | URL | `https://api.search.brave.com/res/v1` | Brave API endpoint. |
+| `brave_max_results` | integer | `5` | Results requested per search. |
+| `max_web_search_rounds` | integer | `5` | Search rounds one request may run. `0` and every value above 25 mean 25. |
+
+### Limits and logging
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `max_sse_frame_bytes` | integer | `8388608` (8 MiB) | Largest single event an upstream stream may carry. A larger or unterminated event ends the stream with an error. Minimum 1024. |
+| `debug_log_max_age_hours` | integer | unset | At startup, delete old dump files from the request-log directories. See [Logging](#logging). Unset or `0` disables it. |
+
+### Discovery table
+
+| Key | Type | Default | Meaning |
+|-|-|-|-|
+| `discovery.flare` | boolean | `false` | Browse the local network for Flare servers and serve each one found. |
+| `discovery.api_key` | string | unset | Bearer token for discovered servers that advertise that they require one. Without it such servers are not used. |
+| `discovery.allow` | list of CIDR networks | unset | When set, only servers whose address lies inside one of these networks are used. A bare address names one host. |
+
+### Environment variables
+
+A variable that is unset or blank changes nothing. A numeric or boolean variable with a malformed
+value is a startup error that names the variable.
+
+| Variable | Overrides |
+|-|-|
+| `LLMCONDUIT_BIND_ADDR` | `bind_addr` |
+| `LLMCONDUIT_UPSTREAM_BASE_URL` | `upstream_base_url` |
+| `LLMCONDUIT_UPSTREAM_API_KEY` | `upstream_api_key` |
+| `OPENAI_API_KEY` | `upstream_api_key`, only when neither the file nor `LLMCONDUIT_UPSTREAM_API_KEY` sets one |
+| `LLMCONDUIT_UPSTREAM_MODEL` | `upstream_model` |
+| `LLMCONDUIT_TEMPLATE_FAMILY` | `template_family` |
+| `LLMCONDUIT_SYSTEM_PROMPT_PREFIX` | `system_prompt_prefix` |
+| `LLMCONDUIT_UPSTREAM_REQUEST_LOG_PATH` | `upstream_request_log_path` |
+| `LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON` | `upstream_chat_kwargs`, as a JSON object that replaces the file's value |
+| `LLMCONDUIT_UPSTREAM_PROBE_INTERVAL_SECS` | `upstream_probe_interval_secs` |
+| `LLMCONDUIT_BRAVE_BASE_URL` | `brave_base_url` |
+| `BRAVE_SEARCH_API_KEY` | `brave_api_key` |
+| `LLMCONDUIT_BRAVE_MAX_RESULTS` | `brave_max_results` |
+| `LLMCONDUIT_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` |
+| `LLMCONDUIT_CONNECT_TIMEOUT_SECS` | `connect_timeout_secs` |
+| `LLMCONDUIT_MAX_WEB_SEARCH_ROUNDS` | `max_web_search_rounds` |
+| `LLMCONDUIT_FLATTEN_CONTENT` | `flatten_content` (`true` or `false`) |
+| `LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS` | `debug_log_max_age_hours` |
+| `LLMCONDUIT_MIN_COMPLETION_TOKENS` | `min_completion_tokens` (at least 1) |
+| `LLMCONDUIT_MAX_SSE_FRAME_BYTES` | `max_sse_frame_bytes` (at least 1) |
+| `LLMCONDUIT_MAX_REQUEST_BODY_BYTES` | `max_request_body_bytes` (at least 1) |
+| `RUST_LOG` | Log filter. Default `info`. |
+
+The topology keys, `native_apis`, `strict_routing`, profiles and the `discovery` table have no
+environment variable.
+
+## Upstream topology
+
+### One upstream
 
 ```yaml
 bind_addr: "127.0.0.1:4000"
 upstream_base_url: "http://127.0.0.1:8000/v1"
-upstream_model: "Qwen3.5"
 ```
 
-Multi-upstream model routing:
+Add `fallback_upstreams` to try other servers when it fails:
+
+```yaml
+upstream_base_url: "http://127.0.0.1:8000/v1"
+fallback_upstreams:
+  - name: "backup"
+    upstream_base_url: "http://10.0.0.8:8000/v1"
+```
+
+### Several upstreams
 
 ```yaml
 upstreams:
-  - name: "local"
-    upstream_base_url: "http://127.0.0.1:8000/v1"
-  - name: "openrouter"
-    upstream_base_url: "https://openrouter.ai/api/v1"
-    upstream_api_key: "..."
+  - name: "big"
+    upstream_base_url: "http://10.0.0.5:8000/v1"
+  - name: "small"
+    upstream_base_url: "http://10.0.0.6:8000/v1"
+    fallback_upstreams:
+      - name: "hosted"
+        upstream_base_url: "https://api.example.com/v1"
+        upstream_api_key: "..."
+        upstream_model: "provider/model-id"
+        exposed_model: "hosted-model"
 ```
 
-When `upstreams` is configured, llmconduit exposes the ordered union of the
-primary upstream model catalogs. By default, if a request omits `model`, passes a blank
-model, or requests a model that is not currently available, llmconduit uses the
-first model from the first upstream with a catalog entry. Requested model names
-are normalized against the catalogs, so aliases such as different case or
-punctuation route to the exact model id exposed by the backend. If multiple
-upstreams expose the same model id, the first upstream wins unless it belongs
-to a load balancing group.
+`GET /v1/models` lists, entry by entry, each entry's models and then its `exposed_model` aliases;
+an id that several entries list appears once. A request goes to the first entry that lists its
+model. When that entry
+fails before its first chunk, only that entry's own `fallback_upstreams` are tried: the next entry
+of `upstreams` is never used as a fallback.
 
-To serve one model through multiple servers behind the same llmconduit endpoint,
-assign the servers the same `load_balance_group`:
+### Load-balance groups
 
 ```yaml
-bind_addr: "127.0.0.1:4000"
 upstreams:
   - name: "replica-0"
-    upstream_base_url: "http://127.0.0.1:8000/v1"
-    load_balance_group: "local-model"
+    upstream_base_url: "http://10.0.0.5:8000/v1"
+    load_balance_group: "local"
   - name: "replica-1"
-    upstream_base_url: "http://127.0.0.1:8001/v1"
-    load_balance_group: "local-model"
+    upstream_base_url: "http://10.0.0.6:8000/v1"
+    load_balance_group: "local"
 ```
 
-Model routing first resolves a provider and an exact backend model ID. If that
-provider belongs to a group, llmconduit chooses the member with the fewest
-outstanding requests among members advertising that same ID. Equal loads rotate
-between members. A request counts from dispatch through stream completion or
-cancellation, including time waiting for the first chunk. Counts are local to
-this llmconduit process; they do not include traffic sent directly to a backend.
-Launch each model server separately and configure it to advertise the same model ID.
+Members of a group share the requests for each model id that more than one of them lists. Each
+request goes to the member with the fewest requests outstanding from this gateway; ties go to the
+member chosen least recently. A request counts from dispatch until its stream ends or the client
+disconnects. When the chosen member cannot be reached, times out before sending headers, or
+answers 5xx or 429 before its first chunk, the request is retried on another member, each member
+at most once. Other statuses are returned to the client.
 
-Groups apply to Responses, Chat Completions, Anthropic Messages, token counting,
-and legacy Completions. A single-member group uses the same dispatch path.
-Members keep their own credentials, defaults, logging, and nested fallbacks.
-Primaries in failure cooldown are skipped when a healthy primary is available;
-if every primary is cooling, members with available nested fallbacks may serve.
-Failures within a request use only the selected member's nested fallbacks, before
-the first chunk; they do not retry another group member. Strict routing permits
-balancing the resolved model while continuing to disable nested fallbacks.
-Ungrouped providers, fallback aliases, and `model_routes` retain their existing
-routing behavior. Existing provider metrics identify the selected server.
-
-`GET /v1/models` fetches a fresh upstream catalog and updates the catalog used
-for inference. Without a model-list request, inference refreshes its catalog
-on the first access after one second; routing does not add a second cache TTL.
-Refresh latency also includes the upstream `/v1/models` request time.
-
-Enable strict routing in the config with:
+### Model routes
 
 ```yaml
-strict_routing: true
+model_routes:
+  "claude-opus-*": "http://10.0.0.5:8000/v1"
+  "claude-haiku-*":
+    url: "http://10.0.0.6:8000/v1"
+    model: "small-model"
+    native_apis: [messages]
 ```
 
-This setting defaults to `false` and applies to Responses, Chat Completions,
-Anthropic Messages, and legacy Completions, with either a single upstream or
-multiple routing upstreams. In strict mode:
+A route sends requests whose model matches its name to its own upstream. Names match
+case-insensitively; a name containing `*`, `?` or `[...]` is a glob. An exact route name beats a
+glob, and among globs the first one in the file wins. Routes are not listed in `/v1/models`. With
+`model_routes` and no `upstreams`, models that match no route are served by the top-level
+upstream.
 
-- A nonblank model must match an exact catalog ID, an explicitly named
-  `model_profiles` alias with `upstream_model`, or a configured `model_routes`
-  entry. Unknown names and implicit case/punctuation aliases return HTTP 400.
-  Configured routes retain their case-insensitive name/glob matching.
-- An omitted, empty, or whitespace-only model selects the first model from the
-  first non-empty primary catalog. An unavailable or empty catalog returns an
-  error when no model can be resolved.
-- Global and nested `fallback_upstreams` are disabled, including their
-  `exposed_model` aliases. A selected provider's failure is returned to the client.
-- The top-level `upstream_model` and the `"*"` profile's model rewrite are ignored;
-  use an exact named profile alias or model route for intentional rewrites.
-  Per-provider `upstream_model` mappings still apply after a valid selection.
+### Model resolution
 
-Optional nested fallback providers:
+The model a client names is resolved in this order:
+
+1. A profile named after it with `upstream_model` replaces it. Otherwise the top-level
+   `upstream_model`, when set, replaces it.
+2. An exact model id from an upstream's model list is used as is.
+3. A matching model route takes the request.
+4. A name that differs from exactly one listed id only by case or punctuation is corrected to
+   that id.
+5. Anything else, including a missing or blank model, is served by the first model of the first
+   upstream that lists any. A named model that falls through to this default logs a warning.
+   When no model list is available at all, the name is sent upstream as it is.
+
+A response on one of the three protocol surfaces carries an `x-llmconduit-model` header with the
+model that served it, and an `x-llmconduit-requested` header when the client asked for a
+different name. Error responses that the gateway generates itself carry neither.
+
+### Strict routing
+
+`strict_routing: true` turns model resolution into an exact match:
+
+- A named model must be an exact listed id, the name of a profile with `upstream_model`, or match
+  a model route. Anything else is HTTP 400. Steps 4 and 5 above do not apply to named models.
+- A missing or blank model still selects the first listed model.
+- Every `fallback_upstreams` list is ignored, together with its `exposed_model` aliases. Members
+  of a load-balance group still share requests.
+- The top-level `upstream_model` is ignored. A per-entry `upstream_model` still applies.
+
+It applies to all four inference routes, `/v1/completions` included.
+
+## Native forwarding
+
+`native_apis` on an upstream lists the client protocols that server implements itself: `chat` for
+`/v1/chat/completions`, `responses` for `/v1/responses`, `messages` for `/v1/messages` and
+`/v1/messages/count_tokens`.
 
 ```yaml
-upstreams:
-  - name: "local"
-    upstream_base_url: "http://127.0.0.1:8000/v1"
-    fallback_upstreams:
-      - name: "backup"
-        upstream_base_url: "https://openrouter.ai/api/v1"
-        upstream_api_key: "..."
-        upstream_model: "openai/gpt-4.1-mini"
-        exposed_model: "GPT-4.1-mini"
-        upstream_chat_kwargs:
-          provider:
-            order:
-              - z-ai
-            allow_fallbacks: true
+upstream_base_url: "http://127.0.0.1:8000/v1"
+native_apis: [chat, responses, messages]
 ```
 
-If a selected upstream fails before producing the first chat chunk, only that
-upstream's nested `fallback_upstreams` are tried. llmconduit does not treat the
-next model-routing upstream as a failure fallback. Fallback models are not shown
-in `/v1/models` unless `exposed_model` is set. A fallback `upstream_model` is
-optional; when set, fallback requests use that model, otherwise they keep the
-routed primary model id. `exposed_model` advertises a fallback model under a
-client-facing alias and routes requests for that alias to the declaring fallback
-provider.
-Fallback `upstream_chat_kwargs` are merged only when that fallback is selected,
-with per-model kwargs and explicit request values taking precedence.
+A request is forwarded natively when all of these hold:
 
-The legacy top-level `upstream_*` and `fallback_upstreams` settings still work
-when `upstreams` is not configured.
+- every upstream that could receive it lists the client's protocol: the selected upstream and all
+  of its fallbacks, every member of its load-balance group, or the route's upstream;
+- no profile that applies to the model has a `roles` block;
+- it does not ask for hosted web search while `brave_api_key` is set.
 
-Global and per-model request defaults:
+Every other request is converted (see [Limitations](#limitations) for what conversion implies).
+
+**What forwarding does.** The gateway sends the client's JSON body to the same path on the
+upstream and relays the upstream's status, headers and body bytes to the client as they arrive.
+Before sending, it changes only these fields of the body:
+
+- `model` becomes the resolved model id.
+- `system_prompt_prefix` is placed before the system text (`system`, `instructions`, or the
+  first `system` message).
+- Fields from `upstream_chat_kwargs` fill in what the client left unset: every key for Chat
+  Completions; `temperature`, `top_p`, `top_k` and the output-token limit for Messages;
+  `temperature`, `top_p` and the output-token limit for Responses.
+- The profile's reasoning-effort mapping is applied to the protocol's effort field.
+- A Chat Completions body gets `flatten_content` applied and, when a `template_family` is
+  configured for the model, that family's `chat_template_kwargs`.
+- A hosted web-search tool is removed when `brave_api_key` is unset, and a `tool_choice` that
+  required it becomes `auto`.
+- Responses `store: true` becomes `false`.
+
+Client credentials (`Authorization`, `x-api-key`, `api-key`, `Cookie`) are dropped and the
+upstream's configured key is sent. Other request headers, including `anthropic-version` and
+`anthropic-beta`, are forwarded. Routing, fallback, load balancing and health work as for
+converted requests: in a fallback chain, an attempt that fails with a non-2xx status, or whose
+stream opens with an error event, moves on to the next fallback while one is left. The last
+attempt's response is relayed as it is.
+
+**What forwarding does not do.** The response is the upstream's own, so it names the upstream's
+model id. The gateway does not retry with a smaller output budget after a context-window
+overflow, does not repair calls to tools that were not offered, does not validate the request,
+and does not write `--raw` output for it.
+
+## Model profiles
+
+A profile applies settings to one model. Profiles are keyed by model name:
 
 ```yaml
 system_prompt_prefix: |
-  Shared instructions prepended to every request.
+  Shared instructions for every request.
 
 upstream_chat_kwargs:
-  stream_reasoning: true
+  temperature: 0.7
 
 model_profile_templates:
   thinking:
-    separate_reasoning: true
     chat_template_kwargs:
       enable_thinking: true
 
 model_profiles:
-  Kimi-K2.7:
-    extends:
-      - thinking
-    system_prompt_prefix: |
-      Extra Kimi-specific instructions.
-    chat_template_kwargs:
-      preserve_thinking: true
-
   GLM-5.2:
-    extends:
-      - thinking
-    chat_template_kwargs:
-      clear_thinking: false
+    extends: [thinking]
+    system_prompt_prefix: |
+      Extra instructions for this model.
     upstream_chat_kwargs:
       parallel_tool_calls: true
+
+  fast:
+    upstream_model: "GLM-5.2"
 ```
 
-`system_prompt_prefix` is prepended to all Responses, Chat Completions, and
-Anthropic Messages requests. A profile-specific prefix is appended after the
-global prefix. `upstream_chat_kwargs` merge in this order: top-level defaults,
-matched model profile templates, matched model profile, then explicit request
-values. In model profiles and templates, extra profile-level keys are shorthand
-for upstream chat kwargs; the explicit `upstream_chat_kwargs` wrapper still
-works and overrides the shorthand when both set the same key. When a profile
-`extends` multiple templates, the `extends` list is applied in declaration
-order: later entries override earlier ones, and the profile's own fields
-override all templates.
+Profile keys:
 
-`parallel_tool_calls` follows the same precedence for client tools, Brave Search,
-and image analysis. The gateway does not force it to `false` for server tools;
-it executes returned server-tool batches sequentially in model output order.
+| Key | Meaning |
+|-|-|
+| `extends` | Templates from `model_profile_templates` to start from, applied in list order. The profile's own values override them. |
+| `upstream_model` | Makes the profile name an alias: a request for it is served by this model. |
+| `system_prompt_prefix` | Added after the global prefix and before the request's system prompt. |
+| `upstream_chat_kwargs` | Request defaults for this model, merged over the global ones. |
+| `template_family` | `kimi` or `deepseek`. See [Template family](#template-family). |
+| `reasoning_effort` | Effort mapping and thinking switch. See [Reasoning effort](#reasoning-effort). |
+| `reasoning_effort_map`, `reasoning_effort_default` | Effort mapping to arbitrary request fragments. See [Reasoning effort](#reasoning-effort). |
+| `roles` | Message-role policy. See [Roles](#roles). |
+| `capabilities` | Capabilities advertised to Anthropic clients. See [Capabilities](#capabilities). |
 
-### Reserved `*` profile
+Any other key in a profile is shorthand for an entry of `upstream_chat_kwargs`, so
+`chat_template_kwargs: {...}` at the profile level means
+`upstream_chat_kwargs: {chat_template_kwargs: {...}}`. A key within two character edits of
+`extends`, `upstream_model`, `system_prompt_prefix`, `template_family`, `roles`,
+`reasoning_effort` or `capabilities` (for example `role`) is treated as a misspelling and is a
+startup error.
 
-A profile keyed `*` is a pure fallback for per-model settings. When a request
-names a model that no specific `model_profiles` entry matches, the `*` profile
-stands in as that model's profile: its `upstream_chat_kwargs` and
-`system_prompt_prefix` apply. When a specific profile DOES match, the `*`
-profile is not consulted at all - an explicit match never inherits unset fields
-from `*`. The `*` profile can itself `extend` templates, so extending a shared
-template is the way to give `*` and explicit profiles common defaults. Use
-`model_profile_templates` (`extends`) to share fields between explicit
-profiles, not `*`.
+Which profile applies:
 
-Per-model profile matching precedence, highest to lowest:
+- Request defaults, the template family and the effort mapping come from the profile named after
+  the model id that is sent to the upstream.
+- The prompt prefix and the role policy come from the profile named after the model the client
+  asked for, or else the one named after the model it resolved to.
+- A profile named `*` applies to models that have no profile of their own. A model with its own
+  profile takes nothing from `*`.
 
-- The request model - matched by name (case-insensitive) against `model_profiles`.
-- The resolved/upstream model (after `upstream_model` rewriting) - matched by name.
-- The reserved `*` profile - used only when neither of the above matches.
+Request defaults layer in this order, later ones winning: global `upstream_chat_kwargs`, the
+profile's, the serving upstream entry's, the client's request. Nested maps such as
+`chat_template_kwargs` are merged key by key. The three output-limit names (`max_tokens`,
+`max_output_tokens`, `max_completion_tokens`) count as one setting: a request that sets any of
+them gets none from the defaults.
 
-Top-level config is the base below all profiles: `upstream_chat_kwargs` is the
-deep-merge base, and `system_prompt_prefix` is always prepended. Client request
-values still override profile settings, as described above.
-
-```yaml
-model_profiles:
-  # Fallback for any model without an explicit profile.
-  "*":
-    upstream_chat_kwargs:
-      chat_template_kwargs:
-        enable_thinking: false
-
-  GLM-5.2:
-    upstream_chat_kwargs:
-      chat_template_kwargs:
-        enable_thinking: true
-```
-
-With this config, a request for `GLM-5.2` uses only the `GLM-5.2` profile
-(`enable_thinking: true`); the `*` profile contributes nothing. A request for
-any other model (e.g. `Qwen-3`) falls back to `*` (`enable_thinking: false`).
-
-### Model capabilities
-
-A profile's `capabilities` block overrides the Anthropic model capabilities
-advertised on `/v1/models` for Anthropic clients.
-
-```yaml
-model_profiles:
-  GLM-5.2:
-    capabilities:
-      thinking:
-        types: [adaptive, enabled]
-      effort:
-        levels: [max, xhigh, high, medium, low, minimal, none]
-      structured_outputs: true
-      image_input: false
-      pdf_input: false
-```
-
-- `supported` is the only knob and defaults to `true`. The simple caps (`batch`,
-  `citations`, `code_execution`, `image_input`, `pdf_input`,
-  `structured_outputs`) accept a bare bool as shorthand for `{supported: <bool>}`.
-- `thinking.types`, `effort.levels`, and `context_management.features` list the
-  advertised sub-entries; each inherits the cap's `supported` flag.
-- Unknown cap keys, effort levels, thinking types, and context-management features
-  are rejected at load.
-- A configured cap replaces the base (upstream-supplied, else the default
-  capabilities) for that cap key, wholesale; unconfigured caps keep the base.
+`profiles/glm52.yaml` is a complete reference profile.
 
 ### Reasoning effort
 
-A profile's `reasoning_effort` block shapes the upstream `reasoning_effort` field
-(the value Claude Code sends as `output_config.effort`, and the value OpenAI
-clients send as `reasoning_effort`) and controls the thinking template kwarg the
-gateway injects on the Anthropic route. On that route an absent `output_config.effort`
-means thinking is disabled, and the upstream chat template would otherwise infer
-on/off from the effort field or default it on when the kwarg is absent, so the
-gateway injects an explicit `enable_thinking` template kwarg to state the intent
-rather than leave it implicit. Effort shaping applies on every converting route
-(`/v1/messages`, `/v1/responses`, `/v1/chat/completions`, and
-`/v1/messages/count_tokens`); the thinking-template-kwarg injection applies only
-on the Anthropic routes (`/v1/messages` and `/v1/messages/count_tokens`).
+Clients express how hard the model should think in different ways: `reasoning_effort` in Chat
+Completions, `reasoning.effort` in Responses, and a `thinking` block with `output_config.effort`
+in Messages. On converted requests the gateway sends one `reasoning_effort` value upstream. For a
+Messages request that enables thinking, a budget of up to 5,000 tokens means `low`, up to 20,000
+`medium`, and more `high`; no budget counts as 10,000. With adaptive thinking,
+`output_config.effort` is used instead when present. A Messages request that does not enable
+thinking carries no level.
+
+Without an effort mapping in the profile, `none` and `low` are sent as they are and every other
+level is sent as `high`. On natively forwarded requests the client's level is forwarded as sent,
+and a profile mapping is written into the protocol's own effort field.
 
 ```yaml
 model_profiles:
@@ -295,100 +498,67 @@ model_profiles:
         minimal: none
         low: high
         medium: high
-        high: high
-        "*": high
         xhigh: max
-        max: max
+        "*": high
       thinking_param_name: enable_thinking
       thinking_param_value_on: true
       thinking_param_value_off: false
 ```
 
-- `map` translates a client effort level to an upstream effort string. Keys match
-  case-insensitively. A level that is not listed passes through verbatim, unless
-  the reserved `*` entry is set, which rewrites every otherwise-unlisted level. An
-  explicit level always wins over `*`.
-- `default` is the effort emitted when the client sends no effort string. `default:
-  null` (or omitting it) sends no `reasoning_effort` field. `*` does not apply to
-  this case.
-- Anthropic clients expect thinking to be **off** unless the request explicitly
-  enables it, but some upstreams treat an absent `enable_thinking` kwarg as thinking
-  *on*. So on the Anthropic route the gateway always injects a
-  thinking template kwarg into `chat_template_kwargs`, stating on/off explicitly
-  rather than leaving it to the upstream default or inferring it from the effort
-  value. `thinking_param_name` is the kwarg name (default `enable_thinking`);
-  `thinking_param_value_on` / `_off` are the values for thinking-on and thinking-off
-  (defaults `true` / `false`, but any JSON value is allowed). The injected value
-  overrides any static `chat_template_kwargs` default for that key, and a profile
-  with no `reasoning_effort` block still injects the built-in `enable_thinking:
-  true`/`false`.
-- A resolved effort of `none` also forces the off-value on the Anthropic route, even
-  when the request enabled thinking. This is what makes a `map` that clamps low levels
-  to `none` (e.g. z.ai's `minimal`/`none` -> `none`) actually skip thinking.
-- Chat Completions and native Responses clients control the thinking kwarg
-  themselves via `chat_template_kwargs` in the request; the gateway never injects
-  one for them.
-- A profile with no `reasoning_effort` block applies no effort shaping: the client
-  effort is forwarded if present, otherwise omitted (no clamp).
+- `map` translates the client's level to the level sent upstream. `*` covers every level not
+  listed. A level that is neither listed nor covered by `*` is sent unchanged.
+- `default` is sent when the client names no level. It is sent as written, and the level it names
+  always maps to itself.
+- On Messages requests the gateway also writes an explicit thinking switch into
+  `chat_template_kwargs`, because chat templates commonly treat a missing switch as "on" while
+  Anthropic clients expect thinking to be off unless they enable it. `thinking_param_name` is the
+  kwarg (default `enable_thinking`) and `thinking_param_value_on` / `thinking_param_value_off` are
+  its two values (default `true` / `false`). The switch is off when the request does not enable
+  thinking or when the level resolves to `none`. Without a `reasoning_effort` block the switch is
+  still written, as `enable_thinking`, except for the `kimi` template family, which always keeps
+  thinking on.
+- When a Messages request does not enable thinking, reasoning text the model produces anyway is
+  left out of the response.
 
-### Roles
-
-A per-profile `roles` block maps whole-message roles before the conversation is
-sent upstream. It is fail-closed: a role with no matching rule is rejected with
-HTTP 400. With no `roles` block configured, messages pass through **verbatim** - all
-role shaping is opt-in.
-
-`roles` holds an optional `merge_adjacent` list plus a map of role name to a
-rule, or an ordered list of rules. `*` is the wildcard role: it matches any role
-that has no explicit key. A single rule is shorthand for a one-element list. In
-a list, the first rule whose `when` matches wins; a rule with no `when` always
-matches, so put it last as the catch-all.
-
-Per-rule keys:
-
-- `when` (`leading` / `inline` / `always`, default `always`): `leading` matches
-  index 0, `inline` matches index > 0, `always` matches any position. Omitting
-  `when` is equivalent to `always`; spell it out only to be explicit.
-- `action` (`accept` / `reject` / `drop` / `rewrite`, default `accept`):
-  `accept` keeps the message in place; `reject` returns HTTP 400; `drop` removes
-  the message; `rewrite` renames the role, staying its own turn in place.
-- `target_role` (string, required with `action: rewrite`): the new role name.
-- `tag` (string, optional): wrap the message content in `<tag>...</tag>`.
-- `tag_attributes` (map<string,string>, requires `tag`): render attributes on
-  the opening tag, alphabetical by key, XML-escaped (`&` `"` `<`).
-
-Tagging gives the model extra context about a block. For example, rewriting a
-`developer` message to `system` with `tag: system-instruction` and
-`tag_attributes: {description: "IMPORTANT system message. You MUST follow this with high priority!"}`
-wraps the content as
-`<system-instruction description="IMPORTANT system message. You MUST follow this with high priority!">...</system-instruction>`.
-
-`merge_adjacent` is a post-pass keyed on the **final** role (after rewrites). It
-coalesces each maximal run of consecutive messages that share a final role in
-the list into one content-only message joined with `\n\n`. There is no
-inline/leading distinction at this level - it only looks at the role messages
-end up as and whether they are adjacent. Folding system and tool into `user` is
-`rewrite` to `user` plus `merge_adjacent: [user]`, which preserves order.
-
-Resolution order for a message: the explicit role key, then the `*` wildcard,
-then fail-closed `reject`.
+`reasoning_effort_map` is the general form: each level maps to a fragment that is merged into
+the upstream request, and the top-level `reasoning_effort` is removed. `reasoning_effort_default`
+names the level used when the client sends none. A profile uses either this pair or the
+`reasoning_effort` block, not both.
 
 ```yaml
 model_profiles:
-  # Full-role, system inline ANYWHERE; tool role supported (GLM-5.2, Kimi K2.7).
-  # Both group tool runs in-template, so do NOT set merge_adjacent on `tool`.
-  GLM-5.2:
-    roles:
-      "*":       { action: reject }
-      user:      {}
-      assistant: {}
-      tool:      {}
-      system:    {}
-      developer: { action: rewrite, target_role: system }
+  some-model:
+    reasoning_effort_default: high
+    reasoning_effort_map:
+      none: { chat_template_kwargs: { enable_thinking: false } }
+      high: { chat_template_kwargs: { reasoning_effort: high } }
+```
 
-  # System-FIRST only (Qwen3.5 raises on a non-first system message). An INLINE
-  # system/developer message is rewritten to `user` in place; the index-0
-  # message stays system, so Qwen never sees a non-first system.
+### Template family
+
+Some chat templates need specific `chat_template_kwargs` to separate reasoning from the answer.
+The gateway knows two families:
+
+- `kimi`: sets `thinking: true` and `preserve_thinking: true`, and removes `enable_thinking`,
+  `clear_thinking` and `reasoning_effort` from `chat_template_kwargs`.
+- `deepseek`: sets `enable_thinking: true` unless a default already sets it, and copies the
+  effort level into `chat_template_kwargs.reasoning_effort`.
+
+On converted requests the family is detected from the model id (a name containing `kimi` or
+`deepseek`); `template_family`, per profile or global, overrides detection. On natively forwarded
+Chat Completions requests the kwargs are added only when `template_family` is configured.
+`chat_template_kwargs` the client sends always win.
+
+### Roles
+
+A `roles` block decides what happens to each message role before a conversation is sent upstream.
+It applies to converted requests, and a model with a `roles` block is never forwarded natively.
+Without one, `developer` messages become `system` messages and the leading run of system messages
+is merged into one.
+
+```yaml
+model_profiles:
+  # Accepts system messages only at the start; later ones become user messages.
   Qwen3.5:
     roles:
       "*":       { action: reject }
@@ -402,8 +572,7 @@ model_profiles:
         - { when: inline, action: rewrite, target_role: user }
         - { action: rewrite, target_role: system }
 
-  # System-less model (Gemma): only `user`/`assistant` exist. Fold system and
-  # tool into `user` and coalesce the adjacent user runs.
+  # Has no system or tool role.
   Gemma:
     roles:
       merge_adjacent: [user]
@@ -414,202 +583,262 @@ model_profiles:
       tool:      { action: rewrite, target_role: user, tag: tool_result }
 ```
 
-### Brave Search
+Each role maps to one rule or a list of rules; in a list the first rule whose `when` matches is
+used. `*` covers roles without their own entry. A role with no rule and no `*` entry is rejected
+with HTTP 400.
 
-Setting `brave_api_key` enables a server-side `web_search` tool: when a request
-asks for the built-in `web_search` tool and the model calls it, the gateway runs
-the Brave Search API itself and feeds the results back into the conversation so
-the model can answer (or search again) without its own internet access. With no
-key set, the gateway strips `web_search` from the tool list so the upstream
-never sees it. Related knobs: `brave_max_results` caps results per query
-(default `5`); `max_web_search_rounds` caps how many search rounds a single
-request may run (default `5`; `0` means unlimited, with a hard ceiling of `25`);
-`brave_base_url` is the Brave API endpoint (default
-`https://api.search.brave.com/res/v1`).
+| Rule key | Values | Meaning |
+|-|-|-|
+| `when` | `always` (default), `leading`, `inline` | `leading` matches the first message sent upstream, `inline` every later one. |
+| `action` | `accept` (default), `reject`, `drop`, `rewrite` | `reject` fails the request with HTTP 400, `drop` removes the message, `rewrite` changes its role. |
+| `target_role` | string | The new role. Required with `rewrite`, invalid otherwise. |
+| `tag` | string | Wrap the message text in `<tag>...</tag>`. |
+| `tag_attributes` | map of strings | Attributes on the opening tag. Requires `tag`. |
 
-```yaml
-brave_api_key: "..."
-brave_max_results: 5
-max_web_search_rounds: 5
-brave_base_url: "https://api.search.brave.com/res/v1"
-```
+`merge_adjacent` lists roles whose consecutive messages are joined into one, after rewrites. Only
+`system`, `developer` and `user` may be listed.
 
-Optional vision offload — forward images to a separate vision-capable model instead
-of the primary upstream:
+### Capabilities
+
+`capabilities` overrides what `/v1/models` tells Anthropic clients about a model. Each capability
+that is configured replaces the upstream's (or the default, all unsupported) value for that
+capability; the others are left as they are.
 
 ```yaml
-image_agent_enabled: true
-vision_url: "http://127.0.0.1:8001/v1"
-vision_model: "Qwen3-VL"
 model_profiles:
-  text-only-model:
-    native_vision: false
+  GLM-5.2:
+    capabilities:
+      thinking: { types: [adaptive, enabled] }
+      effort: { levels: [max, xhigh, high, medium, low, minimal, none] }
+      structured_outputs: true
+      image_input: false
 ```
 
-Images pass through unchanged unless the resolved backend profile explicitly sets
-`native_vision: false`. Any image that remains after offload gating for such a
-profile is degraded or rejected according to this policy:
+`batch`, `citations`, `code_execution`, `image_input`, `pdf_input` and `structured_outputs` take
+`true`, `false` or `{supported: ...}`. `thinking` takes `types` (`adaptive`, `enabled`), `effort`
+takes `levels` (`max`, `xhigh`, `high`, `medium`, `low`, `minimal`, `none`), and
+`context_management` takes `features` (`clear_thinking_20251015`, `clear_tool_uses_20250919`,
+`compact_20260112`); each also takes `supported`, default `true`.
+
+## Upstream health
+
+The gateway tracks, per upstream endpoint, whether it is reachable and the last model list it
+returned.
+
+- A background task fetches each upstream's `/models` every `upstream_probe_interval_secs` (5 by
+  default). All upstreams are probed once before the gateway starts serving. `GET /v1/models` and
+  model resolution answer from these lists and never wait on an upstream.
+- An upstream is marked unreachable when a connection to it cannot be established or a probe gets
+  no HTTP response. Any HTTP response from it, to a request or a probe, marks it reachable again.
+  Each change is logged once.
+- An unreachable upstream keeps its last model list, so its models stay listed and routable.
+- A request whose only possible upstream is unreachable fails immediately with HTTP 502 naming the
+  upstream. Nothing else an upstream answers is held against it when it is the only candidate.
+- In a fallback chain or a load-balance group, unreachable members are skipped and a member that
+  failed three times in a row is tried last for 15 seconds. Errors caused by the request itself
+  (400, 413, 415, 422) do not count. When every member is marked, all are tried anyway.
+- A failure after the first chunk of a response is passed to the client. It is never retried,
+  because output has already been delivered.
+
+## Discovery of Flare servers
 
 ```yaml
-# placeholder (default): replace the image in place with an instructive text note so
-#   the model asks the user to describe it / requests text, instead of guessing.
-# reject: fail the turn before dispatch with an HTTP 400 (the provider is never
-#   contacted, so it is never cooled down or failed over).
-unsupported_image_policy: placeholder
+discovery:
+  flare: true
+  api_key: "..."              # only for servers that require a key
+  allow: ["192.168.1.0/24"]   # optional
 ```
 
-## Run
+With `discovery.flare: true` the gateway browses mDNS for the service `_flare._tcp.local.` and
+serves every Flare server it finds, with no entry in the file.
+
+**What a server advertises.** The gateway expects one DNS-SD instance per Flare serving endpoint.
+The instance's port is the API port. Its TXT record carries the key-set version (`v`, which must
+be `1`), an id of 16 hex digits that is unique per server start (`id`), the protocols the server
+speaks (`api`, a comma-separated list of `chat`, `responses`, `messages`), whether it requires a
+bearer key (`auth`, `1` or `0`), its API base path (`path`, default `/v1`), and its model
+(`model`, which the gateway does not use). An advertisement that does not fit is ignored.
+
+**What the gateway does with it.** Each server becomes an upstream named after its mDNS instance
+name, with the base URL `http://<address>:<port><path>`, `native_apis` set from the advertised
+protocols, and `discovery.api_key` as its key when the server requires one. The models it serves
+and whether it is reachable come from the regular `/models` probes, not from the advertisement.
+All discovered servers are in one load-balance group, so servers that list the same model share
+its requests.
+
+- A server is skipped when it requires a key and `discovery.api_key` is unset, when its address
+  is outside `discovery.allow`, or when it advertises no usable address. IPv6 link-local addresses
+  are never used.
+- A discovered server at the host and port of an upstream that is already configured is not added
+  a second time. The configured entry is used.
+- In a file without `upstreams`, the discovered servers serve in place of the top-level upstream
+  and its fallbacks while they are advertised, unless every discovered server is one of those
+  configured upstreams or a route's upstream. In a file with `upstreams`, they are added after
+  the configured entries.
+- When an advertisement is withdrawn or expires, the upstream is removed. The advertisement of a
+  server that was killed can outlive it, so a discovered upstream is also dropped from the model
+  list once it has been unreachable for 30 seconds, and returns when it answers again.
+- Changes are collected for half a second, a server that joins is probed, and the change is then
+  applied and logged as `discovered Flare server added` or `removed`.
+
+Discovery needs multicast on the local network. A gateway in a Docker container must run with
+host networking for it (see [Docker](#docker)); with the default bridge network no server is
+found.
+
+## Server-side web search
+
+With `brave_api_key` set, the gateway runs web searches itself, so a model without internet
+access can search:
+
+1. A client sends a request with the hosted search tool: a tool of type `web_search` on
+   Responses, or of a `web_search_*` type such as `web_search_20250305` on Messages.
+2. The model sees a `web_search(query)` function. When it calls it, the gateway queries Brave and
+   returns titles, URLs and snippets to the model.
+3. The model answers or searches again, up to `max_web_search_rounds` rounds. At the limit the
+   search tool is withdrawn and the model is asked to answer from what it has.
+
+Responses clients see each search as a `web_search_call` item. Messages clients see
+`server_tool_use` and `web_search_tool_result` blocks with the result links. A failed or
+timed-out search is reported to the model as text, and the request continues.
+
+Without `brave_api_key` the hosted tool is removed from the request. Chat Completions has no
+hosted search tool; a function a client names `web_search`, on any protocol, is the client's own
+tool and is returned to the client to run.
+
+## `/debug`
+
+`llmconduit start --with-debug-ui` serves a request inspector at `http://<bind_addr>/debug`. It
+shows requests as they happen: the client's request, each request body actually sent to an
+upstream, the streamed text, reasoning and tool calls, token usage, and the final response.
+Images in requests are displayed.
+
+**`/debug` is unauthenticated and shows complete prompts, images and responses, unredacted.**
+Anyone who can reach the port can read them. Use it only with a bind address you trust, such as
+the loopback default.
+
+History is kept in memory only and is gone after a restart. The inspector keeps up to 512
+requests, drops a request 30 minutes after its last event, and holds at most 128 MiB of request
+and response bodies (24 MiB per request), dropping the oldest bodies first. Without the
+flag the `/debug` routes return 404 and nothing is recorded.
+
+## Logging
+
+Logs go to stdout. `RUST_LOG` sets the filter (default `info`).
+
+For every request the gateway logs the method, path, body size, a SHA-256 of the body and a
+summary of its shape, and afterwards the status, the model that served it and the elapsed time.
+Bodies of up to 16 KiB are logged in full, with credential fields replaced by `[redacted]` and
+every `data:` and `http(s)://` URI replaced by `<redacted uri>`.
+
+### Upstream request log
+
+`upstream_request_log_path` appends each request body the gateway sends to an upstream as one
+JSON line: every converted chat request, including the retry after a context-window overflow, and
+every natively forwarded body. `/v1/completions` bodies are not logged. In a body that contains a
+`data:` or `http(s)://` URI, every such URI is written as `<redacted uri>`, so image data never
+reaches the file.
+
+Upstream entries and their fallbacks have their own `upstream_request_log_path`. Model routes and
+discovered servers write to the top-level one. The file is append-only and is never rotated.
+
+`debug_log_max_age_hours: N` deletes, once at startup, the `*.json` and `*.ndjson` files older
+than `N` hours that sit directly in a directory holding a configured request log. It does not
+match a log named `*.jsonl`, and it does match unrelated `.json` files in those directories.
+
+### `analyze-log`
 
 ```bash
-./target/release/llmconduit start
+./target/release/llmconduit analyze-log
+./target/release/llmconduit analyze-log --path /tmp/llmconduit-upstream.jsonl --pairs 20
 ```
 
-Useful flags:
-
-```bash
-./target/release/llmconduit start --raw
-./target/release/llmconduit start --with-debug-ui
-```
-
-The gateway listens on `http://127.0.0.1:4000` by default.
-
-Config file changes reload automatically for both `start` and the default
-invocation. The file is checked every 500 ms and must remain unchanged across
-two checks before applying it; ordinary saves and atomic file replacements
-are supported for YAML and TOML. Environment overrides and `--model-route`
-arguments retain their precedence on every reload.
-
-Each HTTP request uses one complete configuration, including upstream clients,
-model catalogs, profiles, tools, and body limits. In-flight requests and inference
-WebSockets finish with their original configuration. Successful reloads reset
-replay/model caches and provider cooldowns; dashboard history, metrics, sessions,
-and cancellation of active requests are preserved. Image caches are preserved
-unless their capacity or TTL changes.
-
-Invalid, empty, unreadable, or deleted config files leave the active configuration
-in place and produce a warning. Correcting the file resumes reload automatically.
-Changes to `bind_addr` or `debug_log_max_age_hours` require a restart and reject
-the entire reload. Log cleanup runs only at startup. Dashboard auth environment
-settings and command-line flags also require a restart. Successful reloads log
-`configuration reloaded` (logging remains suppressed in `--raw` mode).
-
-## Codex
-
-```toml
-[model_providers.llmconduit]
-name = "llmconduit"
-base_url = "http://127.0.0.1:4000/v1"
-wire_api = "responses"
-requires_openai_auth = false
-
-[profiles.llmconduit]
-model_provider = "llmconduit"
-model = "Qwen3.5"
-```
-
-```bash
-codex -p llmconduit "what files are in this directory?"
-```
+Model servers reuse cached work for the part of a prompt that is identical to the previous
+request, so a prompt whose early bytes change between turns is slow. `analyze-log` reads the
+request log and, for each consecutive pair of requests, reports how many leading bytes they share
+and which JSON paths differ, then lists the paths that change most often.
 
 ## Docker
 
-The Docker build compiles and embeds the complete dashboard in a separate Node
-stage; Node and the frontend sources are not present in the final image.
-
 ```bash
 docker build -t llmconduit .
-docker run --rm -p 4000:4000 \
+docker run --rm -p 127.0.0.1:4000:4000 \
   --add-host=host.docker.internal:host-gateway \
   -e LLMCONDUIT_UPSTREAM_BASE_URL=http://host.docker.internal:8000/v1 \
   llmconduit
 ```
 
-To expose `/debug` and `/dashboard`, replace the final line with
-`llmconduit start --with-debug-ui`.
+The image runs as a non-root user and sets `LLMCONDUIT_BIND_ADDR=0.0.0.0:4000`, so inside the
+container the gateway listens on every interface. What can reach it is decided by how the port is
+published: `-p 127.0.0.1:4000:4000` keeps it on the host's loopback, while `-p 4000:4000`
+exposes it, unauthenticated, on every host interface.
 
-Non-loopback dashboard access requires authentication by default. To deliberately
-run tokenless on a trusted network, set `LLMCONDUIT_ALLOW_INSECURE_DASHBOARD=1`;
-startup logs a prominent warning because `/debug` and `/dashboard` will be open.
+To use a configuration file, mount it at `/home/nonroot/.config/llmconduit/config.yaml`.
+Arguments after the image name replace the default `start`; end the `docker run` line with
+`llmconduit start --with-debug-ui` to serve `/debug`. The image is built without the git
+history, so `--version` reports the commit as `unknown`.
+
+Discovery needs host networking, because mDNS multicast does not cross Docker's bridge network:
+
+```bash
+docker run --rm --network host \
+  -e LLMCONDUIT_BIND_ADDR=127.0.0.1:4000 \
+  -v "$HOME/.config/llmconduit/config.yaml:/home/nonroot/.config/llmconduit/config.yaml:ro" \
+  llmconduit
+```
+
+With host networking the bind address is the host's own, so set it explicitly as above.
 
 ## Endpoints
 
-| Endpoint | Description |
+| Method and path | Behavior |
 |-|-|
-| `POST /v1/responses` | OpenAI Responses API |
-| `POST /v1/chat/completions` | OpenAI Chat Completions API |
-| `POST /v1/messages` | Anthropic Messages API |
-| `GET /v1/models` | Proxied model list |
-| `GET /healthz` | Health check |
-| `GET /debug` | Debug UI when started with `--with-debug-ui` |
+| `POST /v1/messages` | Anthropic Messages, streaming and non-streaming. |
+| `POST /v1/messages/count_tokens` | Token count for a Messages request. Forwarded to an upstream that lists `messages`; otherwise computed through the upstream's `/tokenize` API, and HTTP 404 when it has none. |
+| `HEAD`, `OPTIONS /v1/messages` | `204` with `Allow: POST, HEAD, OPTIONS`. |
+| `POST /v1/responses` | OpenAI Responses, streaming and non-streaming. |
+| `GET /v1/responses` | WebSocket form of Responses: one request message, then one text message per response event. A plain `GET` gets `426 Upgrade Required`. |
+| `POST /v1/chat/completions` | OpenAI Chat Completions, streaming and non-streaming. |
+| `POST /v1/completions` | OpenAI text completions. The body is forwarded to the upstream the model resolves to and the response is relayed. |
+| `GET /v1/models` | The models of all upstreams. With an `anthropic-version` or `anthropic-beta` header the list is in Anthropic's format and accepts `limit`, `after_id` and `before_id`. |
+| `GET /health` | `{"status":"healthy"}` |
+| `GET /` | `{"status":"ok"}` |
+| `GET /debug`, `/debug/app.js`, `/debug/images/{hash}`, `/debug/ws` | The request inspector. Only with `--with-debug-ui`. |
 
-## Environment
+Request bodies may be compressed with `Content-Encoding: zstd`, `gzip`, `deflate` or `br`. Any
+other path returns 404.
 
-Common overrides:
+## Limitations
 
-```text
-LLMCONDUIT_BIND_ADDR
-LLMCONDUIT_UPSTREAM_BASE_URL
-LLMCONDUIT_UPSTREAM_API_KEY
-LLMCONDUIT_UPSTREAM_MODEL
-LLMCONDUIT_SYSTEM_PROMPT_PREFIX
-LLMCONDUIT_UPSTREAM_CHAT_KWARGS_JSON
-LLMCONDUIT_UPSTREAM_FAILURE_COOLDOWN_SECS
-LLMCONDUIT_BRAVE_MAX_RESULTS
-LLMCONDUIT_REQUEST_TIMEOUT_SECS
-LLMCONDUIT_CONNECT_TIMEOUT_SECS
-LLMCONDUIT_MAX_WEB_SEARCH_ROUNDS
-LLMCONDUIT_MAX_REPLAY_ENTRIES
-LLMCONDUIT_FLATTEN_CONTENT
-LLMCONDUIT_TURN_CAPTURE_DIR
-BRAVE_SEARCH_API_KEY
-OPENAI_API_KEY
-```
+- **No authentication, no TLS, no rate limiting, no per-client accounting.** See the top of this
+  document.
+- **Nothing is stored.** There is no response store: `previous_response_id` is rejected with HTTP
+  400 and `store` is never passed on as `true`. `/debug` history is in memory.
+- **Conversion targets chat completions only.** A converted request is always sent to an
+  upstream's `/v1/chat/completions`. Protocol features with no chat-completions equivalent are
+  not available on converted requests: Anthropic `top_k` is rejected with HTTP 400, image
+  generation tools are dropped, and at most 4 stop sequences are accepted.
+- **Converted Messages requests are normalized.** Lines of the form `Today's date is YYYY-MM-DD.`
+  are removed from the text of user messages, and lines starting with
+  `x-anthropic-billing-header:` are removed from the system prompt.
+- **Forwarded and converted requests behave differently.** The same client can get either path
+  depending on configuration; see [Native forwarding](#native-forwarding) for what forwarding
+  leaves out.
+- **Web search is search only.** Opening a page or finding text in a page is not implemented, and
+  a model response that mixes a server-side search with client tool calls fails the request.
+- **Failures after the first chunk are not retried.**
+- **Load is counted per gateway process.** Requests sent to a model server by anything else are
+  not seen by load balancing.
+- **Discovery finds Flare servers only**, reaches them over plain HTTP, and needs multicast.
 
-`OPENAI_API_KEY` is used as a fallback upstream API key.
-
-## Request Logs
-
-Set this in config to write upstream chat requests as JSONL:
-
-```yaml
-upstream_request_log_path: "/tmp/llmconduit-upstream.jsonl"
-```
-
-Then inspect prefix stability:
-
-```bash
-llmconduit analyze-log
-```
-
-## Durable turn capture
-
-Set `turn_capture_dir` to persist ONE self-contained JSON artifact per inference
-turn — the full request+response chain, for debugging output that returned a plain
-`200 OK` (e.g. a stray `<think>` tag that leaked into text, a dropped tool call).
-It is opt-in and works independently of the `--with-debug-ui` dashboard:
-
-```yaml
-turn_capture_dir: "/tmp/llmconduit-turns"
-# Optional: age-rotate artifacts (and sweep crash-orphaned work dirs) after N hours.
-debug_log_max_age_hours: 48
-```
-
-Each instrumented turn writes `<turn_capture_dir>/<api_call_id>.json` with four
-sections — `inbound_request`, `upstream_request` (translated, on-wire),
-`upstream_response` (raw upstream bytes — the pre-parse ground truth), and
-`served_response` (the exact bytes returned to the client) — plus outcome metadata
-(`status`, `terminal_reason`, timings, per-section `{bytes, partial, encoding}`).
-Diff `upstream_response` against `served_response` to localize a `<think>` leak as
-upstream-emitted vs converter-introduced. Request sections are redacted (secret keys
-+ image URIs); memory stays bounded (sections stream to per-turn temp files under
-`<dir>/.work/<id>/`, assembled atomically via tmp→fsync→rename). Leave
-`turn_capture_dir` unset to disable (zero overhead — no thread, no allocation).
-
-## Test
+## Development
 
 ```bash
 cargo test
+cargo clippy --all-targets
+cargo fmt
 ```
+
+`AGENTS.md` describes the code layout and the rules the code enforces.
 
 ## License
 
