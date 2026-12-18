@@ -11923,6 +11923,77 @@ async fn e1_unknown_tool_self_corrects_via_repair_round_responses() {
 }
 
 #[tokio::test]
+async fn e1_rejected_tool_arguments_are_encoded_once_on_the_repair_wire() {
+    // Exercise the actual HTTP serializer. MockUpstream sees the turn before
+    // arguments are converted to OpenAI's JSON-encoded string.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list", "data": [{"id": "glm-5.1"}]
+        })))
+        .mount(&server)
+        .await;
+    let args = json!({"pattern": "a \"quote\"", "filters": [{"active": true}]});
+    let rejected = json!({
+        "id": "first", "choices": [{"index": 0, "finish_reason": "tool_calls",
+            "delta": {"tool_calls": [{"index": 0, "id": "call_bad", "type": "function",
+                "function": {"name": "Grep", "arguments": args.to_string()}}]}}]
+    });
+    let recovered = json!({
+        "id": "second", "choices": [{"index": 0, "finish_reason": "stop",
+            "delta": {"content": "recovered"}}]
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let repair = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool");
+            let chunk = if repair { &recovered } else { &rejected };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(chat_completion_sse_body(std::slice::from_ref(chunk)))
+        })
+        .mount(&server)
+        .await;
+
+    let mut config = test_config();
+    config.upstream_base_url = format!("{}/v1/", server.uri()).parse().unwrap();
+    let (_, gateway) = llmconduit::build_app_with_gateway(config);
+    let events = collect_stream(
+        gateway
+            .stream_responses(base_request(vec![user_message("search")]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(event_names(&events).contains(&"response.completed"));
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 2);
+    let repair: serde_json::Value = posts[1].body_json().unwrap();
+    let call = repair["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|m| m["tool_calls"].get(0))
+        .expect("replayed call");
+    assert_eq!(call["id"], "call_bad");
+    let encoded = call["function"]["arguments"].as_str().expect("JSON string");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(encoded).unwrap(),
+        args
+    );
+}
+
+#[tokio::test]
 async fn e1_repair_note_honors_role_mapping_and_keeps_single_leading_system() {
     // Regression: a DeepSeek-style role policy passes a LEADING system message
     // through but rewrites INLINE system messages to `developer`. The E1 repair
@@ -12047,9 +12118,7 @@ async fn e1_repair_note_honors_role_mapping_and_keeps_single_leading_system() {
 
 #[tokio::test]
 async fn e1_malformed_unknown_tool_args_do_not_error_the_stream() {
-    // E1: unknown-tool arguments are NEVER JSON-parsed. Even syntactically broken
-    // args must NOT surface a parse error / abort — the call is soft-rejected and
-    // the turn recovers.
+    // Broken arguments on a rejected call must still allow the turn to recover.
     let upstream = MockUpstream::default();
     upstream
         .push_response(vec![Ok(e1_tool_chunk(
