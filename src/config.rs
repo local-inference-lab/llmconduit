@@ -592,6 +592,7 @@ pub struct Config {
     pub max_web_search_rounds: usize,
     pub flatten_content: bool,
     pub max_replay_entries: usize,
+    pub max_concurrent_upstream_requests: Option<usize>,
     pub debug_log_max_age_hours: Option<u64>,
     /// Floor for the reduced completion budget when retrying a context-window
     /// overflow (G1). A shrink-and-retry never pushes `max_completion_tokens`
@@ -1223,6 +1224,8 @@ pub struct PersistedConfig {
     pub flatten_content: bool,
     #[serde(default = "default_max_replay_entries")]
     pub max_replay_entries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_upstream_requests: Option<usize>,
     /// Opt-in age-based cleanup of debug/request-log dump files. `None` (the
     /// default) disables rotation entirely so behavior is opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1371,6 +1374,7 @@ impl Default for PersistedConfig {
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: default_min_completion_tokens(),
             max_sse_frame_bytes: default_max_sse_frame_bytes(),
@@ -1592,6 +1596,9 @@ impl Config {
             max_web_search_rounds: config.max_web_search_rounds,
             flatten_content: config.flatten_content,
             max_replay_entries: config.max_replay_entries,
+            max_concurrent_upstream_requests: config
+                .max_concurrent_upstream_requests
+                .map(|limit| limit.max(1)),
             debug_log_max_age_hours: config.debug_log_max_age_hours,
             min_completion_tokens: config.min_completion_tokens.max(1),
             // Floor at 1 KiB so a misconfigured tiny/zero cap cannot reject every
@@ -2523,6 +2530,11 @@ fn apply_env_overrides(config: &mut PersistedConfig) {
     {
         config.max_replay_entries = parsed;
     }
+    if let Ok(value) = env::var("LLMCONDUIT_MAX_CONCURRENT_UPSTREAM_REQUESTS")
+        && let Ok(parsed) = value.parse()
+    {
+        config.max_concurrent_upstream_requests = Some(parsed);
+    }
     if let Ok(value) = env::var("LLMCONDUIT_DEBUG_LOG_MAX_AGE_HOURS")
         && let Ok(parsed) = value.trim().parse()
     {
@@ -3336,6 +3348,28 @@ model_profiles:
     }
 
     #[test]
+    fn max_concurrent_upstream_requests_disabled_by_default() {
+        let persisted = PersistedConfig::default();
+        assert_eq!(persisted.max_concurrent_upstream_requests, None);
+        let config = Config::from_persisted(&persisted).unwrap();
+        assert_eq!(config.max_concurrent_upstream_requests, None);
+    }
+
+    #[test]
+    fn apply_env_overrides_enables_max_concurrent_upstream_requests() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        unsafe {
+            std::env::set_var("LLMCONDUIT_MAX_CONCURRENT_UPSTREAM_REQUESTS", "4");
+        }
+        let mut config = PersistedConfig::default();
+        apply_env_overrides(&mut config);
+        assert_eq!(config.max_concurrent_upstream_requests, Some(4));
+        unsafe {
+            std::env::remove_var("LLMCONDUIT_MAX_CONCURRENT_UPSTREAM_REQUESTS");
+        }
+    }
+
+    #[test]
     fn persisted_config_roundtrips() {
         let path = std::env::temp_dir().join(format!(
             "llmconduit-config-{}.yaml",
@@ -3398,6 +3432,7 @@ model_profiles:
             max_web_search_rounds: 10,
             flatten_content: false,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: Some(48),
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3470,6 +3505,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3650,6 +3686,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3726,6 +3763,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3832,6 +3870,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3938,6 +3977,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -4335,6 +4375,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -4397,6 +4438,7 @@ model_profiles:
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
