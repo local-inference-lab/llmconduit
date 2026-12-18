@@ -2856,14 +2856,17 @@ model_profiles:
         }
 
         let path = default_config_path().expect("default config path");
-        assert_eq!(path, config_home.join("llmconduit").join("config.yaml"));
-
         unsafe {
             match previous_xdg_config_home {
                 Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
             }
         }
+
+        // Windows resolves the roaming AppData folder independently of XDG_CONFIG_HOME.
+        #[cfg(windows)]
+        let config_home = PathBuf::from(std::env::var_os("APPDATA").expect("roaming AppData"));
+        assert_eq!(path, config_home.join("llmconduit").join("config.yaml"));
     }
 
     #[test]
