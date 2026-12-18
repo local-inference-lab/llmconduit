@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-const source = fs.readFileSync("src/debug_app.js", "utf8");
+const source = fs.readFileSync("src/debug_app.js", "utf8").replace(/\r\n/g, "\n");
 const start = source.indexOf("  const formatCompact");
 const end = source.indexOf("  // ------------------------------------------------------------------------\n  // Span buffer");
 assert.ok(start >= 0 && end > start, "debug helper section found");

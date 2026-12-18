@@ -273,9 +273,10 @@ async fn cli_hot_reload_rejects_bad_files_and_recovers_after_atomic_replace() {
     assert!(server.log().contains("bind_addr changes require a restart"));
     assert!(!server.log().contains("private-secret-reload-sentinel"));
     std::fs::remove_file(&server.config).unwrap();
+    let missing = std::fs::read(&server.config).unwrap_err().to_string();
     server
         .wait_for("missing config rejection", || async {
-            server.log().contains("No such file or directory")
+            server.log().contains(&missing)
         })
         .await;
     assert_eq!(server.model().await, "model-a");
@@ -439,7 +440,8 @@ async fn cli_hot_reload_supports_default_invocation_and_toml() {
             &contents,
             Launch {
                 toml,
-                default_command: !toml,
+                // XDG_CONFIG_HOME cannot isolate the default config from real user settings on Windows.
+                default_command: !toml && !cfg!(windows),
                 ..Launch::default()
             },
         )

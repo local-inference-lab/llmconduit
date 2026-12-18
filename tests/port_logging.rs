@@ -70,13 +70,23 @@ fn backdate(path: &Path, by: Duration) {
     file.set_times(times).expect("set file times");
 }
 
-/// Backdate a DIRECTORY's modification time. A directory fd can only be opened
-/// read-only, but `futimens` still honors an explicit `set_modified` for the owner,
-/// so a plain `File::open` suffices (unlike [`backdate`], which needs write access).
+/// Backdate a directory without modifying the timestamps of its contents.
 fn backdate_dir(path: &Path, by: Duration) {
     let when = SystemTime::now() - by;
     let times = fs::FileTimes::new().set_modified(when);
-    let dir = fs::File::open(path).expect("open dir to set times");
+    #[cfg(windows)]
+    let dir = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let dir = fs::File::open(path);
+    let dir = dir.expect("open dir to set times");
     dir.set_times(times).expect("set dir times");
 }
 
