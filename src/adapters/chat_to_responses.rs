@@ -17,10 +17,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// E1: cap on the unknown-tool argument text carried on a [`RejectedToolCall`].
-/// The args were never executable, so they are kept only for the operator log +
-/// the synthetic repair-round echo; cap them so a hostile/huge argument blob
-/// cannot bloat the log line or the repair prompt.
+/// Bound the unknown-tool argument text before retaining it or parsing it for replay.
 const REJECTED_TOOL_ARGS_CAP_BYTES: usize = 2048;
 
 #[derive(Debug, Clone)]
@@ -69,9 +66,8 @@ pub enum ToolRejectionReason {
 /// batch, injects a synthetic tool result for it, and runs a bounded in-gateway
 /// repair round so the model can self-correct.
 ///
-/// `raw_arguments` carries the model's argument text capped for LOGGING ONLY —
-/// it is never JSON-parsed (the call was never executable, and parsing untrusted
-/// args of an unknown tool buys nothing but a second failure mode).
+/// `raw_arguments` preserves the capped model text for diagnostics, even when
+/// the repair message needs an empty object in place of invalid arguments.
 #[derive(Debug, Clone)]
 pub struct RejectedToolCall {
     pub call_id: String,
@@ -311,23 +307,21 @@ impl StreamState {
             let call_id = accumulator
                 .id
                 .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
-            // E1: an unknown/unoffered tool name is a RECOVERABLE upstream
-            // generation error, NOT a hard error (the old `?` aborted the SSE
-            // stream mid-flight). Classify it into `rejected_tool_calls` WITHOUT
-            // JSON-parsing its arguments (never executable), and replay the
-            // attempted call into the assistant message so the engine's synthetic
-            // repair-round tool result lines up by `call_id`. Malformed KNOWN-tool
-            // args / invalid `local_shell` below STILL hard-error (unchanged).
+            // Replay the rejected call so the synthetic tool result has a matching ID.
             let Some(tool_kind) = registry.get(&name_lc).cloned() else {
                 let raw_arguments =
                     cap_str(&accumulator.arguments_text, REJECTED_TOOL_ARGS_CAP_BYTES);
+                // The HTTP serializer encodes arguments once. Keeping the model's
+                // JSON text as a string here would double-encode it. Invalid,
+                // truncated or non-object arguments must not abort a repair.
+                let replay_arguments = serde_json::from_str(&raw_arguments).unwrap_or_default();
                 internal_tool_calls.push(ChatToolCall {
                     id: Some(call_id.clone()),
                     index: Some(0),
                     kind: "function".to_string(),
                     function: crate::models::chat::ChatFunctionCall {
                         name: Some(name.clone()),
-                        arguments: Some(Value::String(raw_arguments.clone())),
+                        arguments: Some(Value::Object(replay_arguments)),
                     },
                 });
                 rejected_tool_calls.push(RejectedToolCall {
@@ -906,27 +900,43 @@ mod tests {
     }
 
     #[test]
-    fn finalize_does_not_json_parse_unknown_tool_arguments() {
-        // E1: unknown-tool args are NEVER JSON-parsed (the call was never
-        // executable). Even syntactically-broken args must classify as rejected,
-        // not surface a parse error, and the raw text is carried as-is (capped).
-        let mut state = StreamState::default();
-        state.apply_chunk(&tool_call_chunk(
-            "c1",
-            Some("call_1"),
-            0,
-            Some("Grep"),
-            Some("not json at all {{{"),
-        ));
-        let registry = simple_registry(vec![]);
-        let finalized = state
-            .finalize(&registry)
-            .expect("must not parse / not error");
-        assert_eq!(finalized.rejected_tool_calls.len(), 1);
-        assert_eq!(
-            finalized.rejected_tool_calls[0].raw_arguments,
-            "not json at all {{{"
+    fn invalid_rejected_tool_arguments_replay_as_an_empty_object() {
+        let oversized = format!(
+            r#"{{"text":"{}"}}"#,
+            "x".repeat(REJECTED_TOOL_ARGS_CAP_BYTES)
         );
+        let registry = simple_registry(vec![]);
+        for text in [
+            "",
+            "not json at all {{{",
+            "null",
+            "[]",
+            "42",
+            r#""{}""#,
+            &oversized,
+        ] {
+            let mut state = StreamState::default();
+            state.apply_chunk(&tool_call_chunk(
+                "c1",
+                Some("call_1"),
+                0,
+                Some("Grep"),
+                Some(text),
+            ));
+            let finalized = state.finalize(&registry).expect("soft rejection");
+            assert!(finalized.tool_calls.is_empty());
+            assert_eq!(finalized.rejected_tool_calls.len(), 1);
+            assert_eq!(
+                finalized.rejected_tool_calls[0].raw_arguments,
+                cap_str(text, REJECTED_TOOL_ARGS_CAP_BYTES)
+            );
+            let calls = finalized
+                .internal_assistant_message
+                .unwrap()
+                .tool_calls
+                .unwrap();
+            assert_eq!(calls[0].function.arguments, Some(serde_json::json!({})));
+        }
     }
 
     #[test]
