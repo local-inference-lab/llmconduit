@@ -64,6 +64,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -154,6 +155,7 @@ pub struct Gateway {
     /// the persisted `Config` (secrets are read from the environment).
     dashboard_auth: Option<Arc<crate::dashboard_auth::DashboardAuth>>,
     upstream_model_catalog: Arc<Mutex<Option<CachedUpstreamModelCatalog>>>,
+    upstream_concurrency: Option<Arc<Semaphore>>,
     /// D4 published topology health: the latest versioned
     /// `Arc<ProviderHealthSnapshot>`, swapped by the publication task (1 s tick +
     /// cooldown-deadline wake) when `--with-debug-ui` is on. Always present (a
@@ -694,6 +696,9 @@ impl Gateway {
         raw_output: Option<RawOutput>,
         flow_store: crate::dashboard_flow::DashboardFlowStore,
     ) -> Self {
+        let upstream_concurrency = config
+            .max_concurrent_upstream_requests
+            .map(|limit| Arc::new(Semaphore::new(limit)));
         // D6: gate the AbortHub on the SAME flag as the FlowStore — the L1 guard that
         // owns the kill token's lifecycle only exists when the store is enabled, so a
         // disabled store ⇒ a disabled hub (no map, no lock) keeps production overhead
@@ -716,6 +721,7 @@ impl Gateway {
             abort_hub,
             dashboard_auth: None,
             upstream_model_catalog: Arc::new(Mutex::new(None)),
+            upstream_concurrency,
             provider_health: ProviderHealthPublisher::default(),
             // D5: disabled by default (zero overhead); the DI root attaches an
             // enabled layer via `with_metrics` in the `--with-debug-ui` branch.
@@ -908,6 +914,12 @@ impl Gateway {
         self.abort_hub = previous.abort_hub.clone();
         self.provider_health = previous.provider_health.clone();
         self.unknown_tool_call_counts = previous.unknown_tool_call_counts.clone();
+        // A config reload must still count turns running on the previous gateway.
+        if self.config.max_concurrent_upstream_requests
+            == previous.config.max_concurrent_upstream_requests
+        {
+            self.upstream_concurrency = previous.upstream_concurrency.clone();
+        }
         if self.config.image_cache_max_size == previous.config.image_cache_max_size
             && self.config.image_cache_ttl_secs == previous.config.image_cache_ttl_secs
         {
@@ -1535,9 +1547,23 @@ impl Gateway {
             .as_ref()
             .map(|record| record.internal_messages.len())
             .unwrap_or(0);
+
+        // Queue before spawning so a disconnected waiter releases its place.
+        // One permit covers the full turn, including any server-tool follow-ups.
+        let permit = match &self.upstream_concurrency {
+            Some(semaphore) => tokio::select! {
+                biased;
+                _ = abort_token.cancelled() => return Err(AppError::cancelled()),
+                slot = Arc::clone(semaphore).acquire_owned() => Some(slot.map_err(|_| {
+                    finalize_pre_spawn_err(AppError::internal("upstream concurrency limiter closed"))
+                })?),
+            },
+            None => None,
+        };
         let (tx, rx) = mpsc::channel(128);
         let gateway = Arc::clone(&self);
         tokio::spawn(async move {
+            let _permit = permit;
             let result = gateway
                 .run_turn(
                     response_id.clone(),

@@ -709,6 +709,7 @@ async fn uses_configured_upstream_model_override() {
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -799,6 +800,7 @@ async fn single_supported_backend_model_overrides_configured_model_alias() {
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -1329,6 +1331,7 @@ async fn forwards_configured_upstream_chat_kwargs() {
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -1407,6 +1410,7 @@ async fn forwards_profile_specific_upstream_chat_kwargs_for_backend_model() {
             max_web_search_rounds: 5,
             flatten_content: true,
             max_replay_entries: 1000,
+            max_concurrent_upstream_requests: None,
             debug_log_max_age_hours: None,
             min_completion_tokens: 4096,
             max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3388,6 +3392,7 @@ async fn proxies_models_endpoint_with_etag() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3467,6 +3472,7 @@ async fn proxies_models_endpoint_with_upstream_api_key() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3552,6 +3558,7 @@ async fn transforms_models_endpoint_for_anthropic_clients() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3640,6 +3647,7 @@ async fn paginates_anthropic_models_transform_with_cursors() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -3733,6 +3741,7 @@ async fn proxies_completions_endpoint_passthrough() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -7526,6 +7535,7 @@ fn test_config() -> Config {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: Some(3),
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
@@ -10685,6 +10695,63 @@ async fn anthropic_messages_preserves_late_system_skill_listing_position() {
 }
 
 #[tokio::test]
+async fn upstream_limit_queues_turns_and_releases_slots_on_disconnect() {
+    let upstream = PendingChunkUpstream::new();
+    let gateway = test_gateway_with_flow_store_upstream(Arc::new(upstream.clone()));
+    let limit = gateway.config().max_concurrent_upstream_requests.unwrap();
+    let request = base_request(vec![user_message("count")]);
+    let mut active = Vec::new();
+    for _ in 0..limit {
+        let polled = upstream.stream_polled.notified();
+        active.push(
+            gateway
+                .clone()
+                .stream_responses(request.clone())
+                .await
+                .unwrap(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), polled)
+            .await
+            .expect("each available slot admits one turn");
+    }
+
+    // An operator can cancel a queued turn without waiting for a slot.
+    let id = d3_open_flow(&gateway);
+    let mut queued = std::pin::pin!(
+        gateway
+            .clone()
+            .stream_responses_with_api_call_id(request.clone(), Some(id.clone()))
+    );
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert!(gateway.abort(&id));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), queued)
+            .await
+            .unwrap()
+            .is_err_and(|err| err.is_cancelled())
+    );
+
+    let mut next = std::pin::pin!(gateway.clone().stream_responses(request));
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(active.pop());
+    let polled = upstream.stream_polled.notified();
+    let _stream = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let stream = next.await.unwrap();
+        polled.await;
+        stream
+    })
+    .await
+    .expect("dropping one stream admits the waiting turn");
+    let requests = upstream.requests().await;
+    assert_eq!(requests.len(), limit + 1);
+    assert!(
+        requests
+            .iter()
+            .all(|req| req.parallel_tool_calls == Some(true))
+    );
+}
+
+#[tokio::test]
 async fn cancels_mid_stream_when_client_disconnects() {
     let upstream = PendingChunkUpstream::new();
     let stream_polled = upstream.stream_polled.notified();
@@ -10712,6 +10779,7 @@ async fn cancels_mid_stream_when_client_disconnects() {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: Some(3),
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,

@@ -380,6 +380,7 @@ fn config_for(server_uri: &str) -> Config {
         max_web_search_rounds: 5,
         flatten_content: true,
         max_replay_entries: 1000,
+        max_concurrent_upstream_requests: None,
         debug_log_max_age_hours: None,
         min_completion_tokens: 4096,
         max_sse_frame_bytes: 8 * 1024 * 1024,
